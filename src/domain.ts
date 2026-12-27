@@ -398,6 +398,8 @@ export type RawWorktreeAgent = {
   orcaSessionId?: unknown
   parentPaneKey?: unknown
   state?: unknown
+  interrupted?: unknown
+  outcome?: unknown
   agentType?: unknown
   prompt?: unknown
   taskTitle?: unknown
@@ -408,6 +410,8 @@ export type RawWorktreeAgent = {
   preview?: unknown
   stateStartedAt?: unknown
   updatedAt?: unknown
+  structuredHostOwned?: unknown
+  mainAgent?: unknown
 }
 
 export type RawWorktreeEntry = {
@@ -416,17 +420,45 @@ export type RawWorktreeEntry = {
   hostId?: unknown
   bot?: unknown
   botHome?: unknown
+  isMainWorktree?: unknown
   branch?: unknown
   displayName?: unknown
   isArchived?: unknown
   status?: unknown
+  liveTerminalCount?: unknown
+  hasAttachedPty?: unknown
   preview?: unknown
   lastActivityAt?: unknown
   createdAt?: unknown
   linkedItems?: unknown
   linkedIssue?: unknown
   linkedPR?: unknown
+  linkedGitLabIssue?: unknown
+  linkedGitLabMR?: unknown
   agents?: RawWorktreeAgent[]
+}
+
+export type RawCompletedDispatchRecord = {
+  dispatchId: string
+  taskId?: string | null
+  runId?: string | null
+  status?: 'done' | 'canceled' | string | null
+  taskTitle?: string | null
+  summary?: string | null
+  resultMarkdown?: string | null
+  botId?: string | null
+  botName?: string | null
+  coordinatorChatId?: string | null
+  coordinatorTitle?: string | null
+  assigneeSessionId?: string | null
+  agentName?: string | null
+  branch?: string | null
+  worktreeId?: string | null
+  workspaceKind?: WorkerWorkspaceKind | null
+  dispatchedAt?: number | string | null
+  completedAt: number | string
+  followUpOfDispatchId?: string | null
+  linkedToBotItem?: boolean
 }
 
 export type RawTerminalEntry = {
@@ -2475,6 +2507,7 @@ export function normalizeLocalWorktrees(
         taskSummary: draft.taskSummary,
         startedAt: draft.startedAt,
         ...(draft.dispatchRef ? { dispatchRef: draft.dispatchRef } : {}),
+        ...(draft.agentChatId ? { sessionId: draft.agentChatId } : {}),
         terminalHandle: draft.terminalHandle,
         worktreeId: draft.worktreeId,
         workspaceKind: draft.workspaceKind,
@@ -2990,7 +3023,7 @@ function itemStageOrderRank(rawStatus: unknown): number {
 }
 
 export function buildRelayChain(params: {
-  currentBot: { id: string; name: string }
+  currentBot: { id: string | null; name: string }
   currentChatId: string | null
   isWaitingOwner: boolean
   isTailWorking?: boolean
@@ -3360,7 +3393,9 @@ export function buildRelayChain(params: {
     if (params.currentChatId && !isCurrentChatHome) {
       clusterItemsByChatId.set(params.currentChatId, params.currentRawItem)
     }
-    clusterItemsByBotId.set(params.currentBot.id, params.currentRawItem)
+    if (params.currentBot.id) {
+      clusterItemsByBotId.set(params.currentBot.id, params.currentRawItem)
+    }
   }
 
   const isPodLinkedToRawItem = (rawItem: RawBotItem): boolean => {
@@ -3545,8 +3580,8 @@ export function buildRelayChain(params: {
     const isLatestForBot =
       hop.roleKind !== 'bot' || !hop.botId || latestHopIdxByBotId.get(hop.botId) === idx
     let chatAvailable = false
-    if (hop.roleKind === 'bot' && hop.chatId) {
-      if (hop.botId && params.fetchedChatsBotIds.has(hop.botId)) {
+    if (hop.roleKind === 'bot' && hop.botId && hop.chatId) {
+      if (params.fetchedChatsBotIds.has(hop.botId)) {
         chatAvailable = params.openChatIdsByBotId.get(hop.botId)?.has(hop.chatId) ?? false
       } else {
         chatAvailable = Boolean(params.currentChatId && hop.chatId === params.currentChatId)
@@ -3569,7 +3604,9 @@ export function buildRelayChain(params: {
     const hasRunningPod = hopPods.some((p) => p.status === 'running')
     const isLatestHopForChat = Boolean(hop.chatId && latestHopIdxByChatId.get(hop.chatId) === idx)
     const isCurrentBotLatestHop = Boolean(
-      isLatestForBot && hop.botId === params.currentBot.id
+      hop.roleKind === 'bot' &&
+        isLatestForBot &&
+        (params.currentBot.id ? hop.botId === params.currentBot.id : !hop.botId && isLastHop)
     )
     const hasWorkingSession = Boolean(
       hop.roleKind === 'bot' &&
@@ -3732,7 +3769,7 @@ export function buildRelayChain(params: {
     const delegatedTo = idx < hops.length - 1 ? hops[idx + 1].displayName : null
 
     return {
-      nodeId: `${hop.botId ?? 'origin'}:${idx}`,
+      nodeId: `${hop.roleKind === 'owner' ? 'origin' : (hop.botId ?? 'worker')}:${idx}`,
       roleKind: hop.roleKind,
       botId: hop.botId,
       displayName: hop.displayName,
@@ -4241,6 +4278,7 @@ export function aggregateDualZoneState(params: {
     uid?: string | null
     taskKey?: string | null
   }>
+  completedDispatches?: readonly RawCompletedDispatchRecord[]
   nowMs: number
 }): {
   items: InboxItem[]
@@ -5813,9 +5851,17 @@ export function aggregateDualZoneState(params: {
 
   for (const group of orphanPodsByGroup.values()) {
     const head = group[0]
-    const bot = head.botId
-      ? botsById.get(head.botId) ?? { id: head.botId, name: head.botName ?? head.botId }
-      : { id: head.botName ?? 'worker', name: head.botName ?? 'Worker' }
+    const matchedHeadBot = head.botId
+      ? botsById.get(head.botId) ?? botsByNameLower.get(head.botId.toLowerCase()) ?? null
+      : head.botName
+        ? botsByNameLower.get(head.botName.toLowerCase()) ?? null
+        : null
+    const realHeadBotId =
+      matchedHeadBot?.id ??
+      (botsById.size === 0 && head.botId && head.botId.toLowerCase() !== 'worker'
+        ? head.botId
+        : null)
+    const displayHeadBotName = matchedHeadBot?.name ?? head.botName ?? 'Worker'
     const chatId = head.parentChatId ?? head.agentChatId
     const isHome = isChatHome(chatId, undefined, chatLookup)
     const chatTitle = !isHome && chatId ? chatTitleByChatId.get(chatId) ?? '' : ''
@@ -5896,7 +5942,7 @@ export function aggregateDualZoneState(params: {
     const pipelineKey = extractPipelineKey({
       taskKey,
       threadId,
-      botId: bot.id,
+      botId: realHeadBotId ?? 'standalone',
       chatId,
       fallbackId: head.pod.podId
     })
@@ -5913,7 +5959,7 @@ export function aggregateDualZoneState(params: {
     const hasRunningPod = group.some((g) => g.pod.status === 'running')
 
     const relayChain = buildRelayChain({
-      currentBot: { id: bot.id, name: bot.name },
+      currentBot: { id: realHeadBotId, name: displayHeadBotName },
       currentChatId: chatId,
       isWaitingOwner: false,
       isTailWorking: hasRunningPod,
@@ -5940,8 +5986,8 @@ export function aggregateDualZoneState(params: {
       taskKey,
       title,
       status: hasRunningPod ? 'worker_running' : 'waiting',
-      currentBotId: bot.id,
-      currentBotName: bot.name,
+      currentBotId: realHeadBotId ?? '',
+      currentBotName: displayHeadBotName,
       currentChatId: chatId,
       itemNumber: null,
       relayChain,
@@ -6144,7 +6190,1106 @@ export function aggregateDualZoneState(params: {
     })
   }
 
+  // 5b. Supplement `completedPipelines` with settled standalone workers / fast-track tasks without any Bot Item (REQ-56)
+  {
+    const allItemPipelineKeys = new Set<string>(clusters.map((c) => c.pipelineKey))
+    const allItemTaskKeys = new Set<string>()
+    const allItemDispatchRefs = new Set<string>()
+    const allItemChatClaimsByChatId = new Map<string, ChatTaskClaim[]>()
+    for (const cluster of clusters) {
+      if (cluster.taskKey) {
+        allItemTaskKeys.add(cluster.taskKey)
+      }
+      const { dispatchRefs, claimedChildTaskKeys } = collectClusterAttributionSets(cluster)
+      for (const dr of dispatchRefs) {
+        allItemDispatchRefs.add(dr)
+      }
+      for (const childTk of claimedChildTaskKeys) {
+        allItemTaskKeys.add(childTk)
+      }
+      const claim: ChatTaskClaim = {
+        taskKey: cluster.taskKey,
+        claimedChildTaskKeys
+      }
+      for (const cid of cluster.nonHomeChatIds) {
+        const list = allItemChatClaimsByChatId.get(cid) ?? []
+        list.push(claim)
+        allItemChatClaimsByChatId.set(cid, list)
+      }
+    }
+    for (const extra of params.extraKnownChatItems ?? []) {
+      if (extra.taskKey) {
+        allItemTaskKeys.add(extra.taskKey)
+      }
+      const rawExtraChat = typeof extra.chatId === 'string' ? extra.chatId.trim() : ''
+      const cleanExtraChat = rawExtraChat ? normalizeChatId(rawExtraChat) : ''
+      if (cleanExtraChat && !isChatHome(cleanExtraChat, undefined, chatLookup)) {
+        const list = allItemChatClaimsByChatId.get(cleanExtraChat) ?? []
+        list.push({
+          taskKey: extra.taskKey ?? null,
+          claimedChildTaskKeys: new Set<string>()
+        })
+        allItemChatClaimsByChatId.set(cleanExtraChat, list)
+      }
+    }
+
+    const activeOrUpperTaskKeys = new Set<string>()
+    const activeOrUpperDispatchRefs = new Set<string>(upperOccupiedDispatchRefs)
+    const activeWorktreeIds = new Set<string>()
+    const activeSessionIds = new Set<string>()
+    for (const dispKey of activeIdxByDispatchRef.keys()) {
+      activeOrUpperDispatchRefs.add(dispKey)
+    }
+    for (const item of enrichedItems) {
+      if (item.taskKey) {
+        activeOrUpperTaskKeys.add(item.taskKey)
+      }
+      for (const wp of item.workerPods ?? []) {
+        const dr = normalizeDispatchRef(wp.dispatchRef)
+        if (dr) activeOrUpperDispatchRefs.add(dr)
+        if (wp.worktreeId) activeWorktreeIds.add(wp.worktreeId)
+        if (wp.sessionId) activeSessionIds.add(wp.sessionId)
+      }
+      for (const n of item.relayChain ?? []) {
+        for (const wp of n.workerPods ?? []) {
+          const dr = normalizeDispatchRef(wp.dispatchRef)
+          if (dr) activeOrUpperDispatchRefs.add(dr)
+          if (wp.worktreeId) activeWorktreeIds.add(wp.worktreeId)
+          if (wp.sessionId) activeSessionIds.add(wp.sessionId)
+        }
+      }
+    }
+    for (const pipe of activePipelines) {
+      if (pipe.taskKey) {
+        activeOrUpperTaskKeys.add(pipe.taskKey)
+      }
+      for (const wp of pipe.workerPods ?? []) {
+        const dr = normalizeDispatchRef(wp.dispatchRef)
+        if (dr) activeOrUpperDispatchRefs.add(dr)
+        if (wp.worktreeId) activeWorktreeIds.add(wp.worktreeId)
+        if (wp.sessionId) activeSessionIds.add(wp.sessionId)
+      }
+      for (const n of pipe.relayChain ?? []) {
+        for (const wp of n.workerPods ?? []) {
+          const dr = normalizeDispatchRef(wp.dispatchRef)
+          if (dr) activeOrUpperDispatchRefs.add(dr)
+          if (wp.worktreeId) activeWorktreeIds.add(wp.worktreeId)
+          if (wp.sessionId) activeSessionIds.add(wp.sessionId)
+        }
+      }
+    }
+    for (const rec of podRecords) {
+      if (rec.taskKey) activeOrUpperTaskKeys.add(rec.taskKey)
+      const dr = normalizeDispatchRef(rec.dispatchRef ?? rec.pod.dispatchRef)
+      if (dr) activeOrUpperDispatchRefs.add(dr)
+      if (rec.pod.worktreeId) activeWorktreeIds.add(rec.pod.worktreeId)
+      if (rec.agentChatId) activeSessionIds.add(rec.agentChatId)
+    }
+    for (const sig of botHomeSignals) {
+      if (sig.taskKey) activeOrUpperTaskKeys.add(sig.taskKey)
+    }
+
+    const worktreeBotBySessionId = new Map<string, RawBotSummary>()
+    const sharedOrMainWorktreeIds = new Set<string>()
+    for (const entry of params.worktrees) {
+      if (!entry || typeof entry !== 'object') continue
+      const cleanEntryWtId =
+        typeof entry.worktreeId === 'string' && entry.worktreeId.trim()
+          ? entry.worktreeId.trim()
+          : null
+      if (
+        cleanEntryWtId &&
+        (entry.isMainWorktree === true ||
+          entry.botHome === true ||
+          normalizeWorkspaceKind(entry.workspaceKind) === 'folder-workspace' ||
+          cleanEntryWtId.startsWith('folder:'))
+      ) {
+        sharedOrMainWorktreeIds.add(cleanEntryWtId)
+      }
+      const rawBot = typeof entry.bot === 'string' ? entry.bot.trim() : ''
+      const matchedBot = rawBot
+        ? botsById.get(rawBot) ?? botsByNameLower.get(rawBot.toLowerCase()) ?? null
+        : null
+      const agents = Array.isArray(entry.agents) ? entry.agents : []
+      let hasLiveAgent = false
+      for (const a of agents) {
+        if (!a || typeof a !== 'object') continue
+        const sid =
+          typeof a.orcaSessionId === 'string' && a.orcaSessionId.trim()
+            ? normalizeChatId(a.orcaSessionId)
+            : extractChatIdFromPaneKey(a.paneKey)
+        const parentSid = extractChatIdFromPaneKey(a.parentPaneKey)
+        if (mapAgentStateToPodStatus(a.state) !== null) {
+          hasLiveAgent = true
+          if (sid) activeSessionIds.add(sid)
+          const liveDispMeta = extractAgentDispatchMeta(a)
+          if (liveDispMeta.dispatchRef) {
+            activeOrUpperDispatchRefs.add(liveDispMeta.dispatchRef)
+          }
+          const liveTaskTitle = typeof a.taskTitle === 'string' ? a.taskTitle.trim() : ''
+          const liveTk = extractTaskKey(liveTaskTitle)
+          if (liveTk) {
+            activeOrUpperTaskKeys.add(liveTk)
+          }
+        }
+        if (matchedBot) {
+          if (sid && !worktreeBotBySessionId.has(sid)) {
+            worktreeBotBySessionId.set(sid, matchedBot)
+          }
+          if (parentSid && !worktreeBotBySessionId.has(parentSid)) {
+            worktreeBotBySessionId.set(parentSid, matchedBot)
+          }
+        }
+      }
+      if (hasLiveAgent && cleanEntryWtId) {
+        activeWorktreeIds.add(cleanEntryWtId)
+      }
+      if (cleanEntryWtId && agents.length > 1) {
+        sharedOrMainWorktreeIds.add(cleanEntryWtId)
+      }
+    }
+
+    type StandaloneSeed = {
+      source: 'sqlite' | 'worktree' | 'inbox'
+      dispatchRef: string | null
+      followUpOfDispatchRef: string | null
+      taskId: string | null
+      runId: string | null
+      taskKey: string | null
+      status: CompletedPipelineStatus
+      titleCandidate: string
+      summaryCandidate: string
+      closeNote: string | null
+      botId: string | null
+      botName: string | null
+      coordinatorChatId: string | null
+      coordinatorTitle: string
+      assigneeSessionId: string | null
+      agentName: string
+      branch: string | null
+      worktreeId: string | null
+      workspaceKind: WorkerWorkspaceKind
+      startedAt: number
+      completedAt: number
+      externalLinks: InboxExternalLink[]
+    }
+
+    const resolveSeedBot = (
+      rawBotId: string | null | undefined,
+      rawBotName: string | null | undefined,
+      coordChatId: string | null
+    ): { botId: string | null; botName: string | null } => {
+      const cleanRawId = typeof rawBotId === 'string' && rawBotId.trim() ? rawBotId.trim() : null
+      const cleanRawName =
+        typeof rawBotName === 'string' && rawBotName.trim() ? rawBotName.trim() : null
+      if (cleanRawId) {
+        const b = botsById.get(cleanRawId) ?? botsByNameLower.get(cleanRawId.toLowerCase())
+        if (b) return { botId: b.id, botName: b.name }
+      }
+      if (cleanRawName) {
+        const b = botsByNameLower.get(cleanRawName.toLowerCase())
+        if (b) return { botId: b.id, botName: b.name }
+      }
+      if (coordChatId) {
+        const chatEntry = chatLookup.get(coordChatId)
+        if (chatEntry) return { botId: chatEntry.botId, botName: chatEntry.botName }
+        const wtBot = worktreeBotBySessionId.get(coordChatId)
+        if (wtBot) return { botId: wtBot.id, botName: wtBot.name }
+      }
+      const fallbackRealBotId =
+        botsById.size === 0 && cleanRawId && cleanRawId.toLowerCase() !== 'worker'
+          ? cleanRawId
+          : null
+      return {
+        botId: fallbackRealBotId,
+        botName: cleanRawName ?? cleanRawId ?? null
+      }
+    }
+
+    const seeds: StandaloneSeed[] = []
+
+    // Source A: SQLite completed dispatches (`orchestration.db`)
+    for (const rec of params.completedDispatches ?? []) {
+      if (!rec || rec.linkedToBotItem === true) continue
+      const dispatchRef = normalizeDispatchRef(rec.dispatchId)
+      if (!dispatchRef) continue
+      const rawStatus = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : 'done'
+      if (
+        rawStatus !== 'done' &&
+        rawStatus !== 'completed' &&
+        rawStatus !== 'succeeded' &&
+        rawStatus !== 'canceled' &&
+        rawStatus !== 'cancelled'
+      ) {
+        continue
+      }
+      const status: CompletedPipelineStatus =
+        rawStatus === 'canceled' || rawStatus === 'cancelled' ? 'canceled' : 'done'
+      const completedAt = toEpochMs(rec.completedAt, 0)
+      if (completedAt <= 0 || params.nowMs - completedAt > COMPLETED_RETENTION_MS) {
+        continue
+      }
+      const startedAt = toEpochMs(rec.dispatchedAt, completedAt)
+      const coordinatorChatId =
+        typeof rec.coordinatorChatId === 'string' && rec.coordinatorChatId.trim()
+          ? normalizeChatId(rec.coordinatorChatId)
+          : null
+      const assigneeSessionId =
+        typeof rec.assigneeSessionId === 'string' && rec.assigneeSessionId.trim()
+          ? normalizeChatId(rec.assigneeSessionId)
+          : null
+      const isCoordHome = isChatHome(coordinatorChatId, undefined, chatLookup)
+      const coordinatorTitle =
+        !isCoordHome && coordinatorChatId
+          ? chatTitleByChatId.get(coordinatorChatId) ??
+            (typeof rec.coordinatorTitle === 'string' ? rec.coordinatorTitle.trim() : '')
+          : ''
+      const rawTaskTitle = typeof rec.taskTitle === 'string' ? rec.taskTitle.trim() : ''
+      const rawBranch =
+        typeof rec.branch === 'string' && rec.branch.trim()
+          ? rec.branch.trim().replace(/^refs\/heads\//, '')
+          : ''
+      const taskKey =
+        extractTaskKey(rawTaskTitle, coordinatorTitle) ?? extractBranchTaskKey(rawBranch)
+      const resolvedBot = resolveSeedBot(rec.botId, rec.botName, coordinatorChatId)
+      const closeNote =
+        typeof rec.resultMarkdown === 'string' && rec.resultMarkdown.trim()
+          ? rec.resultMarkdown.trim()
+          : null
+      const summaryCandidate =
+        (typeof rec.summary === 'string' && rec.summary.trim()) ||
+        (closeNote ? truncateSingleLine(closeNote, MAX_WORKER_TASK_SUMMARY_CHARS) : '') ||
+        rawTaskTitle ||
+        coordinatorTitle ||
+        '独立任务已完成'
+      const cleanSeedWtId =
+        typeof rec.worktreeId === 'string' && rec.worktreeId.trim() ? rec.worktreeId.trim() : null
+      const seedWorkspaceKind = rec.workspaceKind ?? 'worktree'
+      if (
+        cleanSeedWtId &&
+        (seedWorkspaceKind === 'folder-workspace' || cleanSeedWtId.startsWith('folder:'))
+      ) {
+        sharedOrMainWorktreeIds.add(cleanSeedWtId)
+      }
+      seeds.push({
+        source: 'sqlite',
+        dispatchRef,
+        followUpOfDispatchRef: normalizeDispatchRef(rec.followUpOfDispatchId),
+        taskId: typeof rec.taskId === 'string' && rec.taskId.trim() ? rec.taskId.trim() : null,
+        runId: typeof rec.runId === 'string' && rec.runId.trim() ? rec.runId.trim() : null,
+        taskKey,
+        status,
+        titleCandidate: rawTaskTitle || coordinatorTitle || summaryCandidate,
+        summaryCandidate: truncateSingleLine(summaryCandidate, MAX_WORKER_TASK_SUMMARY_CHARS),
+        closeNote,
+        botId: resolvedBot.botId,
+        botName: resolvedBot.botName,
+        coordinatorChatId,
+        coordinatorTitle,
+        assigneeSessionId,
+        agentName: truncateSingleLine(
+          (typeof rec.agentName === 'string' && rec.agentName.trim()) || 'worker',
+          MAX_DISPLAY_NAME_CHARS
+        ),
+        branch: rawBranch ? truncateSingleLine(rawBranch, MAX_BRANCH_CHARS) : null,
+        worktreeId: cleanSeedWtId,
+        workspaceKind: seedWorkspaceKind,
+        startedAt,
+        completedAt,
+        externalLinks: extractExternalLinks(undefined, [rawTaskTitle, closeNote ?? ''])
+      })
+    }
+
+    // Source B: Settled standalone task/worker entries in `worktree ps` (excluding idle/interrupted chats)
+    for (let wIdx = 0; wIdx < params.worktrees.length; wIdx++) {
+      const entry = params.worktrees[wIdx]
+      if (!entry || typeof entry !== 'object') continue
+      const hostId =
+        typeof entry.hostId === 'string' && entry.hostId.trim() ? entry.hostId.trim() : 'local'
+      if (hostId !== 'local' || entry.isArchived === true || entry.botHome === true) {
+        continue
+      }
+      const worktreeId =
+        typeof entry.worktreeId === 'string' && entry.worktreeId.trim()
+          ? entry.worktreeId.trim()
+          : null
+      if (worktreeId && activeWorktreeIds.has(worktreeId)) {
+        continue
+      }
+      const agents = Array.isArray(entry.agents) ? entry.agents : []
+      if (agents.length === 0) continue
+      if (agents.some((a) => a && typeof a === 'object' && mapAgentStateToPodStatus(a.state) !== null)) {
+        continue
+      }
+      const linked = extractLinkedItems(entry, botsById, botsByNameLower)
+      if (
+        linked.uids.length > 0 ||
+        linked.explicitNumbers.length > 0 ||
+        linked.explicitScopedKeys.length > 0
+      ) {
+        continue
+      }
+
+      const rawBot = typeof entry.bot === 'string' ? entry.bot.trim() : ''
+      const matchedBot = rawBot
+        ? botsById.get(rawBot) ?? botsByNameLower.get(rawBot.toLowerCase()) ?? null
+        : null
+      const rawBranch =
+        typeof entry.branch === 'string' && entry.branch.trim()
+          ? entry.branch.trim().replace(/^refs\/heads\//, '')
+          : ''
+      const branch = rawBranch ? truncateSingleLine(rawBranch, MAX_BRANCH_CHARS) : null
+      const entryDisplayName =
+        typeof entry.displayName === 'string' ? entry.displayName.trim() : ''
+      const workspaceKind = normalizeWorkspaceKind(entry.workspaceKind)
+      const isMainWt = entry.isMainWorktree === true
+      const entryStatus =
+        typeof entry.status === 'string' ? entry.status.trim().toLowerCase() : ''
+      const liveTerminalCount =
+        typeof entry.liveTerminalCount === 'number' && Number.isFinite(entry.liveTerminalCount)
+          ? entry.liveTerminalCount
+          : 0
+      const isUserActiveWorkspace =
+        entryStatus === 'active' ||
+        entryStatus === 'working' ||
+        liveTerminalCount > 0 ||
+        entry.hasAttachedPty === true ||
+        workspaceKind === 'folder-workspace'
+
+      for (let aIdx = 0; aIdx < agents.length; aIdx++) {
+        const agent = agents[aIdx]
+        if (!agent || typeof agent !== 'object') continue
+        const rawState = typeof agent.state === 'string' ? agent.state.trim().toLowerCase() : ''
+        const mainObj =
+          agent.mainAgent && typeof agent.mainAgent === 'object'
+            ? (agent.mainAgent as Record<string, unknown>)
+            : null
+        if (agent.interrupted === true || mainObj?.interrupted === true) {
+          continue
+        }
+        const mainState =
+          typeof mainObj?.state === 'string' ? mainObj.state.trim().toLowerCase() : ''
+        const isExplicitlyDone =
+          rawState === 'done' ||
+          rawState === 'completed' ||
+          mainState === 'done' ||
+          mainState === 'completed'
+        if (!isExplicitlyDone) continue
+
+        const mainOutcome =
+          typeof mainObj?.outcome === 'string' ? mainObj.outcome.trim().toLowerCase() : ''
+        const agentOutcome =
+          typeof agent.outcome === 'string' ? agent.outcome.trim().toLowerCase() : ''
+        const effectiveOutcome = mainOutcome || agentOutcome
+        if (
+          effectiveOutcome === 'failed' ||
+          effectiveOutcome === 'failure' ||
+          effectiveOutcome === 'error' ||
+          effectiveOutcome === 'abandoned' ||
+          effectiveOutcome === 'stopped' ||
+          effectiveOutcome === 'interrupted'
+        ) {
+          continue
+        }
+        const status: CompletedPipelineStatus =
+          effectiveOutcome === 'canceled' || effectiveOutcome === 'cancelled'
+            ? 'canceled'
+            : 'done'
+
+        const dispatchMeta = extractAgentDispatchMeta(agent)
+        const agentChatId =
+          typeof agent.orcaSessionId === 'string' && agent.orcaSessionId.trim()
+            ? normalizeChatId(agent.orcaSessionId)
+            : extractChatIdFromPaneKey(agent.paneKey)
+        const parentChatId =
+          extractChatIdFromPaneKey(agent.parentPaneKey) ??
+          (dispatchMeta.coordinatorChatId && dispatchMeta.coordinatorChatId !== agentChatId
+            ? dispatchMeta.coordinatorChatId
+            : null)
+        const promptText = typeof agent.prompt === 'string' ? agent.prompt : ''
+        const hasStructuredTaskPreamble =
+          promptText.includes('=== TASK ===') ||
+          /Your coordinator's Orca session ID is:/i.test(promptText)
+        const isStructuredSupervised = agent.structuredHostOwned === true
+        const hasDispatchCredential = Boolean(
+          dispatchMeta.dispatchRef ||
+            dispatchMeta.coordinatorChatId ||
+            parentChatId ||
+            hasStructuredTaskPreamble ||
+            isStructuredSupervised
+        )
+
+        const rawTaskTitle = typeof agent.taskTitle === 'string' ? agent.taskTitle.trim() : ''
+        // AC-3: without explicit dispatch credentials, reject main/folder/user-active workspaces
+        // and reject plain manual interactive chats that only happen to sit on a named feature branch or PR.
+        if (!hasDispatchCredential && (isMainWt || isUserActiveWorkspace || !rawTaskTitle)) {
+          continue
+        }
+        const conversationName =
+          typeof agent.conversationName === 'string' ? agent.conversationName.trim() : ''
+        const taskKey =
+          extractTaskKey(
+            rawTaskTitle,
+            hasDispatchCredential ? conversationName : '',
+            hasDispatchCredential ? entryDisplayName : ''
+          ) ?? (hasDispatchCredential || rawTaskTitle ? extractBranchTaskKey(rawBranch) : null)
+
+        const completedAt = toEpochMs(
+          agent.updatedAt,
+          toEpochMs(
+            mainObj?.stateStartedAt,
+            toEpochMs(entry.lastActivityAt, toEpochMs(agent.stateStartedAt, 0))
+          )
+        )
+        if (completedAt <= 0 || params.nowMs - completedAt > COMPLETED_RETENTION_MS) {
+          continue
+        }
+        const startedAt = toEpochMs(agent.stateStartedAt, completedAt)
+        const coordinatorChatId = parentChatId
+        const isCoordHome = isChatHome(coordinatorChatId, undefined, chatLookup)
+        const coordinatorTitle =
+          !isCoordHome && coordinatorChatId ? chatTitleByChatId.get(coordinatorChatId) ?? '' : ''
+        const resolvedBot = resolveSeedBot(
+          matchedBot?.id ?? (rawBot || null),
+          matchedBot?.name ?? (rawBot || null),
+          coordinatorChatId
+        )
+        const promptSummary = hasDispatchCredential ? extractAgentPromptSummary(agent.prompt) : ''
+        const titleCandidate =
+          rawTaskTitle ||
+          coordinatorTitle ||
+          (hasDispatchCredential ? conversationName : '') ||
+          promptSummary ||
+          entryDisplayName ||
+          (branch ? `分支 ${branch}` : '独立任务已完成')
+        const lastSaid =
+          typeof agent.lastAssistantMessage === 'string' && agent.lastAssistantMessage.trim()
+            ? agent.lastAssistantMessage.trim()
+            : null
+        seeds.push({
+          source: 'worktree',
+          dispatchRef: dispatchMeta.dispatchRef,
+          followUpOfDispatchRef: null,
+          taskId: null,
+          runId: null,
+          taskKey,
+          status,
+          titleCandidate,
+          summaryCandidate: truncateSingleLine(titleCandidate, MAX_WORKER_TASK_SUMMARY_CHARS),
+          closeNote: lastSaid,
+          botId: resolvedBot.botId,
+          botName: resolvedBot.botName,
+          coordinatorChatId,
+          coordinatorTitle,
+          assigneeSessionId: agentChatId,
+          agentName: truncateSingleLine(
+            (typeof agent.agentType === 'string' && agent.agentType.trim()) ||
+              (typeof agent.displayName === 'string' && agent.displayName.trim()) ||
+              'worker',
+            MAX_DISPLAY_NAME_CHARS
+          ),
+          branch,
+          worktreeId: worktreeId ?? `wt:${wIdx}:${aIdx}`,
+          workspaceKind,
+          startedAt,
+          completedAt,
+          externalLinks: linked.externalLinks
+        })
+      }
+    }
+
+    // Source C: `worker_done` messages in `orchestration inbox` (enriches matching seeds or stands alone)
+    const runCoordinatorHintByRunId = new Map<
+      string,
+      { botId: string | null; botName: string | null; chatId: string | null }
+    >()
+    for (let i = 0; i < params.messages.length; i++) {
+      const msg = params.messages[i]
+      if (!msg || typeof msg !== 'object') continue
+      const rId =
+        typeof (msg.run_id ?? msg.runId) === 'string' && String(msg.run_id ?? msg.runId).trim()
+          ? String(msg.run_id ?? msg.runId).trim()
+          : null
+      if (!rId || msg.type === 'worker_done') continue
+      const ev = allEvents[i]
+      if (!ev) continue
+      const actor = ev.fromActor?.roleKind === 'bot' ? ev.fromActor : ev.toActor?.roleKind === 'bot' ? ev.toActor : null
+      const cid = ev.fromChatId ?? ev.toChatId ?? actor?.chatId ?? null
+      if (actor || cid) {
+        runCoordinatorHintByRunId.set(rId, {
+          botId: actor?.botId ?? null,
+          botName: actor?.displayName ?? null,
+          chatId: cid
+        })
+      }
+    }
+
+    for (const msg of params.messages) {
+      if (!msg || typeof msg !== 'object' || msg.type !== 'worker_done') {
+        continue
+      }
+      const payloadObj = normalizeMessagePayload(msg.payload)
+      const rawOutcome =
+        typeof payloadObj?.outcome === 'string' ? payloadObj.outcome.trim().toLowerCase() : ''
+      if (
+        rawOutcome === 'failed' ||
+        rawOutcome === 'failure' ||
+        rawOutcome === 'stopped' ||
+        rawOutcome === 'abandoned' ||
+        rawOutcome === 'interrupted' ||
+        rawOutcome === 'error'
+      ) {
+        continue
+      }
+      const status: CompletedPipelineStatus =
+        rawOutcome === 'canceled' || rawOutcome === 'cancelled' ? 'canceled' : 'done'
+      const completedAt = toEpochMs(
+        msg.created_at ?? msg.timestamp ?? msg.createdAt ?? msg.delivered_at,
+        0
+      )
+      if (completedAt <= 0 || params.nowMs - completedAt > COMPLETED_RETENTION_MS) {
+        continue
+      }
+      const dispatchRef = normalizeDispatchRef(payloadObj?.dispatchId)
+      const taskId =
+        typeof payloadObj?.taskId === 'string' && payloadObj.taskId.trim()
+          ? payloadObj.taskId.trim()
+          : null
+      const runId =
+        typeof (msg.run_id ?? msg.runId) === 'string' && String(msg.run_id ?? msg.runId).trim()
+          ? String(msg.run_id ?? msg.runId).trim()
+          : null
+      const rawSubject = typeof msg.subject === 'string' ? msg.subject.trim() : ''
+      const rawBody = typeof msg.body === 'string' ? msg.body.trim() : ''
+      const taskKey = extractTaskKey(rawSubject)
+      const msgLinks = extractExternalLinks(undefined, [rawSubject, rawBody])
+
+      // Try enriching existing Source A/B seed first (never across conflicting taskKey/taskId/runId)
+      const matchedExisting = seeds.filter((s) => {
+        if (taskKey && s.taskKey && s.taskKey !== taskKey) return false
+        if (taskId && s.taskId && s.taskId !== taskId) return false
+        if (runId && s.runId && s.runId !== runId && (!taskKey || s.taskKey !== taskKey)) {
+          return false
+        }
+        return Boolean(
+          (dispatchRef && s.dispatchRef === dispatchRef) ||
+            (taskId && s.taskId === taskId) ||
+            (taskKey && s.taskKey === taskKey)
+        )
+      })
+      if (matchedExisting.length > 0) {
+        for (const s of matchedExisting) {
+          if (!s.taskKey && taskKey) s.taskKey = taskKey
+          if (!s.taskId && taskId) s.taskId = taskId
+          if (!s.runId && runId) s.runId = runId
+          if (rawBody && !s.closeNote) s.closeNote = rawBody
+          if (rawSubject && (!s.titleCandidate || s.titleCandidate === '独立任务已完成')) {
+            s.titleCandidate = rawSubject
+          }
+          if (completedAt > s.completedAt) {
+            s.completedAt = completedAt
+          }
+          if (msgLinks.length > 0) {
+            s.externalLinks = mergeLinks(s.externalLinks, msgLinks)
+          }
+        }
+        continue
+      }
+
+      const explicitChatId =
+        typeof msg.chatId === 'string' && msg.chatId.trim() ? normalizeChatId(msg.chatId) : null
+      const toChatId = extractChatIdFromHandle(msg.to_handle ?? msg.to, explicitChatId, chatLookup)
+      const fromChatId = extractChatIdFromHandle(msg.from_handle ?? msg.from, null, chatLookup)
+      const runHint = runId ? runCoordinatorHintByRunId.get(runId) ?? null : null
+      const coordinatorChatId = toChatId ?? runHint?.chatId ?? null
+      const resolvedBot = resolveSeedBot(
+        runHint?.botId ?? null,
+        runHint?.botName ?? null,
+        coordinatorChatId
+      )
+      if (!dispatchRef && !taskId && !taskKey && !coordinatorChatId && !resolvedBot.botId) {
+        continue
+      }
+      const isCoordHome = isChatHome(coordinatorChatId, undefined, chatLookup)
+      const coordinatorTitle =
+        !isCoordHome && coordinatorChatId ? chatTitleByChatId.get(coordinatorChatId) ?? '' : ''
+      const titleCandidate = rawSubject || coordinatorTitle || rawBody || '独立任务已完成'
+      seeds.push({
+        source: 'inbox',
+        dispatchRef,
+        followUpOfDispatchRef: null,
+        taskId,
+        runId,
+        taskKey: taskKey ?? extractTaskKey(coordinatorTitle),
+        status,
+        titleCandidate,
+        summaryCandidate: truncateSingleLine(rawBody || titleCandidate, MAX_WORKER_TASK_SUMMARY_CHARS),
+        closeNote: rawBody || null,
+        botId: resolvedBot.botId,
+        botName: resolvedBot.botName,
+        coordinatorChatId,
+        coordinatorTitle,
+        assigneeSessionId: fromChatId && fromChatId !== coordinatorChatId ? fromChatId : null,
+        agentName: 'worker',
+        branch: null,
+        worktreeId: null,
+        workspaceKind: 'worktree',
+        startedAt: completedAt,
+        completedAt,
+        externalLinks: msgLinks
+      })
+    }
+
+    // Pre-filter seeds bound to any Bot Item or still active in Needs You / Active zones
+    const eligibleSeeds = seeds.filter((s) => {
+      if (
+        s.dispatchRef &&
+        (allItemDispatchRefs.has(s.dispatchRef) || activeOrUpperDispatchRefs.has(s.dispatchRef))
+      ) {
+        return false
+      }
+      if (
+        s.followUpOfDispatchRef &&
+        (allItemDispatchRefs.has(s.followUpOfDispatchRef) ||
+          activeOrUpperDispatchRefs.has(s.followUpOfDispatchRef))
+      ) {
+        return false
+      }
+      if (
+        s.taskKey &&
+        (allItemTaskKeys.has(s.taskKey) || activeOrUpperTaskKeys.has(s.taskKey))
+      ) {
+        return false
+      }
+      if (s.assigneeSessionId && activeSessionIds.has(s.assigneeSessionId)) {
+        return false
+      }
+      const hasExplicitSettledDispatch = Boolean(
+        s.source !== 'worktree' && (s.dispatchRef || s.taskId || s.assigneeSessionId)
+      )
+      if (!hasExplicitSettledDispatch && s.worktreeId && activeWorktreeIds.has(s.worktreeId)) {
+        return false
+      }
+      return true
+    })
+
+    if (eligibleSeeds.length > 0) {
+      // Detect shared worktrees referenced by multiple distinct tasks/dispatches
+      const wtIdentities = new Map<
+        string,
+        {
+          taskKeys: Set<string>
+          taskIds: Set<string>
+          runIds: Set<string>
+          dispatchRefs: Set<string>
+          followUpRefs: Set<string>
+        }
+      >()
+      for (const s of eligibleSeeds) {
+        if (!s.worktreeId || s.worktreeId.startsWith('wt:')) continue
+        let info = wtIdentities.get(s.worktreeId)
+        if (!info) {
+          info = {
+            taskKeys: new Set(),
+            taskIds: new Set(),
+            runIds: new Set(),
+            dispatchRefs: new Set(),
+            followUpRefs: new Set()
+          }
+          wtIdentities.set(s.worktreeId, info)
+        }
+        if (s.taskKey) info.taskKeys.add(s.taskKey)
+        if (s.taskId) info.taskIds.add(s.taskId)
+        if (s.runId) info.runIds.add(s.runId)
+        if (s.dispatchRef) info.dispatchRefs.add(s.dispatchRef)
+        if (s.followUpOfDispatchRef) info.followUpRefs.add(s.followUpOfDispatchRef)
+      }
+      for (const [wtId, info] of wtIdentities.entries()) {
+        if (info.taskKeys.size > 1 || info.taskIds.size > 1 || info.runIds.size > 1) {
+          sharedOrMainWorktreeIds.add(wtId)
+          continue
+        }
+        if (info.dispatchRefs.size > 1 && info.taskKeys.size === 0 && info.taskIds.size === 0) {
+          const allLinkedByFollowUp = Array.from(info.dispatchRefs).every(
+            (dr, idx) =>
+              idx === 0 ||
+              info.followUpRefs.has(dr) ||
+              eligibleSeeds.some(
+                (es) =>
+                  es.worktreeId === wtId &&
+                  es.dispatchRef === dr &&
+                  Boolean(es.followUpOfDispatchRef && info.dispatchRefs.has(es.followUpOfDispatchRef))
+              )
+          )
+          if (!allLinkedByFollowUp) {
+            sharedOrMainWorktreeIds.add(wtId)
+          }
+        }
+      }
+
+      const parentIdx = eligibleSeeds.map((_, i) => i)
+      const findSeedRoot = (x: number): number => {
+        let cur = x
+        while (parentIdx[cur] !== cur) {
+          parentIdx[cur] = parentIdx[parentIdx[cur]]
+          cur = parentIdx[cur]
+        }
+        return cur
+      }
+      const collectRootSeeds = (root: number): StandaloneSeed[] => {
+        const out: StandaloneSeed[] = []
+        for (let i = 0; i < eligibleSeeds.length; i++) {
+          if (findSeedRoot(i) === root) out.push(eligibleSeeds[i])
+        }
+        return out
+      }
+      const hasConflictingIdentity = (
+        a: number,
+        b: number,
+        mode: 'strong' | 'worktree'
+      ): boolean => {
+        const ra = findSeedRoot(a)
+        const rb = findSeedRoot(b)
+        if (ra === rb) return false
+        const groupA = collectRootSeeds(ra)
+        const groupB = collectRootSeeds(rb)
+        const tksA = new Set(groupA.map((s) => s.taskKey).filter((v): v is string => Boolean(v)))
+        const tksB = new Set(groupB.map((s) => s.taskKey).filter((v): v is string => Boolean(v)))
+        if (tksA.size > 0 && tksB.size > 0) {
+          const hasCommonTk = Array.from(tksA).some((tk) => tksB.has(tk))
+          if (!hasCommonTk) return true
+        }
+        const shareCommonTk =
+          tksA.size > 0 && tksB.size > 0 && Array.from(tksA).some((tk) => tksB.has(tk))
+        if (!shareCommonTk) {
+          const tidsA = new Set(groupA.map((s) => s.taskId).filter((v): v is string => Boolean(v)))
+          const tidsB = new Set(groupB.map((s) => s.taskId).filter((v): v is string => Boolean(v)))
+          if (tidsA.size > 0 && tidsB.size > 0) {
+            const hasCommonTid = Array.from(tidsA).some((tid) => tidsB.has(tid))
+            if (!hasCommonTid) return true
+          }
+          if (mode === 'worktree') {
+            const ridsA = new Set(groupA.map((s) => s.runId).filter((v): v is string => Boolean(v)))
+            const ridsB = new Set(groupB.map((s) => s.runId).filter((v): v is string => Boolean(v)))
+            if (ridsA.size > 0 && ridsB.size > 0) {
+              const hasCommonRid = Array.from(ridsA).some((rid) => ridsB.has(rid))
+              if (!hasCommonRid) return true
+            }
+            const dispsA = new Set(
+              groupA.map((s) => s.dispatchRef).filter((v): v is string => Boolean(v))
+            )
+            const dispsB = new Set(
+              groupB.map((s) => s.dispatchRef).filter((v): v is string => Boolean(v))
+            )
+            if (dispsA.size > 0 && dispsB.size > 0) {
+              const shareDispOrFollow =
+                Array.from(dispsA).some((d) => dispsB.has(d)) ||
+                groupA.some(
+                  (s) => Boolean(s.followUpOfDispatchRef && dispsB.has(s.followUpOfDispatchRef))
+                ) ||
+                groupB.some(
+                  (s) => Boolean(s.followUpOfDispatchRef && dispsA.has(s.followUpOfDispatchRef))
+                )
+              if (!shareDispOrFollow) return true
+            }
+          }
+        }
+        return false
+      }
+      const unionSeeds = (a: number, b: number, mode: 'strong' | 'worktree' = 'strong'): void => {
+        const ra = findSeedRoot(a)
+        const rb = findSeedRoot(b)
+        if (ra !== rb && !hasConflictingIdentity(ra, rb, mode)) {
+          parentIdx[rb] = ra
+        }
+      }
+
+      const byDispatch = new Map<string, number>()
+      const byTaskId = new Map<string, number>()
+      const byTaskKey = new Map<string, number>()
+      const byAssigneeSession = new Map<string, number>()
+      const byWorktree = new Map<string, number>()
+      for (let i = 0; i < eligibleSeeds.length; i++) {
+        const s = eligibleSeeds[i]
+        if (s.dispatchRef) {
+          if (byDispatch.has(s.dispatchRef)) unionSeeds(byDispatch.get(s.dispatchRef)!, i)
+          else byDispatch.set(s.dispatchRef, i)
+        }
+        if (s.taskId) {
+          if (byTaskId.has(s.taskId)) unionSeeds(byTaskId.get(s.taskId)!, i)
+          else byTaskId.set(s.taskId, i)
+        }
+        if (s.taskKey) {
+          if (byTaskKey.has(s.taskKey)) unionSeeds(byTaskKey.get(s.taskKey)!, i)
+          else byTaskKey.set(s.taskKey, i)
+        }
+        if (s.assigneeSessionId) {
+          if (byAssigneeSession.has(s.assigneeSessionId)) {
+            unionSeeds(byAssigneeSession.get(s.assigneeSessionId)!, i)
+          } else {
+            byAssigneeSession.set(s.assigneeSessionId, i)
+          }
+        }
+      }
+      for (let i = 0; i < eligibleSeeds.length; i++) {
+        const followRef = eligibleSeeds[i].followUpOfDispatchRef
+        if (followRef && byDispatch.has(followRef)) {
+          unionSeeds(byDispatch.get(followRef)!, i)
+        }
+      }
+      for (let i = 0; i < eligibleSeeds.length; i++) {
+        const s = eligibleSeeds[i]
+        if (
+          s.worktreeId &&
+          !s.worktreeId.startsWith('wt:') &&
+          !sharedOrMainWorktreeIds.has(s.worktreeId)
+        ) {
+          if (byWorktree.has(s.worktreeId)) {
+            unionSeeds(byWorktree.get(s.worktreeId)!, i, 'worktree')
+          } else {
+            byWorktree.set(s.worktreeId, i)
+          }
+        }
+      }
+
+      const seedGroups = new Map<number, StandaloneSeed[]>()
+      for (let i = 0; i < eligibleSeeds.length; i++) {
+        const r = findSeedRoot(i)
+        const list = seedGroups.get(r) ?? []
+        list.push(eligibleSeeds[i])
+        seedGroups.set(r, list)
+      }
+      const coordChatGroupCounts = new Map<string, number>()
+      for (const group of seedGroups.values()) {
+        const coordChat = group.find((s) => s.coordinatorChatId)?.coordinatorChatId ?? null
+        if (coordChat && !isChatHome(coordChat, undefined, chatLookup)) {
+          coordChatGroupCounts.set(coordChat, (coordChatGroupCounts.get(coordChat) ?? 0) + 1)
+        }
+      }
+
+      for (const group of seedGroups.values()) {
+        const sortedGroup = [...group].sort((a, b) => b.completedAt - a.completedAt)
+        const latest = sortedGroup[0]
+        const groupCompletedAt = Math.max(...sortedGroup.map((s) => s.completedAt))
+        if (groupCompletedAt <= 0 || params.nowMs - groupCompletedAt > COMPLETED_RETENTION_MS) {
+          continue
+        }
+        const earliestStartedAt = Math.min(
+          ...sortedGroup.map((s) => (s.startedAt > 0 ? s.startedAt : groupCompletedAt))
+        )
+        const initialTaskKey = sortedGroup.find((s) => s.taskKey)?.taskKey ?? null
+        const coordinatorChatId =
+          sortedGroup.find((s) => s.coordinatorChatId)?.coordinatorChatId ?? null
+        const isCoordHome = isChatHome(coordinatorChatId, undefined, chatLookup)
+
+        const { events, discoveredTaskKey } = collectChainEvents({
+          taskKey: initialTaskKey,
+          chatId: coordinatorChatId,
+          isHomeChat: isCoordHome,
+          allEvents,
+          chatLookup,
+          chatTaskKeyByChatId
+        })
+        const groupTaskKey = discoveredTaskKey ?? initialTaskKey
+        if (
+          groupTaskKey &&
+          (allItemTaskKeys.has(groupTaskKey) || activeOrUpperTaskKeys.has(groupTaskKey))
+        ) {
+          continue
+        }
+
+        if (coordinatorChatId && !isCoordHome) {
+          if (
+            findCompatibleActiveIdxByChatId(coordinatorChatId, groupTaskKey) !== null ||
+            isChatOccupiedByCompatibleUpper(coordinatorChatId, groupTaskKey)
+          ) {
+            continue
+          }
+          const itemClaims = allItemChatClaimsByChatId.get(coordinatorChatId)
+          if (
+            itemClaims &&
+            itemClaims.some((claim) =>
+              isPodTaskCompatibleWithOwner(groupTaskKey, claim.taskKey, claim.claimedChildTaskKeys)
+            )
+          ) {
+            continue
+          }
+        }
+
+        const botSeed = sortedGroup.find((s) => s.botId) ?? latest
+        const matchedRealBot = botSeed.botId
+          ? botsById.get(botSeed.botId) ?? botsByNameLower.get(botSeed.botId.toLowerCase()) ?? null
+          : botSeed.botName
+            ? botsByNameLower.get(botSeed.botName.toLowerCase()) ?? null
+            : null
+        const realBotId =
+          matchedRealBot?.id ??
+          (botsById.size === 0 && botSeed.botId && botSeed.botId.toLowerCase() !== 'worker'
+            ? botSeed.botId
+            : null)
+        const displayBotName =
+          matchedRealBot?.name ??
+          botSeed.botName ??
+          (latest.agentName && latest.agentName !== 'worker' ? latest.agentName : 'Worker')
+
+        const threadId = events.find((e) => e.threadId)?.threadId ?? null
+        const fallbackAnchor =
+          sortedGroup.find((s) => s.dispatchRef)?.dispatchRef ??
+          sortedGroup.find((s) => s.taskId)?.taskId ??
+          sortedGroup.find((s) => s.worktreeId)?.worktreeId ??
+          sortedGroup.find((s) => s.assigneeSessionId)?.assigneeSessionId ??
+          `standalone:${groupCompletedAt}`
+        const isSharedCoordChatAcrossStandalone = Boolean(
+          !isCoordHome &&
+            coordinatorChatId &&
+            (coordChatGroupCounts.get(coordinatorChatId) ?? 0) > 1
+        )
+        const pipelineKey = extractPipelineKey({
+          taskKey: groupTaskKey,
+          threadId,
+          botId: realBotId ?? 'standalone',
+          chatId: !isCoordHome && !isSharedCoordChatAcrossStandalone ? coordinatorChatId : null,
+          fallbackId:
+            isSharedCoordChatAcrossStandalone && coordinatorChatId
+              ? `${coordinatorChatId}:${fallbackAnchor}`
+              : fallbackAnchor
+        })
+        if (
+          upperPipelineKeys.has(pipelineKey) ||
+          seenLowerKeys.has(pipelineKey) ||
+          seenCompletedKeys.has(pipelineKey) ||
+          allItemPipelineKeys.has(pipelineKey)
+        ) {
+          continue
+        }
+        seenCompletedKeys.add(pipelineKey)
+
+        const groupStatus: CompletedPipelineStatus = sortedGroup.every(
+          (s) => s.status === 'canceled'
+        )
+          ? 'canceled'
+          : 'done'
+        const rawTitle =
+          sortedGroup.find((s) => s.titleCandidate && s.titleCandidate !== '独立任务已完成')
+            ?.titleCandidate ?? latest.titleCandidate
+        const cleanTitle = cleanPipelineTitle(rawTitle, groupTaskKey, botsByNameLower)
+        const closeNote = sortedGroup.find((s) => s.closeNote)?.closeNote ?? null
+
+        // Deduplicate worker pods within the standalone task group
+        const dispatchByAssigneeInGroup = new Map<string, string>()
+        for (const s of sortedGroup) {
+          if (s.assigneeSessionId && s.dispatchRef && !dispatchByAssigneeInGroup.has(s.assigneeSessionId)) {
+            dispatchByAssigneeInGroup.set(s.assigneeSessionId, s.dispatchRef)
+          }
+        }
+        const podRecByKey = new Map<string, WorktreePodRecord>()
+        for (const s of [...sortedGroup].reverse()) {
+          const canonicalDisp =
+            s.dispatchRef ??
+            (s.assigneeSessionId ? dispatchByAssigneeInGroup.get(s.assigneeSessionId) ?? null : null)
+          const podDedupKey =
+            (canonicalDisp ? `disp:${canonicalDisp}` : null) ??
+            (s.assigneeSessionId ? `sess:${s.assigneeSessionId}` : null) ??
+            (s.worktreeId ? `wt:${s.worktreeId}` : null) ??
+            `seed:${s.completedAt}:${s.titleCandidate}`
+          const podStatus: WorkerPodStatus =
+            groupStatus === 'canceled' ? 'stopped' : 'completed'
+          const podId =
+            (canonicalDisp ? `dispatch:${canonicalDisp}` : null) ??
+            (s.assigneeSessionId ? `session:${s.assigneeSessionId}` : null) ??
+            (s.worktreeId ? `wt:${s.worktreeId}` : podDedupKey)
+          const existing = podRecByKey.get(podDedupKey)
+          const cleanWorktreeId =
+            s.worktreeId && !s.worktreeId.startsWith('wt:') ? s.worktreeId : existing?.pod.worktreeId ?? null
+          podRecByKey.set(podDedupKey, {
+            pod: {
+              podId: existing?.pod.podId ?? podId,
+              status: podStatus,
+              agentName: s.agentName !== 'worker' ? s.agentName : existing?.pod.agentName ?? s.agentName,
+              branch: s.branch ?? existing?.pod.branch ?? null,
+              taskSummary: s.summaryCandidate || existing?.pod.taskSummary || cleanTitle,
+              startedAt: Math.min(existing?.pod.startedAt ?? s.startedAt, s.startedAt),
+              settledAt: Math.max(existing?.pod.settledAt ?? s.completedAt, s.completedAt),
+              ...(canonicalDisp || existing?.dispatchRef
+                ? { dispatchRef: canonicalDisp ?? existing?.dispatchRef ?? null }
+                : {}),
+              ...(s.assigneeSessionId || existing?.agentChatId
+                ? { sessionId: s.assigneeSessionId ?? existing?.agentChatId ?? null }
+                : {}),
+              terminalHandle: null,
+              worktreeId: cleanWorktreeId,
+              workspaceKind: s.workspaceKind,
+              hostId: 'local'
+            },
+            botId: realBotId,
+            botName: displayBotName,
+            taskKey: groupTaskKey,
+            parentChatId: coordinatorChatId,
+            agentChatId: s.assigneeSessionId ?? existing?.agentChatId ?? null,
+            linkedItemNumbers: [],
+            linkedItemUids: [],
+            explicitItemNumbers: [],
+            explicitScopedItemKeys: [],
+            externalLinks: mergeLinks(existing?.externalLinks ?? [], s.externalLinks),
+            dispatchRef: canonicalDisp ?? existing?.dispatchRef ?? null
+          })
+        }
+        const groupPodRecords = Array.from(podRecByKey.values())
+
+        const relayChain = buildRelayChain({
+          currentBot: { id: realBotId, name: displayBotName },
+          currentChatId: coordinatorChatId,
+          isWaitingOwner: false,
+          isTailWorking: false,
+          terminalStatus: groupStatus,
+          updatedAt: earliestStartedAt,
+          events,
+          titleCandidates: sortedGroup.flatMap((s) => [s.coordinatorTitle, s.titleCandidate]),
+          botsByNameLower,
+          openChatIdsByBotId,
+          fetchedChatsBotIds,
+          currentSummary: closeNote
+            ? truncateSingleLine(closeNote, MAX_HANDOFF_SUMMARY_CHARS)
+            : truncateSingleLine(cleanTitle, MAX_HANDOFF_SUMMARY_CHARS),
+          currentAssignmentSummary: cleanTitle,
+          currentOutputMarkdown: closeNote,
+          chatLookup,
+          taskKey: groupTaskKey,
+          podRecords: groupPodRecords
+        })
+
+        let externalLinks: InboxExternalLink[] = []
+        for (const s of sortedGroup) {
+          externalLinks = mergeLinks(externalLinks, s.externalLinks)
+        }
+        externalLinks = mergeLinks(
+          externalLinks,
+          relayChain.flatMap((n) => n.links)
+        )
+
+        completedPipelines.push({
+          pipelineKey,
+          taskKey: groupTaskKey,
+          title: cleanTitle,
+          status: groupStatus,
+          currentBotId: realBotId ?? '',
+          currentBotName: displayBotName,
+          currentChatId: coordinatorChatId,
+          itemNumber: null,
+          relayChain,
+          closeNote,
+          externalLinks,
+          completedAt: groupCompletedAt,
+          updatedAt: groupCompletedAt
+        })
+      }
+    }
+  }
+
   completedPipelines.sort((a, b) => {
+    if (b.completedAt !== a.completedAt) {
+      return b.completedAt - a.completedAt
+    }
     if (b.updatedAt !== a.updatedAt) {
       return b.updatedAt - a.updatedAt
     }

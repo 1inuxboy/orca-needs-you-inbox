@@ -43,6 +43,7 @@ import {
   type RawBotChat,
   type RawBotItem,
   type RawBotSummary,
+  type RawCompletedDispatchRecord,
   type RawItemEvent,
   type RawItemShowResult,
   type RawOrchestrationMessage,
@@ -685,9 +686,21 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
     const wtMap = params.worktreePathById ?? latestWorktreePathById
     const selectors: string[] = []
+    const seenSelectors = new Set<string>()
+    const addSelector = (wtId: string | null | undefined): void => {
+      if (!wtId) return
+      const resolved = wtMap.get(wtId) ?? wtId
+      if (!seenSelectors.has(resolved)) {
+        seenSelectors.add(resolved)
+        selectors.push(resolved)
+      }
+    }
     for (const pod of params.workerPods) {
-      if (pod.worktreeId) {
-        selectors.push(wtMap.get(pod.worktreeId) ?? pod.worktreeId)
+      addSelector(pod.worktreeId)
+    }
+    for (const node of params.relayChain) {
+      for (const pod of node.workerPods ?? []) {
+        addSelector(pod.worktreeId)
       }
     }
     return {
@@ -1175,7 +1188,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         ),
         runOrcaJson<WorktreePsResult>(
           cliRunner,
-          ['worktree', 'ps', '--since', '24h', '--limit', '100', '--json'],
+          ['worktree', 'ps', '--since', '7d', '--limit', '100', '--json'],
           { timeoutMs: phase1Timeout, signal }
         )
       ])
@@ -1414,6 +1427,96 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
         if (sig.taskKey) {
           activeTaskKeys.add(sig.taskKey)
+        }
+      }
+
+      let recentCompletedDispatches: RawCompletedDispatchRecord[] = []
+      if (tokenDiagnosticsEnabled) {
+        try {
+          recentCompletedDispatches = await tokenEngine.readRecentCompletedDispatches({
+            nowMs: pollReferenceNow,
+            worktrees: rawWorktrees,
+            bots
+          })
+        } catch {
+          recentCompletedDispatches = []
+        }
+      }
+      for (const rec of recentCompletedDispatches) {
+        if (rec.botId) {
+          activeBotIds.add(rec.botId)
+        }
+        if (rec.coordinatorChatId) {
+          trackedChatIds.add(normalizeChatId(rec.coordinatorChatId))
+        }
+      }
+
+      const botsByIdLookup = new Map(bots.map((b) => [b.id, b]))
+      const botsByNameLookup = new Map(bots.map((b) => [b.name.trim().toLowerCase(), b]))
+      for (const wt of rawWorktrees) {
+        if (!wt || typeof wt !== 'object' || wt.botHome === true || wt.isArchived === true) {
+          continue
+        }
+        const hostId = typeof wt.hostId === 'string' && wt.hostId.trim() ? wt.hostId.trim() : 'local'
+        if (hostId !== 'local') continue
+        const agents = Array.isArray(wt.agents) ? wt.agents : []
+        const wtStatus = typeof wt.status === 'string' ? wt.status.trim().toLowerCase() : ''
+        const wtLiveTerms =
+          typeof wt.liveTerminalCount === 'number' && Number.isFinite(wt.liveTerminalCount)
+            ? wt.liveTerminalCount
+            : 0
+        const wtKind =
+          typeof wt.workspaceKind === 'string' ? wt.workspaceKind.trim().toLowerCase() : ''
+        const isUserActiveWt =
+          wtStatus === 'active' ||
+          wtStatus === 'working' ||
+          wtLiveTerms > 0 ||
+          wt.hasAttachedPty === true ||
+          wtKind === 'folder-workspace'
+        const hasDoneAgent = agents.some((a) => {
+          if (!a || typeof a !== 'object') return false
+          const mainObj =
+            a.mainAgent && typeof a.mainAgent === 'object'
+              ? (a.mainAgent as Record<string, unknown>)
+              : null
+          if (a.interrupted === true || mainObj?.interrupted === true) return false
+          const st = typeof a.state === 'string' ? a.state.trim().toLowerCase() : ''
+          const mainSt = typeof mainObj?.state === 'string' ? mainObj.state.trim().toLowerCase() : ''
+          if (st !== 'done' && st !== 'completed' && mainSt !== 'done' && mainSt !== 'completed') {
+            return false
+          }
+          const outcome =
+            (typeof mainObj?.outcome === 'string' ? mainObj.outcome.trim().toLowerCase() : '') ||
+            (typeof a.outcome === 'string' ? a.outcome.trim().toLowerCase() : '')
+          if (
+            outcome === 'failed' ||
+            outcome === 'failure' ||
+            outcome === 'error' ||
+            outcome === 'abandoned' ||
+            outcome === 'stopped' ||
+            outcome === 'interrupted'
+          ) {
+            return false
+          }
+          const ts = toEpochMs(a.updatedAt, toEpochMs(wt.lastActivityAt, toEpochMs(a.stateStartedAt, 0)))
+          if (ts <= 0 || ts < recentClosedCutoff) return false
+          const hasParent = typeof a.parentPaneKey === 'string' && a.parentPaneKey.trim().length > 0
+          const hasTaskTitle = typeof a.taskTitle === 'string' && a.taskTitle.trim().length > 0
+          const hasTaskPrompt =
+            typeof a.prompt === 'string' &&
+            (a.prompt.includes('=== TASK ===') ||
+              /Your coordinator's Orca session ID is:/i.test(a.prompt) ||
+              /--dispatch-id\s+ctx_/i.test(a.prompt))
+          const hasDispatchCred = hasParent || hasTaskPrompt || a.structuredHostOwned === true
+          return hasDispatchCred || (wt.isMainWorktree !== true && !isUserActiveWt && hasTaskTitle)
+        })
+        if (!hasDoneAgent) continue
+        const rawBot = typeof wt.bot === 'string' ? wt.bot.trim() : ''
+        const matchedBot = rawBot
+          ? botsByIdLookup.get(rawBot) ?? botsByNameLookup.get(rawBot.toLowerCase()) ?? null
+          : null
+        if (matchedBot) {
+          activeBotIds.add(matchedBot.id)
         }
       }
 
@@ -1725,6 +1828,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               terminals: rawTerminals,
               chatsByBotId,
               extraKnownChatItems: dbKnownChatItems,
+              completedDispatches: recentCompletedDispatches,
               nowMs
             })
 
@@ -1737,6 +1841,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           const lowerKeys = new Set(aggregated.activePipelines.map((p) => p.pipelineKey))
           const preservedPipelines = (currentSnapshot.activePipelines ?? []).filter(
             (p) =>
+              Boolean(p.currentBotId) &&
+              p.currentBotId.toLowerCase() !== 'worker' &&
               !succeededBotIds.has(p.currentBotId) &&
               !lowerKeys.has(p.pipelineKey) &&
               (!p.taskKey || !upperTaskKeys.has(p.taskKey))
@@ -1752,6 +1858,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           const completedKeys = new Set(aggregated.completedPipelines.map((p) => p.pipelineKey))
           const preservedCompleted = (currentSnapshot.completedPipelines ?? []).filter(
             (p) =>
+              Boolean(p.currentBotId) &&
+              p.currentBotId.toLowerCase() !== 'worker' &&
               !succeededBotIds.has(p.currentBotId) &&
               !completedKeys.has(p.pipelineKey) &&
               !activeOrUpperKeys.has(p.pipelineKey) &&
@@ -1759,7 +1867,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               nowMs - p.completedAt <= COMPLETED_RETENTION_MS
           )
           mergedCompletedPipelines = [...aggregated.completedPipelines, ...preservedCompleted]
-            .sort((a, b) => b.updatedAt - a.updatedAt)
+            .sort((a, b) => {
+              if (b.completedAt !== a.completedAt) return b.completedAt - a.completedAt
+              return b.updatedAt - a.updatedAt
+            })
             .slice(0, MAX_COMPLETED_PIPELINES)
 
           const partialChatTitleByChatId = new Map<string, string>()
@@ -2497,7 +2608,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   const openChat = async (botId: string, chatId: string, signal: AbortSignal) => {
     const cleanBotId = typeof botId === 'string' ? botId.trim() : ''
     const cleanChatId = typeof chatId === 'string' ? normalizeChatId(chatId) : ''
-    if (!cleanBotId || !cleanChatId) {
+    if (!cleanBotId || cleanBotId.toLowerCase() === 'worker' || !cleanChatId) {
       throw new InboxRpcError(
         'invalid_params',
         '该节点暂无可跳转的具体子会话记录，无法精准打开。'
@@ -2605,9 +2716,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         ? new Set(
             input.botIds
               .map((id) => (typeof id === 'string' ? id.trim() : ''))
-              .filter(Boolean)
+              .filter((id) => Boolean(id && id.toLowerCase() !== 'worker'))
           )
         : null
+    if (requestedIds !== null && requestedIds.size === 0) {
+      return { avatars: {} }
+    }
 
     let dirents: fs.Dirent[]
     try {
