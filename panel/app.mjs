@@ -41,6 +41,7 @@ export function bootstrapPanel() {
     let explainerFocusTarget = pendingExplainerFocus
     /** @type {{ action: string; cardKey: string } | null} */
     let foldFocusTarget = null
+    let workerToggleFocusKey = null
     pendingExplainerFocus = null
 
     if (activeEl instanceof HTMLTextAreaElement && activeEl.dataset.draftUid) {
@@ -73,6 +74,13 @@ export function bootstrapPanel() {
         action: activeEl.dataset.action,
         cardKey: activeEl.dataset.cardKey
       }
+    } else if (
+      !explainerFocusTarget &&
+      activeEl instanceof HTMLElement &&
+      activeEl.dataset?.action === 'toggle-worker-pods' &&
+      activeEl.dataset.workerScopeKey
+    ) {
+      workerToggleFocusKey = activeEl.dataset.workerScopeKey
     }
 
     root.innerHTML = html
@@ -102,6 +110,12 @@ export function bootstrapPanel() {
       const restoredFoldBtn = root.querySelector(foldSelector)
       if (restoredFoldBtn instanceof HTMLElement && !(/** @type {any} */ (restoredFoldBtn).disabled)) {
         restoredFoldBtn.focus({ preventScroll: true })
+      }
+    } else if (workerToggleFocusKey) {
+      const toggleSelector = `button[data-action="toggle-worker-pods"][data-worker-scope-key="${escapeCssAttr(workerToggleFocusKey)}"]`
+      const restoredToggleBtn = root.querySelector(toggleSelector)
+      if (restoredToggleBtn instanceof HTMLElement && !(/** @type {any} */ (restoredToggleBtn).disabled)) {
+        restoredToggleBtn.focus({ preventScroll: true })
       }
     }
 
@@ -341,6 +355,15 @@ export function bootstrapPanel() {
       const botId = actionEl.dataset.botId ?? ''
       const chatId = actionEl.dataset.chatId ?? ''
       void ctrl.openChat(botId, chatId)
+      return
+    }
+
+    if (action === 'toggle-worker-pods') {
+      ev.preventDefault()
+      const scopeKey = actionEl.dataset.workerScopeKey ?? ''
+      if (scopeKey) {
+        ctrl.toggleWorkerPods(scopeKey)
+      }
       return
     }
 

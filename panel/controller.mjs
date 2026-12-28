@@ -903,6 +903,9 @@ export function createPanelController(options) {
   // undefined -> use zone default; null -> explicitly collapsed by user; string -> selected nodeId
   /** @type {Record<string, string | null | undefined>} */
   const selectedNodeByCardKey = {}
+  // Per-node child worker history expand state (preserved across periodic snapshot refreshes)
+  /** @type {Record<string, boolean>} */
+  const expandedWorkersByNodeKey = {}
 
   /** @type {Record<string, string>} */
   const draftsByUid = {}
@@ -1810,17 +1813,79 @@ export function createPanelController(options) {
     return `<div class="relay-chain" role="list">${parts.join('')}</div>`
   }
 
+  const MAX_VISIBLE_SETTLED_WORKERS = 2
+
+  /**
+   * @param {WorkerPod} pod
+   * @returns {boolean}
+   */
+  function isActiveWorkerPod(pod) {
+    return pod.status === 'running' || pod.status === 'blocked' || pod.status === 'waiting'
+  }
+
+  /**
+   * @param {WorkerPod} pod
+   * @returns {number}
+   */
+  function getWorkerPodRecencyMs(pod) {
+    if (typeof pod.settledAt === 'number' && Number.isFinite(pod.settledAt)) {
+      return pod.settledAt
+    }
+    if (typeof pod.startedAt === 'number' && Number.isFinite(pod.startedAt)) {
+      return pod.startedAt
+    }
+    return 0
+  }
+
   /**
    * @param {readonly WorkerPod[]} pods
    * @param {number} nowMs
+   * @param {string} [workerScopeKey]
    * @returns {string}
    */
-  function renderWorkerPodsHtml(pods, nowMs) {
+  function renderWorkerPodsHtml(pods, nowMs, workerScopeKey = '') {
     if (!pods || pods.length === 0) {
       return ''
     }
-    const items = pods.map((pod, idx) => {
-      const treeBranch = idx === pods.length - 1 ? '└─' : '├─'
+
+    /** @type {number[]} */
+    const settledIndices = []
+    for (let i = 0; i < pods.length; i++) {
+      if (!isActiveWorkerPod(pods[i])) {
+        settledIndices.push(i)
+      }
+    }
+
+    const hasCollapsible = settledIndices.length > MAX_VISIBLE_SETTLED_WORKERS
+    const isExpanded = Boolean(hasCollapsible && workerScopeKey && expandedWorkersByNodeKey[workerScopeKey])
+    /** @type {Set<number>} */
+    const hiddenIndexSet = new Set()
+    let hiddenFailedCount = 0
+
+    if (hasCollapsible) {
+      const sortedSettledByRecency = settledIndices
+        .slice()
+        .sort((a, b) => getWorkerPodRecencyMs(pods[b]) - getWorkerPodRecencyMs(pods[a]) || a - b)
+      const latestSettledSet = new Set(sortedSettledByRecency.slice(0, MAX_VISIBLE_SETTLED_WORKERS))
+      for (const idx of settledIndices) {
+        if (!latestSettledSet.has(idx)) {
+          hiddenIndexSet.add(idx)
+          if (pods[idx].status === 'failed') {
+            hiddenFailedCount++
+          }
+        }
+      }
+    }
+
+    const hiddenCount = hiddenIndexSet.size
+    const visiblePods =
+      hasCollapsible && !isExpanded
+        ? pods.filter((_, idx) => !hiddenIndexSet.has(idx))
+        : pods
+
+    const items = visiblePods.map((pod, idx) => {
+      const isLastRow = !hasCollapsible && idx === visiblePods.length - 1
+      const treeBranch = isLastRow ? '└─' : '├─'
       const isRunning = pod.status === 'running'
       const isPaused = pod.status === 'blocked' || pod.status === 'waiting'
       const isSettled = !isRunning && !isPaused
@@ -1923,6 +1988,34 @@ export function createPanelController(options) {
         </div>
       `
     })
+
+    if (hasCollapsible) {
+      const toggleCaret = isExpanded ? '▾' : '▸'
+      const toggleLabel = isExpanded
+        ? `收起较早的 ${hiddenCount} 条历史子 Worker`
+        : `展开其余 ${hiddenCount} 条历史子 Worker`
+      const failedHintHtml =
+        !isExpanded && hiddenFailedCount > 0
+          ? `<span class="worker-pods-toggle-failed">· ${hiddenFailedCount} 失败</span>`
+          : ''
+      items.push(`
+        <div class="worker-pod-row worker-pod-toggle-row">
+          <span class="worker-tree-branch" aria-hidden="true">└─</span>
+          <button
+            type="button"
+            class="worker-pods-toggle-btn${isExpanded ? ' is-expanded' : ''}"
+            data-action="toggle-worker-pods"
+            data-worker-scope-key="${escapeHtml(workerScopeKey)}"
+            aria-expanded="${isExpanded ? 'true' : 'false'}"
+          >
+            <span class="worker-pods-toggle-caret" aria-hidden="true">${toggleCaret}</span>
+            <span class="worker-pods-toggle-label">${escapeHtml(toggleLabel)}</span>
+            ${failedHintHtml}
+          </button>
+        </div>
+      `)
+    }
+
     return `<div class="inspector-pods" role="list" aria-label="旗下子 Worker 列表">${items.join('')}</div>`
   }
 
@@ -2119,6 +2212,7 @@ export function createPanelController(options) {
 
   /**
    * @param {{
+   *   cardKey?: string | null
    *   node: RelayNode
    *   chain: readonly RelayNode[]
    *   hopIndex: number
@@ -2219,7 +2313,8 @@ export function createPanelController(options) {
         : isApprovalNode
           ? (params.fallbackPods ?? [])
           : []
-    const podsHtml = renderWorkerPodsHtml(pods, nowMs)
+    const workerScopeKey = `${params.cardKey || params.pipelineKey || 'card'}:${node.nodeId || `hop-${hopIndex}`}`
+    const podsHtml = renderWorkerPodsHtml(pods, nowMs, workerScopeKey)
 
     const links =
       node.links && node.links.length > 0
@@ -4029,6 +4124,7 @@ export function createPanelController(options) {
         ${
           selectedNode
             ? renderNodeInspectorHtml({
+                cardKey,
                 node: selectedNode,
                 chain,
                 hopIndex: selectedIdx,
@@ -4091,6 +4187,7 @@ export function createPanelController(options) {
         ${
           selectedNode
             ? renderNodeInspectorHtml({
+                cardKey,
                 node: selectedNode,
                 chain,
                 hopIndex: selectedIdx,
@@ -4145,6 +4242,7 @@ export function createPanelController(options) {
         ${
           selectedNode
             ? renderNodeInspectorHtml({
+                cardKey,
                 node: selectedNode,
                 chain,
                 hopIndex: selectedIdx,
@@ -5500,6 +5598,17 @@ export function createPanelController(options) {
       }
     },
 
+    /**
+     * @param {string} nodeScopeKey
+     */
+    toggleWorkerPods(nodeScopeKey) {
+      if (!nodeScopeKey) {
+        return
+      }
+      expandedWorkersByNodeKey[nodeScopeKey] = !expandedWorkersByNodeKey[nodeScopeKey]
+      notifyRender()
+    },
+
     getState() {
       return {
         snapshot,
@@ -5511,6 +5620,7 @@ export function createPanelController(options) {
         openExplainerByCardKey: { ...openExplainerByCardKey },
         healthyMetricsOpenByCardKey: { ...healthyMetricsOpenByCardKey },
         botBreakdownOpenByCardKey: { ...botBreakdownOpenByCardKey },
+        expandedWorkersByNodeKey: { ...expandedWorkersByNodeKey },
         isAgentsMdModalOpen: Boolean(agentsMdModal),
         agentsMdModalPipelineKey: agentsMdModal?.pipelineKey ?? null,
         agentsMdModalScopeKey: agentsMdModal?.scopeKey ?? null,
