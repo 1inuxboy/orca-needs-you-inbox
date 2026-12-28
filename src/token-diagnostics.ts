@@ -4,16 +4,19 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
+  areTaskKeysSuffixCompatible,
   buildItemSliceKey,
   classifyAuthoritativeTriggerToken,
   extractItemOwnTaskKey,
   extractTaskKey,
   normalizeChatId,
   normalizeDispatchRef,
+  pickCanonicalTaskKey,
   toEpochMs,
   type ChatTriggerOrigin,
   type RawBotSummary,
   type RawCompletedDispatchRecord,
+  type RawTerminalEntry,
   type RawWorktreeEntry
 } from './domain.ts'
 import {
@@ -2555,6 +2558,7 @@ export function createTokenDiagnosticsEngine(deps: {
           }
 
           let isSharedHomeByDb = false
+          const extraCompatibleLinkUids = new Set<string>()
           if (chatId) {
             const chatQueryKeys = Array.from(
               new Set(
@@ -2600,9 +2604,45 @@ export function createTokenDiagnosticsEngine(deps: {
               updatedAt: number | null
               closedAt: number | null
             }> = []
+            const sessionCandidateTaskKeys: string[] = []
+            if (!isKnownHomeSession) {
+              if (target.taskKey) {
+                sessionCandidateTaskKeys.push(target.taskKey)
+              }
+              for (const cr of chatRows) {
+                const tk = extractItemOwnTaskKey(typeof cr.title === 'string' ? cr.title : '')
+                if (tk) sessionCandidateTaskKeys.push(tk)
+              }
+            }
+            const upgradeNonHomeRowTaskKey = (rawRowTk: string | null): string | null => {
+              if (!rawRowTk || isKnownHomeSession) return rawRowTk
+              const compatibles = new Set<string>()
+              for (const cand of sessionCandidateTaskKeys) {
+                if (
+                  cand &&
+                  cand.length > rawRowTk.length &&
+                  areTaskKeysSuffixCompatible(rawRowTk, cand)
+                ) {
+                  compatibles.add(cand)
+                }
+              }
+              if (compatibles.size === 0) return rawRowTk
+              let longest = ''
+              for (const c of compatibles) {
+                if (c.length > longest.length) longest = c
+              }
+              for (const c of compatibles) {
+                if (c !== longest && !areTaskKeysSuffixCompatible(c, longest)) {
+                  return rawRowTk
+                }
+              }
+              return pickCanonicalTaskKey(rawRowTk, longest)
+            }
+
             for (const cr of chatRows) {
               const titleStr = typeof cr.title === 'string' ? cr.title : ''
-              const rowTaskKey = extractItemOwnTaskKey(titleStr)
+              const rawRowTaskKey = extractItemOwnTaskKey(titleStr)
+              const rowTaskKey = upgradeNonHomeRowTaskKey(rawRowTaskKey)
               const crUid = typeof cr.uid === 'string' ? cr.uid : ''
               const crNum =
                 typeof cr.number === 'number' && Number.isFinite(cr.number) ? cr.number : null
@@ -2623,11 +2663,17 @@ export function createTokenDiagnosticsEngine(deps: {
               const crClosed = parseIsoOrEpochMs(cr.closed_at)
               const isRowClosed =
                 crStatus === 'done' || crStatus === 'canceled' || crClosed !== null
+              const matchesTargetTaskKey = Boolean(
+                target.taskKey &&
+                  rowTaskKey &&
+                  (rowTaskKey === target.taskKey ||
+                    (!isKnownHomeSession && areTaskKeysSuffixCompatible(rowTaskKey, target.taskKey)))
+              )
               const isStaleClosedOnActiveItemlessNode = Boolean(
                 itemNumber === null &&
                   !target.isCompleted &&
                   isRowClosed &&
-                  (isActiveItemlessNode || !target.taskKey || rowTaskKey !== target.taskKey)
+                  (isActiveItemlessNode || !matchesTargetTaskKey)
               )
               if (isStaleClosedOnActiveItemlessNode) {
                 skippedStaleClosedForActiveNode = true
@@ -2644,8 +2690,7 @@ export function createTokenDiagnosticsEngine(deps: {
               }
               if (
                 crUid &&
-                target.taskKey &&
-                rowTaskKey === target.taskKey &&
+                matchesTargetTaskKey &&
                 !isStaleClosedOnActiveItemlessNode
               ) {
                 matchingTaskRows.push({
@@ -2659,7 +2704,7 @@ export function createTokenDiagnosticsEngine(deps: {
               }
               if (!uid && crUid && chatRows.length === 1 && !isKnownHomeSession) {
                 const hasTaskConflict = Boolean(
-                  target.taskKey && rowTaskKey && rowTaskKey !== target.taskKey
+                  target.taskKey && rowTaskKey && !matchesTargetTaskKey
                 )
                 if (!hasTaskConflict && !isStaleClosedOnActiveItemlessNode) {
                   uid = crUid
@@ -2694,12 +2739,28 @@ export function createTokenDiagnosticsEngine(deps: {
               })
               chatSiblingsByChatId.set(chatId, siblings)
             }
+            if (!isKnownHomeSession && !node.reusedSession && !node.sharedSession) {
+              for (const mr of matchingTaskRows) {
+                const isPriorClosedRound =
+                  (mr.status === 'done' || mr.status === 'canceled' || mr.closedAt !== null) &&
+                  (itemNumber === null ||
+                    (mr.number !== null && mr.number < itemNumber) ||
+                    (createdAt !== null && mr.createdAt !== null && mr.createdAt < createdAt))
+                if (mr.uid && isPriorClosedRound) {
+                  extraCompatibleLinkUids.add(mr.uid)
+                }
+              }
+            }
           }
 
+          const uidsForLinks = new Set<string>(extraCompatibleLinkUids)
           if (uid) {
-            itemUidsToQuery.add(uid)
+            uidsForLinks.add(uid)
+          }
+          for (const linkUid of uidsForLinks) {
+            itemUidsToQuery.add(linkUid)
             if (linksStmt) {
-              const links = linksStmt.all(uid)
+              const links = linksStmt.all(linkUid)
               for (const l of links) {
                 addDispatchRef(l.ref as string | undefined, node.displayName, {
                   nodeId: node.nodeId,
@@ -4324,6 +4385,219 @@ export function createTokenDiagnosticsEngine(deps: {
       return out
     },
 
+    async readActiveWorkerTerminals(): Promise<RawTerminalEntry[]> {
+      if (!(await fileStatOrNull(orchDbPath))) {
+        return []
+      }
+      const entries: RawTerminalEntry[] = []
+      const seenHandles = new Set<string>()
+      const blockedHandles = new Set<string>()
+      const isTerminalDcStatus = (st: string): boolean =>
+        st === 'completed' ||
+        st === 'done' ||
+        st === 'succeeded' ||
+        st === 'failed' ||
+        st === 'failure' ||
+        st === 'error' ||
+        st === 'canceled' ||
+        st === 'cancelled' ||
+        st === 'stopped' ||
+        st === 'abandoned' ||
+        st === 'interrupted' ||
+        st === 'timeout' ||
+        st === 'crash' ||
+        st === 'killed' ||
+        st === 'terminated'
+      const isActiveDcStatus = (st: string): boolean =>
+        st === 'dispatched' ||
+        st === 'in_progress' ||
+        st === 'ready' ||
+        st === 'blocked' ||
+        st === 'running' ||
+        st === 'waiting'
+      const parseExecutionHostId = (rawHostScope: unknown): string => {
+        if (typeof rawHostScope !== 'string' || !rawHostScope.trim()) {
+          return 'local'
+        }
+        const trimmed = rawHostScope.trim()
+        if (!trimmed.startsWith('{')) {
+          return trimmed
+        }
+        try {
+          const parsed = JSON.parse(trimmed) as Record<string, unknown>
+          if (typeof parsed.hostId === 'string' && parsed.hostId.trim()) {
+            return parsed.hostId.trim()
+          }
+          if (parsed.kind === 'local') {
+            return 'local'
+          }
+        } catch {
+          // ignore malformed host_scope json
+        }
+        return 'local'
+      }
+      const extractPaneSessionId = (paneKey: string | null): string | null => {
+        if (!paneKey) return null
+        const m = /^structured-agent-session-([^:]+)/.exec(paneKey)
+        return m?.[1] ? stripSessionPrefix(m[1]) : null
+      }
+
+      withReadOnlySqlite(orchDbPath, (db) => {
+        const wtrCols = getTableColumns(db, 'worker_terminal_resources')
+        const dcCols = getTableColumns(db, 'dispatch_contexts')
+        const hasDc = dcCols.has('id')
+
+        if (wtrCols.has('terminal_handle')) {
+          const ownerCol = wtrCols.has('owner_dispatch_id')
+            ? 'wtr.owner_dispatch_id'
+            : 'NULL'
+          const originCol = wtrCols.has('origin_dispatch_id')
+            ? 'wtr.origin_dispatch_id'
+            : 'NULL'
+          const joinExpr =
+            hasDc && (wtrCols.has('owner_dispatch_id') || wtrCols.has('origin_dispatch_id'))
+              ? `LEFT JOIN dispatch_contexts dc ON dc.id = COALESCE(${ownerCol}, ${originCol})`
+              : ''
+          const selParts = [
+            'wtr.terminal_handle AS terminal_handle',
+            wtrCols.has('pane_key') ? 'wtr.pane_key AS pane_key' : 'NULL AS pane_key',
+            wtrCols.has('worktree_id') ? 'wtr.worktree_id AS worktree_id' : 'NULL AS worktree_id',
+            `${ownerCol} AS owner_dispatch_id`,
+            `${originCol} AS origin_dispatch_id`,
+            wtrCols.has('ownership_state')
+              ? 'wtr.ownership_state AS ownership_state'
+              : 'NULL AS ownership_state',
+            wtrCols.has('release_state')
+              ? 'wtr.release_state AS release_state'
+              : 'NULL AS release_state',
+            wtrCols.has('host_scope') ? 'wtr.host_scope AS host_scope' : 'NULL AS host_scope',
+            joinExpr && dcCols.has('assignee_orca_session_id')
+              ? 'dc.assignee_orca_session_id AS assignee_sid'
+              : 'NULL AS assignee_sid',
+            joinExpr && dcCols.has('status') ? 'dc.status AS dc_status' : 'NULL AS dc_status',
+            joinExpr && dcCols.has('completed_at')
+              ? 'dc.completed_at AS dc_completed_at'
+              : 'NULL AS dc_completed_at'
+          ]
+          const rows = db
+            .prepare(
+              `SELECT ${selParts.join(', ')} FROM worker_terminal_resources wtr ${joinExpr} ORDER BY wtr.rowid DESC LIMIT 200`
+            )
+            .all() as Array<Record<string, unknown>>
+          for (const r of rows) {
+            const handle =
+              typeof r.terminal_handle === 'string' ? r.terminal_handle.trim() : ''
+            if (!handle || seenHandles.has(handle) || blockedHandles.has(handle)) continue
+            const ownershipState =
+              typeof r.ownership_state === 'string'
+                ? r.ownership_state.trim().toLowerCase()
+                : ''
+            const releaseState =
+              typeof r.release_state === 'string' ? r.release_state.trim().toLowerCase() : ''
+            const dcStatus =
+              typeof r.dc_status === 'string' ? r.dc_status.trim().toLowerCase() : ''
+            const dcCompletedAtMs = parseIsoOrEpochMs(r.dc_completed_at)
+            if (
+              ownershipState === 'released' ||
+              releaseState === 'released' ||
+              releaseState === 'release_pending' ||
+              dcCompletedAtMs !== null ||
+              (dcStatus !== '' && isTerminalDcStatus(dcStatus))
+            ) {
+              blockedHandles.add(handle)
+              continue
+            }
+            const paneKey =
+              typeof r.pane_key === 'string' && r.pane_key.trim() ? r.pane_key.trim() : null
+            const worktreeId =
+              typeof r.worktree_id === 'string' && r.worktree_id.trim()
+                ? r.worktree_id.trim()
+                : null
+            const dispatchId =
+              cleanDispatchId(r.owner_dispatch_id as string | undefined) ||
+              cleanDispatchId(r.origin_dispatch_id as string | undefined) ||
+              null
+            const sessionId =
+              stripSessionPrefix(
+                typeof r.assignee_sid === 'string' ? r.assignee_sid : undefined
+              ) ?? extractPaneSessionId(paneKey)
+            seenHandles.add(handle)
+            entries.push({
+              handle,
+              recordedPaneKey: paneKey,
+              worktreeId,
+              dispatchId,
+              sessionId,
+              connected: true,
+              orphaned: false,
+              executionHostId: parseExecutionHostId(r.host_scope)
+            })
+          }
+        }
+
+        if (hasDc && dcCols.has('assignee_handle')) {
+          const selParts = [
+            'dc.id AS id',
+            'dc.assignee_handle AS assignee_handle',
+            dcCols.has('assignee_pane_key')
+              ? 'dc.assignee_pane_key AS assignee_pane_key'
+              : 'NULL AS assignee_pane_key',
+            dcCols.has('assignee_orca_session_id')
+              ? 'dc.assignee_orca_session_id AS assignee_sid'
+              : 'NULL AS assignee_sid',
+            dcCols.has('status') ? 'dc.status AS dc_status' : 'NULL AS dc_status',
+            dcCols.has('completed_at')
+              ? 'dc.completed_at AS completed_at'
+              : 'NULL AS completed_at',
+            dcCols.has('host_scope') ? 'dc.host_scope AS host_scope' : 'NULL AS host_scope'
+          ]
+          const rows = db
+            .prepare(
+              `SELECT ${selParts.join(', ')} FROM dispatch_contexts dc WHERE dc.assignee_handle IS NOT NULL AND dc.assignee_handle != '' ORDER BY dc.rowid DESC LIMIT 200`
+            )
+            .all() as Array<Record<string, unknown>>
+          for (const r of rows) {
+            const handle =
+              typeof r.assignee_handle === 'string' ? r.assignee_handle.trim() : ''
+            if (!handle || seenHandles.has(handle) || blockedHandles.has(handle)) continue
+            const dcStatus =
+              typeof r.dc_status === 'string' ? r.dc_status.trim().toLowerCase() : ''
+            const completedAtMs = parseIsoOrEpochMs(r.completed_at)
+            const isActive =
+              completedAtMs === null &&
+              !isTerminalDcStatus(dcStatus) &&
+              isActiveDcStatus(dcStatus)
+            if (!isActive) {
+              blockedHandles.add(handle)
+              continue
+            }
+            const paneKey =
+              typeof r.assignee_pane_key === 'string' && r.assignee_pane_key.trim()
+                ? r.assignee_pane_key.trim()
+                : null
+            const dispatchId = cleanDispatchId(r.id as string | undefined) || null
+            const sessionId =
+              stripSessionPrefix(
+                typeof r.assignee_sid === 'string' ? r.assignee_sid : undefined
+              ) ?? extractPaneSessionId(paneKey)
+            seenHandles.add(handle)
+            entries.push({
+              handle,
+              recordedPaneKey: paneKey,
+              worktreeId: null,
+              dispatchId,
+              sessionId,
+              connected: true,
+              orphaned: false,
+              executionHostId: parseExecutionHostId(r.host_scope)
+            })
+          }
+        }
+      })
+
+      return entries
+    },
+
     async readRecentCompletedDispatches(params: {
       nowMs: number
       worktrees?: readonly RawWorktreeEntry[]
@@ -4700,34 +4974,57 @@ export function createTokenDiagnosticsEngine(deps: {
       }
 
       const coordTriggerKindById = new Map<string, 'owner' | 'automation' | 'system'>()
-      if (sessionIdsToInspect.size > 0) {
-        withReadOnlySqlite(orchDbPath, (db) => {
+      const wtrWorktreeByDispatchId = new Map<string, string>()
+      withReadOnlySqlite(orchDbPath, (db) => {
+        if (sessionIdsToInspect.size > 0) {
           const actsCols = getTableColumns(db, 'bot_conversation_acts_for')
-          if (!actsCols.has('session_id')) return
-          const autoSel = actsCols.has('automation_id') ? ', automation_id' : ', NULL AS automation_id'
-          const trigSel = actsCols.has('triggered_by') ? ', triggered_by' : ', NULL AS triggered_by'
-          const actsSel = actsCols.has('acts_for') ? ', acts_for' : ', NULL AS acts_for'
-          const stmt = db.prepare(
-            `SELECT session_id${autoSel}${trigSel}${actsSel} FROM bot_conversation_acts_for WHERE session_id = ? OR session_id = ? LIMIT 1`
-          )
-          for (const sid of sessionIdsToInspect) {
-            const row = stmt.get(sid, `orca_session_id:${sid}`) as Record<string, unknown> | undefined
-            if (!row) continue
-            const autoId =
-              typeof row.automation_id === 'string' ? row.automation_id.trim() : ''
-            if (autoId) {
-              coordTriggerKindById.set(sid, 'automation')
-              continue
-            }
-            const classified =
-              classifyAuthoritativeTriggerToken(row.triggered_by) ??
-              classifyAuthoritativeTriggerToken(row.acts_for)
-            if (classified) {
-              coordTriggerKindById.set(sid, classified)
+          if (actsCols.has('session_id')) {
+            const autoSel = actsCols.has('automation_id') ? ', automation_id' : ', NULL AS automation_id'
+            const trigSel = actsCols.has('triggered_by') ? ', triggered_by' : ', NULL AS triggered_by'
+            const actsSel = actsCols.has('acts_for') ? ', acts_for' : ', NULL AS acts_for'
+            const stmt = db.prepare(
+              `SELECT session_id${autoSel}${trigSel}${actsSel} FROM bot_conversation_acts_for WHERE session_id = ? OR session_id = ? LIMIT 1`
+            )
+            for (const sid of sessionIdsToInspect) {
+              const row = stmt.get(sid, `orca_session_id:${sid}`) as Record<string, unknown> | undefined
+              if (!row) continue
+              const autoId =
+                typeof row.automation_id === 'string' ? row.automation_id.trim() : ''
+              if (autoId) {
+                coordTriggerKindById.set(sid, 'automation')
+                continue
+              }
+              const classified =
+                classifyAuthoritativeTriggerToken(row.triggered_by) ??
+                classifyAuthoritativeTriggerToken(row.acts_for)
+              if (classified) {
+                coordTriggerKindById.set(sid, classified)
+              }
             }
           }
-        })
-      }
+        }
+        const wtrCols = getTableColumns(db, 'worker_terminal_resources')
+        if (
+          wtrCols.has('worktree_id') &&
+          (wtrCols.has('owner_dispatch_id') || wtrCols.has('origin_dispatch_id'))
+        ) {
+          const ownerExpr = wtrCols.has('owner_dispatch_id') ? 'owner_dispatch_id' : 'NULL'
+          const originExpr = wtrCols.has('origin_dispatch_id') ? 'origin_dispatch_id' : 'NULL'
+          const wtrRows = db
+            .prepare(
+              `SELECT worktree_id, ${ownerExpr} AS owner_id, ${originExpr} AS origin_id FROM worker_terminal_resources WHERE worktree_id IS NOT NULL AND worktree_id != '' ORDER BY rowid DESC LIMIT 300`
+            )
+            .all() as Array<Record<string, unknown>>
+          for (const wr of wtrRows) {
+            const wt = typeof wr.worktree_id === 'string' ? wr.worktree_id.trim() : ''
+            if (!wt) continue
+            const ow = cleanDispatchId(wr.owner_id as string | undefined)
+            const og = cleanDispatchId(wr.origin_id as string | undefined)
+            if (ow && !wtrWorktreeByDispatchId.has(ow)) wtrWorktreeByDispatchId.set(ow, wt)
+            if (og && !wtrWorktreeByDispatchId.has(og)) wtrWorktreeByDispatchId.set(og, wt)
+          }
+        }
+      })
 
       return candidateRows.map((r): RawCompletedDispatchRecord => {
         const coordSid = r.creatorSessionId ?? r.runCoordinatorSessionId ?? null
@@ -4763,7 +5060,7 @@ export function createTokenDiagnosticsEngine(deps: {
           coordinatorTitle: coordInfo?.conversationName ?? null,
           assigneeSessionId: r.assigneeSessionId,
           agentName: assigneeInfo?.provider ?? 'worker',
-          worktreeId: assigneeInfo?.workspaceId ?? null,
+          worktreeId: assigneeInfo?.workspaceId ?? wtrWorktreeByDispatchId.get(r.id) ?? null,
           dispatchedAt: r.dispatchedAtMs ?? r.completedAtMs!,
           completedAt: r.completedAtMs!,
           followUpOfDispatchId: r.followUpOfId,

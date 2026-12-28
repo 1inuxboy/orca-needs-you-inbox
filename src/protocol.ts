@@ -115,6 +115,10 @@ export type WorkerPod = {
   sessionId?: string | null
   terminalHandle: string | null
   worktreeId: string | null
+  worktreeCleaned?: boolean
+  coordinatorBotId?: string | null
+  coordinatorChatId?: string | null
+  coordinatorUnavailableReason?: 'home_chat' | 'chat_closed' | 'no_coordinator'
   workspaceKind: WorkerWorkspaceKind
   hostId: string
 }
