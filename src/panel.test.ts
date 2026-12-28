@@ -7623,4 +7623,198 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('smart child Worker collapse: keeps <=2 settled expanded, collapses >2 older settled while keeping all active visible, and preserves expand state across refreshes', async () => {
+    const NOW = 1_750_000_000_000
+    const mkPod = (
+      podId: string,
+      status: 'running' | 'waiting' | 'blocked' | 'completed' | 'failed' | 'stopped',
+      taskSummary: string,
+      startedAt: number,
+      settledAt: number | null = null
+    ) => ({
+      podId,
+      status,
+      agentName: 'codex',
+      branch: `feat/${podId}`,
+      taskSummary,
+      startedAt,
+      settledAt,
+      dispatchRef: podId,
+      terminalHandle: null,
+      worktreeId: null,
+      workspaceKind: 'worktree' as const,
+      hostId: 'local'
+    })
+
+    // Card A: 2 settled child workers (<= 2) -> all visible, no collapse toggle
+    const pipeSmall: ActivePipelineItem = {
+      pipelineKey: 'item:bot-dev:201',
+      taskKey: 'PROJ-201',
+      title: 'PROJ-201 少量历史子 Worker',
+      status: 'working',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-dev-201',
+      itemNumber: 201,
+      updatedAt: NOW - 5_000,
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-dev-201',
+          chatAvailable: true,
+          handedOffAt: NOW - 5_000,
+          handoffSummary: '推进中',
+          links: [],
+          itemNumber: 201,
+          itemStatus: 'in_progress',
+          workerPods: [
+            mkPod('pod-small-1', 'completed', 'SMALL_DONE_1', NOW - 30_000, NOW - 10_000),
+            mkPod('pod-small-2', 'failed', 'SMALL_FAIL_2', NOW - 60_000, NOW - 40_000)
+          ]
+        }
+      ]
+    }
+
+    // Card B: 2 active (running + waiting) + 6 settled (4 completed, 1 failed, 1 stopped)
+    // Latest 2 settled are SETTLED_NEWEST_1 (NOW - 10s) and SETTLED_NEWEST_2 (NOW - 20s).
+    // Older 4 settled (hidden by default) include 1 failed (SETTLED_OLD_FAIL_4).
+    const pipeLarge: ActivePipelineItem = {
+      pipelineKey: 'item:bot-qa:202',
+      taskKey: 'PROJ-202',
+      title: 'PROJ-202 多历史子 Worker 智能折叠',
+      status: 'worker_running',
+      currentBotId: 'bot-qa',
+      currentBotName: 'qa-bot',
+      currentChatId: 'chat-qa-202',
+      itemNumber: 202,
+      updatedAt: NOW - 2_000,
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'bot-qa:1',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-qa-202',
+          chatAvailable: true,
+          handedOffAt: NOW - 2_000,
+          handoffSummary: '子 Worker 回归中',
+          links: [],
+          itemNumber: 202,
+          itemStatus: 'in_progress',
+          workerPods: [
+            mkPod('pod-act-run', 'running', 'ACTIVE_RUNNING_WORKER', NOW - 5_000, null),
+            mkPod('pod-act-wait', 'waiting', 'ACTIVE_WAITING_WORKER', NOW - 8_000, null),
+            mkPod('pod-s1', 'completed', 'SETTLED_NEWEST_1', NOW - 25_000, NOW - 10_000),
+            mkPod('pod-s2', 'completed', 'SETTLED_NEWEST_2', NOW - 35_000, NOW - 20_000),
+            mkPod('pod-s3', 'completed', 'SETTLED_OLD_3', NOW - 55_000, NOW - 40_000),
+            mkPod('pod-s4', 'failed', 'SETTLED_OLD_FAIL_4', NOW - 75_000, NOW - 60_000),
+            mkPod('pod-s5', 'stopped', 'SETTLED_OLD_STOP_5', NOW - 95_000, NOW - 80_000),
+            mkPod('pod-s6', 'completed', 'SETTLED_OLD_6', NOW - 115_000, NOW - 100_000)
+          ]
+        }
+      ]
+    }
+
+    let pollCount = 0
+    const buildNextSnapshot = () => {
+      pollCount++
+      return makeSnapshot({
+        lastSyncedAt: NOW + pollCount * 15_000,
+        items: [],
+        activePipelines: [pipeSmall, pipeLarge],
+        completedPipelines: []
+      })
+    }
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': buildNextSnapshot,
+        'inbox.refresh': buildNextSnapshot,
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // 1. Card A (<= 2 settled): both visible, no toggle button for pipeSmall
+    assert.ok(html.includes('SMALL_DONE_1'))
+    assert.ok(html.includes('SMALL_FAIL_2'))
+    assert.equal(
+      html.includes('data-worker-scope-key="active:item:bot-dev:201:bot-dev:1"'),
+      false,
+      '<= 2 settled child workers must not render a collapse toggle button'
+    )
+
+    // 2. Card B (> 2 settled): active workers always visible, latest 2 settled visible, older 4 hidden
+    assert.ok(html.includes('ACTIVE_RUNNING_WORKER'), 'running child worker must remain visible')
+    assert.ok(html.includes('ACTIVE_WAITING_WORKER'), 'waiting child worker must remain visible')
+    assert.ok(html.includes('SETTLED_NEWEST_1'), 'newest settled child worker must remain visible')
+    assert.ok(html.includes('SETTLED_NEWEST_2'), 'second newest settled child worker must remain visible')
+    assert.equal(html.includes('SETTLED_OLD_3'), false, 'older settled worker #3 must be collapsed by default')
+    assert.equal(html.includes('SETTLED_OLD_FAIL_4'), false, 'older failed worker #4 must be collapsed by default')
+    assert.equal(html.includes('SETTLED_OLD_STOP_5'), false, 'older stopped worker #5 must be collapsed by default')
+    assert.equal(html.includes('SETTLED_OLD_6'), false, 'older settled worker #6 must be collapsed by default')
+
+    const scopeKey = 'active:item:bot-qa:202:bot-qa:1'
+    assert.ok(
+      html.includes(`data-action="toggle-worker-pods"`) &&
+        html.includes(`data-worker-scope-key="${scopeKey}"`) &&
+        html.includes(`aria-expanded="false"`),
+      'collapsed state must render accessible toggle button with aria-expanded="false"'
+    )
+    assert.ok(html.includes('展开其余 4 条历史子 Worker'), 'toggle label must include hidden count')
+    assert.ok(html.includes('· 1 失败'), 'toggle button must surface hidden failed count hint')
+
+    // 3. Expand -> all 6 settled workers visible + aria-expanded="true"
+    ctrl.toggleWorkerPods(scopeKey)
+    assert.ok(html.includes('SETTLED_OLD_3'))
+    assert.ok(html.includes('SETTLED_OLD_FAIL_4'))
+    assert.ok(html.includes('SETTLED_OLD_STOP_5'))
+    assert.ok(html.includes('SETTLED_OLD_6'))
+    assert.ok(html.includes(`aria-expanded="true"`), 'expanded state must set aria-expanded="true"')
+    assert.ok(html.includes('收起较早的 4 条历史子 Worker'), 'expanded state must show collapse label')
+
+    // 4. Periodic snapshot refresh must preserve expanded state
+    await ctrl.refresh()
+    await flushMicrotasks()
+    assert.ok(pollCount >= 2, 'refresh should have fetched a new snapshot')
+    assert.equal(
+      ctrl.getState().expandedWorkersByNodeKey[scopeKey],
+      true,
+      'expanded state must persist in controller state after snapshot refresh'
+    )
+    assert.ok(html.includes('SETTLED_OLD_6'), 'older settled workers must stay visible after snapshot refresh')
+    assert.ok(html.includes(`aria-expanded="true"`), 'toggle button must stay aria-expanded="true" after refresh')
+
+    // 5. Collapse again -> older 4 hidden again
+    ctrl.toggleWorkerPods(scopeKey)
+    assert.equal(html.includes('SETTLED_OLD_3'), false)
+    assert.equal(html.includes('SETTLED_OLD_FAIL_4'), false)
+    assert.ok(html.includes(`aria-expanded="false"`))
+    assert.ok(html.includes('展开其余 4 条历史子 Worker'))
+
+    ctrl.dispose()
+  })
 })
