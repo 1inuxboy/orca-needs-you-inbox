@@ -956,12 +956,12 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('请补齐幂等保护'), 'upstream owner node selected in Node Inspector')
 
     const extCtrl = ctrl as unknown as {
-      toggleZone: (zone: 'active' | 'completed') => void
-      jumpToZone: (zone: 'needs' | 'active' | 'completed') => void
+      toggleZone: (zone: 'active' | 'waiting' | 'completed') => void
+      jumpToZone: (zone: 'needs' | 'active' | 'waiting' | 'completed') => void
       toggleIntervalMenu: (open?: boolean) => void
       setPollInterval: (sec: number) => Promise<void>
       getState: () => {
-        collapsedZones: { active: boolean; completed: boolean }
+        collapsedZones: { active: boolean; waiting: boolean; completed: boolean }
         isIntervalMenuOpen: boolean
         selectedNodeByCardKey: Record<string, string | null | undefined>
       }
@@ -973,7 +973,11 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('🟢 已完成 (1)'), 'collapsed zone must keep heading row and count')
     assert.ok(html.includes('aria-expanded="false"'), 'collapsed zone toggle button must set aria-expanded="false"')
     assert.equal(html.includes('契约校验 0 差异'), false, 'collapsed zone must hide its card list')
-    assert.deepEqual(bridge.storageData['inbox.collapsedZones.v1'], { active: false, completed: true })
+    assert.deepEqual(bridge.storageData['inbox.collapsedZones.v1'], {
+      active: false,
+      waiting: false,
+      completed: true
+    })
 
     // AC-01 Key Invariant: background `inbox.updated` AND manual `refresh()` MUST NOT reset collapsed state or selected node!
     bridge.emit('inbox.updated', { ...currentSnap, lastSyncedAt: NOW + 15_000 })
@@ -1007,7 +1011,11 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await flushMicrotasks()
     assert.equal(extCtrl.getState().collapsedZones.completed, false, 'jumpToZone must auto-expand collapsed target zone')
     assert.ok(html.includes('契约校验 0 差异'), 'expanded completed zone now renders cards')
-    assert.deepEqual(bridge.storageData['inbox.collapsedZones.v1'], { active: false, completed: false })
+    assert.deepEqual(bridge.storageData['inbox.collapsedZones.v1'], {
+      active: false,
+      waiting: false,
+      completed: false
+    })
     assert.deepEqual(scrollCalls[scrollCalls.length - 1], { zone: 'completed', empty: false })
 
     // AC-03: Clicking `🟠 0 待拍板` (0 items) never throws, gives lightweight non-blocking hint, and triggers empty scroll callback
@@ -7814,6 +7822,169 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.equal(html.includes('SETTLED_OLD_FAIL_4'), false)
     assert.ok(html.includes(`aria-expanded="false"`))
     assert.ok(html.includes('展开其余 4 条历史子 Worker'))
+
+    ctrl.dispose()
+  })
+
+  test('Four-Zone Waiting UI: renders 4 topbar capsules, independent waiting section collapse persistence, and jump-to-waiting auto-expand', async () => {
+    const waitingPipe: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-501',
+      taskKey: 'PROJ-501',
+      title: '等待上游 PR 合并后继续',
+      status: 'waiting',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-wait-501',
+      itemNumber: 501,
+      relayChain: [
+        {
+          nodeId: 'bot:bot-dev:0',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          chatId: 'chat-wait-501',
+          chatAvailable: true,
+          round: 1,
+          visualState: 'waiting',
+          itemStatus: 'waiting',
+          itemNumber: 501,
+          handedOffAt: NOW - 120_000,
+          handoffSummary: null,
+          waitingNote: '等待上游 PR #99 合并',
+          links: [],
+          workerPods: []
+        }
+      ],
+      workerPods: [],
+      waitingNote: '等待上游 PR #99 合并',
+      externalLinks: [],
+      updatedAt: NOW - 120_000
+    }
+    const activePipe: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-502',
+      taskKey: 'PROJ-502',
+      title: '正在执行单元测试',
+      status: 'working',
+      currentBotId: 'bot-qa',
+      currentBotName: 'qa-bot',
+      currentChatId: 'chat-active-502',
+      itemNumber: 502,
+      relayChain: [
+        {
+          nodeId: 'bot:bot-qa:0',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          chatId: 'chat-active-502',
+          chatAvailable: true,
+          round: 1,
+          visualState: 'working',
+          itemStatus: 'in_progress',
+          itemNumber: 502,
+          handedOffAt: NOW - 30_000,
+          handoffSummary: null,
+          links: [],
+          workerPods: []
+        }
+      ],
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 30_000
+    }
+
+    const snap = makeSnapshot({
+      items: [],
+      activePipelines: [activePipe],
+      waitingPipelines: [waitingPipe],
+      completedPipelines: []
+    })
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => snap,
+        'inbox.refresh': () => snap,
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+
+    let html = ''
+    const scrollCalls: Array<{ zone: string; empty: boolean }> = []
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      },
+      onScrollToZone: (zone, info) => {
+        scrollCalls.push({ zone, empty: info.empty })
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // Topbar renders all 4 zone capsules with exact counts
+    assert.match(html, /🟠 0 待拍板/)
+    assert.match(html, /🔵 1 正在执行/)
+    assert.match(html, /⏳ 1 等待中/)
+    assert.match(html, /🟢 0 已完成/)
+    assert.ok(html.includes('data-zone="waiting"'), 'waiting capsule must carry data-zone="waiting"')
+    assert.ok(html.includes('id="zone-waiting"'), 'waiting zone section must render with id="zone-waiting"')
+    assert.ok(html.includes('⏳ 等待中 (1)'), 'waiting zone heading must show count')
+    assert.ok(html.includes('等待上游 PR 合并后继续'), 'waiting card title must render when expanded')
+    assert.ok(html.includes('等待上游 PR #99 合并'), 'waiting note must render in inspector')
+
+    // Independent collapse of waiting zone persists and does not collapse active zone
+    ctrl.toggleZone('waiting')
+    await flushMicrotasks()
+    assert.equal(ctrl.getState().collapsedZones.waiting, true)
+    assert.equal(ctrl.getState().collapsedZones.active, false)
+    assert.equal(html.includes('等待上游 PR 合并后继续'), false, 'collapsed waiting zone must hide waiting cards')
+    assert.ok(html.includes('正在执行单元测试'), 'active zone must remain expanded when waiting is collapsed')
+    assert.deepEqual(bridge.storageData['inbox.collapsedZones.v1'], {
+      active: false,
+      waiting: true,
+      completed: false
+    })
+
+    // Re-mounting restores collapsed waiting zone state from storage
+    let remountHtml = ''
+    const ctrl2 = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (h) => {
+        remountHtml = h
+      }
+    })
+    await ctrl2.init()
+    await flushMicrotasks()
+    assert.equal(ctrl2.getState().collapsedZones.waiting, true)
+    assert.equal(remountHtml.includes('等待上游 PR 合并后继续'), false, 're-mounted panel must keep waiting zone collapsed')
+    ctrl2.dispose()
+
+    // Clicking waiting topbar capsule auto-expands waiting zone and scrolls to it
+    ctrl.jumpToZone('waiting')
+    await flushMicrotasks()
+    assert.equal(ctrl.getState().collapsedZones.waiting, false, 'jumpToZone(waiting) must auto-expand waiting zone')
+    assert.ok(html.includes('等待上游 PR 合并后继续'), 'expanded waiting zone must render its card again')
+    assert.deepEqual(scrollCalls[scrollCalls.length - 1], { zone: 'waiting', empty: false })
+
+    // P1 compat: receiving a legacy-compatible inbox.updated broadcast (where waitingPipe is merged into
+    // activePipelines AND present in waitingPipelines) MUST deduplicate cleanly into 1 active + 1 waiting!
+    bridge.emit('inbox.updated', {
+      ...snap,
+      activePipelines: [activePipe, waitingPipe],
+      waitingPipelines: [waitingPipe],
+      lastSyncedAt: NOW + 15_000
+    })
+    await flushMicrotasks()
+    assert.match(html, /🔵 1 正在执行/, 'panel must deduplicate waitingPipe out of activePipelines on legacy broadcast')
+    assert.match(html, /⏳ 1 等待中/, 'panel must keep waitingPipe in waiting zone on legacy broadcast')
+    assert.equal(
+      (html.match(/等待上游 PR 合并后继续/g) ?? []).length,
+      1,
+      'waiting card must render exactly once (never duplicated in both active and waiting zones)'
+    )
 
     ctrl.dispose()
   })

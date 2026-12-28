@@ -423,6 +423,8 @@ export type ActivePipelineItem = {
   tokenBadge?: PipelineTokenBadgeSummary | null
 }
 
+export type WaitingPipelineItem = ActivePipelineItem
+
 export type CompletedPipelineStatus = 'done' | 'canceled'
 
 export type CompletedPipelineItem = {
@@ -470,12 +472,17 @@ export type InboxItem = {
 export type InboxSnapshot = {
   items: InboxItem[]
   activePipelines: ActivePipelineItem[]
+  waitingPipelines?: WaitingPipelineItem[]
   completedPipelines?: CompletedPipelineItem[]
   lastSyncedAt: number | null
   pollError: string | null
   partialWarnings: string[]
   pollIntervalSeconds: number
   notificationsEnabled: boolean
+}
+
+export type SnapshotRequestInput = {
+  supportsWaitingZone?: boolean
 }
 
 export type SubmitAnswer = {
@@ -602,8 +609,8 @@ export class InboxRpcError extends Error {
 
 declare module 'orca' {
   interface PluginRequests {
-    'inbox.getState': { output: InboxSnapshot }
-    'inbox.refresh': { output: InboxSnapshot }
+    'inbox.getState': { input: SnapshotRequestInput | undefined; output: InboxSnapshot }
+    'inbox.refresh': { input: SnapshotRequestInput | undefined; output: InboxSnapshot }
     'inbox.submitReply': { input: SubmitReplyInput; output: SubmitReplyResult }
     'inbox.openChat': { input: OpenChatInput; output: OpenChatResult }
     'inbox.focusWorker': { input: FocusWorkerInput; output: FocusWorkerResult }
