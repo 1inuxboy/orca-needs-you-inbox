@@ -5,11 +5,13 @@ import * as path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
   buildItemSliceKey,
+  classifyAuthoritativeTriggerToken,
   extractItemOwnTaskKey,
   extractTaskKey,
   normalizeChatId,
   normalizeDispatchRef,
   toEpochMs,
+  type ChatTriggerOrigin,
   type RawBotSummary,
   type RawCompletedDispatchRecord,
   type RawWorktreeEntry
@@ -2905,7 +2907,12 @@ export function createTokenDiagnosticsEngine(deps: {
           const siblings = chatSiblingsByChatId.get(chatId) ?? []
           const nextHopTime = i + 1 < chain.length ? chain[i + 1].handedOffAt : null
           const upstreamOwnerHandoffMs =
-            i > 0 && chain[i - 1].roleKind === 'owner' ? chain[i - 1].handedOffAt : null
+            i > 0 &&
+            (chain[i - 1].roleKind === 'owner' ||
+              chain[i - 1].roleKind === 'automation' ||
+              chain[i - 1].roleKind === 'system')
+              ? chain[i - 1].handedOffAt
+              : null
 
           const resolveNaturalStartMs = (
             anchorMs: number,
@@ -4267,6 +4274,56 @@ export function createTokenDiagnosticsEngine(deps: {
       return out
     },
 
+    async readChatTriggerOriginsForChats(
+      chatIds: Iterable<string>
+    ): Promise<Map<string, ChatTriggerOrigin>> {
+      const cleanIds = Array.from(
+        new Set(
+          Array.from(chatIds)
+            .map((id) => stripSessionPrefix(id))
+            .filter((id): id is string => Boolean(id))
+        )
+      )
+      const out = new Map<string, ChatTriggerOrigin>()
+      if (cleanIds.length === 0 || !(await fileStatOrNull(orchDbPath))) {
+        return out
+      }
+      withReadOnlySqlite(orchDbPath, (db) => {
+        const cols = getTableColumns(db, 'bot_conversation_acts_for')
+        if (!cols.has('session_id')) {
+          return
+        }
+        const autoSel = cols.has('automation_id') ? ', automation_id' : ', NULL AS automation_id'
+        const trigSel = cols.has('triggered_by') ? ', triggered_by' : ', NULL AS triggered_by'
+        const actsSel = cols.has('acts_for') ? ', acts_for' : ', NULL AS acts_for'
+        const stmt = db.prepare(
+          `SELECT session_id${autoSel}${trigSel}${actsSel} FROM bot_conversation_acts_for WHERE session_id = ? OR session_id = ? LIMIT 1`
+        )
+        for (const cid of cleanIds) {
+          const row = stmt.get(cid, `orca_session_id:${cid}`) as Record<string, unknown> | undefined
+          if (!row) continue
+          const autoId =
+            typeof row.automation_id === 'string' && row.automation_id.trim()
+              ? row.automation_id.trim()
+              : ''
+          if (autoId) {
+            out.set(cid, { roleKind: 'automation' })
+            continue
+          }
+          const fromTrig = classifyAuthoritativeTriggerToken(row.triggered_by)
+          if (fromTrig) {
+            out.set(cid, { roleKind: fromTrig })
+            continue
+          }
+          const fromActs = classifyAuthoritativeTriggerToken(row.acts_for)
+          if (fromActs) {
+            out.set(cid, { roleKind: fromActs })
+          }
+        }
+      })
+      return out
+    },
+
     async readRecentCompletedDispatches(params: {
       nowMs: number
       worktrees?: readonly RawWorktreeEntry[]
@@ -4587,10 +4644,6 @@ export function createTokenDiagnosticsEngine(deps: {
         ) {
           return false
         }
-        const tk = extractTaskKey(r.taskTitle ?? '', r.displayName ?? '')
-        if (tk && existingItemTaskKeys.has(tk)) {
-          return false
-        }
         return true
       })
 
@@ -4646,8 +4699,39 @@ export function createTokenDiagnosticsEngine(deps: {
         })
       }
 
+      const coordTriggerKindById = new Map<string, 'owner' | 'automation' | 'system'>()
+      if (sessionIdsToInspect.size > 0) {
+        withReadOnlySqlite(orchDbPath, (db) => {
+          const actsCols = getTableColumns(db, 'bot_conversation_acts_for')
+          if (!actsCols.has('session_id')) return
+          const autoSel = actsCols.has('automation_id') ? ', automation_id' : ', NULL AS automation_id'
+          const trigSel = actsCols.has('triggered_by') ? ', triggered_by' : ', NULL AS triggered_by'
+          const actsSel = actsCols.has('acts_for') ? ', acts_for' : ', NULL AS acts_for'
+          const stmt = db.prepare(
+            `SELECT session_id${autoSel}${trigSel}${actsSel} FROM bot_conversation_acts_for WHERE session_id = ? OR session_id = ? LIMIT 1`
+          )
+          for (const sid of sessionIdsToInspect) {
+            const row = stmt.get(sid, `orca_session_id:${sid}`) as Record<string, unknown> | undefined
+            if (!row) continue
+            const autoId =
+              typeof row.automation_id === 'string' ? row.automation_id.trim() : ''
+            if (autoId) {
+              coordTriggerKindById.set(sid, 'automation')
+              continue
+            }
+            const classified =
+              classifyAuthoritativeTriggerToken(row.triggered_by) ??
+              classifyAuthoritativeTriggerToken(row.acts_for)
+            if (classified) {
+              coordTriggerKindById.set(sid, classified)
+            }
+          }
+        })
+      }
+
       return candidateRows.map((r): RawCompletedDispatchRecord => {
         const coordSid = r.creatorSessionId ?? r.runCoordinatorSessionId ?? null
+        const coordTriggerKind = coordSid ? coordTriggerKindById.get(coordSid) ?? null : null
         const coordInfo = coordSid ? sessionInfoById.get(coordSid) ?? null : null
         const assigneeInfo = r.assigneeSessionId
           ? sessionInfoById.get(r.assigneeSessionId) ?? null
@@ -4682,7 +4766,8 @@ export function createTokenDiagnosticsEngine(deps: {
           worktreeId: assigneeInfo?.workspaceId ?? null,
           dispatchedAt: r.dispatchedAtMs ?? r.completedAtMs!,
           completedAt: r.completedAtMs!,
-          followUpOfDispatchId: r.followUpOfId
+          followUpOfDispatchId: r.followUpOfId,
+          ...(coordTriggerKind ? { triggerKind: coordTriggerKind } : {})
         }
       })
     },
