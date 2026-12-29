@@ -5884,47 +5884,47 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await ctrl.init()
     await flushMicrotasks()
 
-    // Open both Card A and Card B drawers simultaneously
-    await ctrl.toggleTokenDrawer('needs:uid-qa-a', 'task:PROJ-47A')
-    await ctrl.toggleTokenDrawer('needs:uid-qa-b', 'task:PROJ-47B')
-    await flushMicrotasks()
-
-    // Extract Card A and Card B HTML slices independently of card sort order
-    const extractCardHtml = (full: string, cardKey: string) => {
-      const marker = `data-card-key="${cardKey}"`
-      const start = full.indexOf(marker)
-      assert.ok(start >= 0, `card ${cardKey} must render`)
-      const end = full.indexOf('</article>', start)
-      return end >= 0 ? full.slice(start, end) : full.slice(start)
+    // Helper to extract the L2 Full-Width Token Detail View slice (rendered outside <article>)
+    const extractPopoverHtml = (full: string) => {
+      const idx = full.indexOf('token-detail-view')
+      assert.ok(idx >= 0, 'full-width token detail view must render')
+      return full.slice(idx)
     }
-    const cardASlice = extractCardHtml(html, 'needs:uid-qa-a')
-    const cardBSlice = extractCardHtml(html, 'needs:uid-qa-b')
 
-    // Both cards default to collapsed bot-token-breakdown & clean Node Inspector without inspector-token-summary (REQ-48 AC-01 & AC-04)
-    assert.equal(cardASlice.includes('inspector-token-summary'), false)
-    assert.equal(cardASlice.split('<div class="bot-breakdown-group">').length - 1, 0)
-    assert.equal(cardBSlice.split('<div class="bot-breakdown-group">').length - 1, 0)
+    // Open Card A floating pinned popover & verify collapsed bot-token-breakdown default
+    await ctrl.toggleTokenDrawer('needs:uid-qa-a', 'task:PROJ-47A')
+    await flushMicrotasks()
+    const popASlice = extractPopoverHtml(html)
+    assert.equal(popASlice.includes('inspector-token-summary'), false)
+    assert.equal(popASlice.split('<div class="bot-breakdown-group">').length - 1, 0)
 
     ctrl.toggleBotBreakdown('needs:uid-qa-a')
-    ctrl.toggleBotBreakdown('needs:uid-qa-b')
-    const expandedCardASlice = extractCardHtml(html, 'needs:uid-qa-a')
-    const expandedCardBSlice = extractCardHtml(html, 'needs:uid-qa-b')
+    const expandedPopASlice = extractPopoverHtml(html)
 
     // B1 check on Card A: bot-a, bot-b, and ambiguous name:review-bot render as 3 separate groups!
     assert.equal(
-      expandedCardASlice.split('<div class="bot-breakdown-group">').length - 1,
+      expandedPopASlice.split('<div class="bot-breakdown-group">').length - 1,
       3,
       'bot-a, bot-b, and ambiguous null-botId review-bot must stay 3 separate rows in Card A'
     )
-    assert.ok(expandedCardASlice.includes('31.0k') && expandedCardASlice.includes('52.0k'))
+    assert.ok(expandedPopASlice.includes('31.0k') && expandedPopASlice.includes('52.0k'))
+
+    // Switch singleton floating pinned popover to Card B & verify collapsed default then expanded 3 rows
+    await ctrl.toggleTokenDrawer('needs:uid-qa-b', 'task:PROJ-47B')
+    await flushMicrotasks()
+    const popBSlice = extractPopoverHtml(html)
+    assert.equal(popBSlice.split('<div class="bot-breakdown-group">').length - 1, 0)
+
+    ctrl.toggleBotBreakdown('needs:uid-qa-b')
+    const expandedPopBSlice = extractPopoverHtml(html)
 
     // B1 check on Card B (nodeModels fallback): reverse-order lead-bot merges into 1 row (60.0k input), while bot:bot-x & bot:bot-y stay 2 rows -> 3 groups total!
     assert.equal(
-      expandedCardBSlice.split('<div class="bot-breakdown-group">').length - 1,
+      expandedPopBSlice.split('<div class="bot-breakdown-group">').length - 1,
       3,
       'nodeModels fallback must merge reverse-order null+bot-lead into 1 row while isolating bot:bot-x and bot:bot-y'
     )
-    assert.ok(expandedCardBSlice.includes('60.0k'), 'reverse-order lead-bot sums 20k + 40k = 60.0k input')
+    assert.ok(expandedPopBSlice.includes('60.0k'), 'reverse-order lead-bot sums 20k + 40k = 60.0k input')
 
     // B2 check 1: Cross-card mutual exclusion on toggleMetricExplainer
     ctrl.toggleMetricExplainer('needs:uid-qa-a', 'kpiTotal')
@@ -6530,16 +6530,27 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.equal(html.includes('本棒 Token'), false)
     assert.equal(html.includes('cursor: help'), false)
 
-    // Open mixed drawer (2 abnormal: llmCalls + cacheHit; 3 healthy: over200k + spikes + modelThinking)
+    const slicePopover = () => {
+      const start = html.indexOf('token-detail-view')
+      assert.ok(start >= 0, 'full-width token detail view must render')
+      return html.slice(start)
+    }
+
+    // Open mixed drawer in floating pinned popover (2 abnormal: llmCalls + cacheHit; 3 healthy: over200k + spikes + modelThinking)
     await ctrl.toggleTokenDrawer('needs:uid-req-48', 'task:PROJ-48')
     await flushMicrotasks()
-    let mixedHtml = sliceCard('needs:uid-req-48')
+    assert.equal(
+      sliceCard('needs:uid-req-48').includes('token-diag-drawer'),
+      false,
+      'token diagnosis must render in floating popover, never inline inside card article'
+    )
+    let mixedHtml = slicePopover()
 
     // AC-01 still holds after drawer detail loads & across node switches
     ctrl.selectNode('needs:uid-req-48', 'qa:1')
     assert.equal(html.includes('inspector-token-'), false)
     ctrl.selectNode('needs:uid-req-48', 'dev:1')
-    mixedHtml = sliceCard('needs:uid-req-48')
+    mixedHtml = slicePopover()
 
     // AC-02 (mixed): Only 2 abnormal .metric-box cards render by default; 3 healthy items fold into 1 green summary bar
     assert.equal((mixedHtml.match(/<div class="metric-box\b/g) ?? []).length, 2, 'only 2 abnormal metrics render expanded by default')
@@ -6565,7 +6576,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.equal(mixedHtml.includes('bot-breakdown-group'), false, 'bot breakdown rows hidden while collapsed')
 
     ctrl.toggleBotBreakdown('needs:uid-req-48')
-    mixedHtml = sliceCard('needs:uid-req-48')
+    mixedHtml = slicePopover()
     assert.match(mixedHtml, /data-action="toggle-bot-breakdown"[\s\S]*?aria-expanded="true"/)
     const botGroups = mixedHtml.split('<div class="bot-breakdown-group">').slice(1)
     assert.equal(botGroups.length, 2, 'same-name dev-bot with distinct botId (bot-dev-a vs bot-dev-b) must stay 2 separate rows')
@@ -6574,23 +6585,23 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     // Expand & collapse healthy metrics; verify explainer inside healthy metric cleans up when healthy section collapses
     ctrl.toggleHealthyMetrics('needs:uid-req-48')
-    mixedHtml = sliceCard('needs:uid-req-48')
+    mixedHtml = slicePopover()
     assert.equal((mixedHtml.match(/<div class="metric-box\b/g) ?? []).length, 5, 'expanding healthy bar reveals all 5 metric boxes')
     ctrl.toggleMetricExplainer('needs:uid-req-48', 'modelThinking')
     assert.equal(ctrl.getState().hasOpenMetricExplainer, true)
     ctrl.toggleHealthyMetrics('needs:uid-req-48')
-    mixedHtml = sliceCard('needs:uid-req-48')
+    mixedHtml = slicePopover()
     assert.equal((mixedHtml.match(/<div class="metric-box\b/g) ?? []).length, 2)
     assert.equal(ctrl.getState().hasOpenMetricExplainer, false, 'collapsing healthy fold must clear open explainer inside it')
 
     // AC-02 (all-green chain): 0 abnormal metric boxes by default, single green summary bar for all 5 metrics, expandable on click
     await ctrl.toggleTokenDrawer('active:task:PROJ-48-GREEN', 'task:PROJ-48-GREEN')
     await flushMicrotasks()
-    let greenHtml = sliceCard('active:task:PROJ-48-GREEN')
+    let greenHtml = slicePopover()
     assert.equal((greenHtml.match(/<div class="metric-box\b/g) ?? []).length, 0, 'all-green chain renders 0 expanded metric boxes by default')
     assert.ok(greenHtml.includes('5 项指标正常（峰值 54.2k · 峰值 12 呼 · 缓存 91.5% · 0 突刺 · Thinking 30%）'))
     ctrl.toggleHealthyMetrics('active:task:PROJ-48-GREEN')
-    greenHtml = sliceCard('active:task:PROJ-48-GREEN')
+    greenHtml = slicePopover()
     assert.equal((greenHtml.match(/<div class="metric-box\b/g) ?? []).length, 5, 'all-green summary bar expands to 5 metric boxes on click')
 
     // AC-05: Zero internal debug copy, softened circular ? button (no "? 说明"), zero currency symbols, and 100% draft/selection preservation
@@ -6977,10 +6988,17 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await ctrl.openChat('bot-lead', 'chat-lead-351')
     assert.deepEqual(openedChats, [{ botId: 'bot-lead', chatId: 'chat-lead-351' }])
 
-    // 5. Opening Token drawer on reused card shows `.drawer-reused-banner` & accurate 46.5k total (not 1.18M), zero currency symbols, and preserves drafts
+    // 5. Opening Token drawer on reused card shows `.drawer-reused-banner` inside floating popover & accurate 46.5k total (not 1.18M), zero currency symbols, and preserves drafts
     await ctrl.toggleTokenDrawer('active:task:PROJ-REQ-42', 'task:PROJ-REQ-42')
     await flushMicrotasks()
-    const req42HtmlAfter = sliceCard('active:task:PROJ-REQ-42')
+    assert.equal(
+      sliceCard('active:task:PROJ-REQ-42').includes('drawer-reused-banner'),
+      false,
+      'drawer must render in floating popover instead of inline inside card'
+    )
+    const req42PopStart = html.indexOf('token-detail-view')
+    assert.ok(req42PopStart >= 0, 'full-width token detail view must render for reused card')
+    const req42HtmlAfter = html.slice(req42PopStart)
     assert.ok(req42HtmlAfter.includes('drawer-reused-banner'))
     assert.ok(
       req42HtmlAfter.includes('共享父会话 Token 已计入主链路 PROJ-REQ-44（不重复计费）')
@@ -10050,5 +10068,539 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     )
 
     ctrl.dispose()
+  })
+
+  test('Option A Token Health Popover: L0 removes native title, L1 hover summary + L2 pinned detail, positioning flip-up/right-align, and poll preservation', async () => {
+    const { computeTokenPopoverPosition } = await import('../panel/controller.mjs')
+    const NOW = 1_780_300_000_000
+
+    // 1. Pure geometry tests: right-alignment, left clamping, flip-up, and out-of-viewport auto-hide
+    const posBottomRight = computeTokenPopoverPosition(
+      { left: 230, right: 348, top: 80, bottom: 104, width: 118, height: 24 },
+      { width: 308, height: 220 },
+      { width: 360, height: 640 }
+    )
+    assert.equal(posBottomRight.visible, true)
+    assert.equal(posBottomRight.placement, 'bottom')
+    assert.equal(posBottomRight.left, 40, 'right-aligned to anchor.right (348 - 308 = 40)')
+    assert.equal(posBottomRight.top, 112, 'placed 8px below anchor.bottom (104 + 8)')
+
+    const posFlipUp = computeTokenPopoverPosition(
+      { left: 210, right: 340, top: 540, bottom: 564, width: 130, height: 24 },
+      { width: 320, height: 260 },
+      { width: 360, height: 640 }
+    )
+    assert.equal(posFlipUp.visible, true)
+    assert.equal(posFlipUp.placement, 'top', 'flips upward when bottom space is insufficient')
+    assert.ok(posFlipUp.top + 260 <= 540, 'flipped popover sits cleanly above anchor')
+
+    const posClampedNarrow = computeTokenPopoverPosition(
+      { left: 10, right: 120, top: 100, bottom: 124, width: 110, height: 24 },
+      { width: 320, height: 200 },
+      { width: 360, height: 640 }
+    )
+    assert.equal(posClampedNarrow.visible, true)
+    assert.equal(posClampedNarrow.left, 12, 'clamped to 12px left viewport margin')
+
+    const posOffscreen = computeTokenPopoverPosition(
+      { left: 210, right: 340, top: -40, bottom: -16, width: 130, height: 24 },
+      { width: 320, height: 260 },
+      { width: 360, height: 640 }
+    )
+    assert.equal(posOffscreen.visible, false, 'reports invisible when anchor scrolls above viewport')
+
+    // 2. Controller L0 / L1 Hover / L2 Pinned / Poll Preservation checks
+    const warningBadge = {
+      pipelineKey: 'task:PROJ-A1',
+      tone: 'warning' as const,
+      llmCalls: 9,
+      totalInputTokens: 168_000,
+      totalOutputTokens: 4_200,
+      totalCacheReadTokens: 98_000,
+      peakContextTokens: 136_000,
+      over200kCalls: 0,
+      cacheHitRate: 58,
+      spikeCount: 2,
+      isEstimated: false,
+      alerts: ['context_spike' as const, 'low_cache' as const],
+      hotCacheBreakCount: 1,
+      ttlCacheDropCount: 0
+    }
+    const diagDetail = {
+      pipelineKey: 'task:PROJ-A1',
+      taskKey: 'PROJ-A1',
+      title: 'Refactor popover',
+      badge: warningBadge,
+      sources: ['claude' as const],
+      isEstimated: false,
+      over200kCalls: 0,
+      peakContextTokens: 136_000,
+      totalInputTokens: 168_000,
+      totalOutputTokens: 4_200,
+      totalCacheReadTokens: 98_000,
+      cacheHitRate: 58,
+      llmCalls: 9,
+      spikes: [
+        {
+          nodeLabel: 'dev-bot',
+          toolName: 'read_file',
+          argsSummary: 'panel/controller.mjs',
+          deltaTokens: 42_000,
+          stepTokens: 136_000,
+          timestampMs: NOW - 10_000
+        }
+      ],
+      cacheBreakpoints: [],
+      nodeModels: [],
+      optimizationPrompt: 'Optimize prompt body for PROJ-A1'
+    }
+
+    let snap = makeSnapshot({
+      items: [
+        makeItem({
+          uid: 'uid-pop-a1',
+          botId: 'dev-bot',
+          botName: 'dev-bot',
+          number: 71,
+          title: 'PROJ-A1 Floating popover task',
+          version: 1,
+          askEventId: 'evt-71',
+          askedAt: NOW - 60_000,
+          questions: [
+            {
+              prompt: 'Confirm Option A?',
+              recommended: 0,
+              multi: false,
+              options: [{ label: 'Approve', detail: 'Ship Option A' }]
+            }
+          ],
+          externalLinks: [],
+          pipelineKey: 'task:PROJ-A1',
+          tokenBadge: warningBadge
+        })
+      ],
+      activePipelines: [],
+      waitingPipelines: [],
+      completedPipelines: []
+    })
+
+    let diagFetches = 0
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => snap,
+        'inbox.getBotAvatars': () => ({ avatars: {} }),
+        'inbox.getTokenDiagnosis': () => {
+          diagFetches += 1
+          return diagDetail
+        },
+        'inbox.listRegisteredRepos': () => ({ repos: [] })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // L0 pill has explicit "查看诊断" CTA, NO native title="点击展开/收起 Token 健康度诊断详情", and proper aria-label
+    assert.equal(html.includes('title="点击展开/收起 Token 健康度诊断详情'), false)
+    assert.match(
+      html,
+      /<button[^>]*class="token-health-badge is-warning[^"]*"[^>]*aria-label="[^"]*"[^>]*aria-expanded="false"[\s\S]*?查看诊断[\s\S]*?<\/button>/s
+    )
+    assert.equal(html.includes('token-popover-layer'), false, 'hover popover closed initially')
+    assert.equal(html.includes('token-detail-view'), false, 'L2 detail view closed initially')
+
+    // L1 Hover: opens minimal 3-second glance summary immediately from badge without RPC call (no pin badge / no heavy detail)
+    ctrl.hoverTokenBadge('needs:uid-pop-a1', 'task:PROJ-A1')
+    assert.equal(diagFetches, 0, 'L1 hover summary must not trigger heavy getTokenDiagnosis RPC')
+    assert.equal(ctrl.getState().isTokenHoverOpen, true)
+    assert.equal(ctrl.getState().isTokenDetailOpen, false)
+    assert.ok(html.includes('token-popover-layer is-open is-hover tone-warning'))
+    assert.ok(html.includes('token-pop-accent-strip'))
+    assert.ok(html.includes('Token 健康度速览'))
+    assert.equal(html.includes('未钉住'), false, 'pin concept must be completely removed')
+    assert.equal(html.includes('已钉住'), false, 'pin concept must be completely removed')
+    assert.equal(html.includes('点击胶囊钉住明细'), false, 'old pin hint must be completely removed')
+    assert.ok(html.includes('上下文水位') && html.includes('136.0k'))
+    assert.ok(html.includes('缓存命中') && html.includes('58%'))
+    assert.ok(html.includes('查看完整明细与一键优化'))
+    assert.ok(html.includes('data-action="open-token-detail"'))
+
+    // L1 unhover closes cleanly
+    ctrl.unhoverTokenBadge('needs:uid-pop-a1')
+    assert.equal(ctrl.getState().isTokenHoverOpen, false)
+    assert.equal(html.includes('token-popover-layer'), false)
+
+    // L2 Click / Enter Detail: closes hover popover and opens full-width sidebar drill-down view with sticky header & footer
+    ctrl.setDraft('uid-pop-a1', 'Preserve my draft')
+    ctrl.hoverTokenBadge('needs:uid-pop-a1', 'task:PROJ-A1')
+    assert.equal(ctrl.getState().isTokenHoverOpen, true)
+    await ctrl.openTokenDetailView('needs:uid-pop-a1', 'task:PROJ-A1')
+    await flushMicrotasks()
+    assert.equal(diagFetches, 1)
+    assert.equal(ctrl.getState().isTokenHoverOpen, false, 'entering L2 detail immediately closes L1 hover popover')
+    assert.equal(ctrl.getState().isTokenDetailOpen, true)
+    assert.ok(html.includes('panel-list-shell" hidden aria-hidden="true"'), 'list shell hidden while full-width detail view is open')
+    assert.ok(html.includes('token-detail-view tone-warning'))
+    assert.ok(html.includes('token-dv-header') && html.includes('返回列表') && html.includes('#71'))
+    assert.ok(html.includes('token-dv-footer'))
+    assert.ok(html.includes('token-diag-drawer'))
+    assert.ok(html.includes('复制优化 Prompt'))
+    assert.ok(html.includes('启动独立分析 Chat'))
+    const articleEnd = html.indexOf('</article>')
+    assert.equal(
+      html.slice(0, articleEnd).includes('token-diag-drawer'),
+      false,
+      'diagnosis detail must not expand inline inside card <article>'
+    )
+
+    // Hover is suppressed while L2 detail view is open
+    ctrl.hoverTokenBadge('needs:uid-pop-a1', 'task:PROJ-A1')
+    assert.equal(ctrl.getState().isTokenHoverOpen, false)
+
+    // Background poll update preserves L2 detail view, refreshes changed diagnosis data, and keeps user draft
+    const updatedBadge = { ...warningBadge, llmCalls: 11, spikeCount: 3 }
+    snap = makeSnapshot({
+      ...snap,
+      items: [
+        { ...snap.items[0], tokenBadge: updatedBadge },
+        makeItem({
+          uid: 'uid-pop-unavailable',
+          botId: 'qa-bot',
+          botName: 'qa-bot',
+          number: 73,
+          title: 'PROJ-A2 No bill item',
+          tokenBadge: {
+            pipelineKey: 'task:PROJ-A2',
+            tone: 'unavailable',
+            llmCalls: 0,
+            totalInputTokens: 0,
+            totalOutputTokens: 0,
+            peakContextTokens: 0,
+            over200kCalls: 0,
+            cacheHitRate: null,
+            spikeCount: 0,
+            isEstimated: false,
+            alerts: []
+          }
+        })
+      ]
+    })
+    bridge.emit('inbox.updated', snap)
+    await flushMicrotasks()
+    assert.equal(ctrl.getState().isTokenDetailOpen, true, 'L2 detail view must survive 5s-60s poll refresh')
+    assert.equal(diagFetches, 2, 'changed badge signature triggers background diagnosis refresh while in detail view')
+    assert.equal(ctrl.getState().draftsByUid['uid-pop-a1'], 'Preserve my draft')
+
+    // Unavailable ("暂无账单") pill renders as plain static <span> without clickable arrow
+    assert.match(
+      html,
+      /<span[^>]*class="token-health-badge is-unavailable is-static"[^>]*>[\s\S]*?暂无账单[\s\S]*?<\/span>/s
+    )
+    const noBillSpanMatch = /<span[^>]*class="token-health-badge is-unavailable is-static"[^>]*>[\s\S]*?<\/span>/s.exec(html)
+    assert.ok(noBillSpanMatch && !noBillSpanMatch[0].includes('查看诊断'), 'unavailable badge must not render clickable CTA arrow')
+
+    // Return to list via closeTokenDetailView preserves draft
+    ctrl.closeTokenDetailView()
+    assert.equal(ctrl.getState().isTokenDetailOpen, false)
+    assert.equal(html.includes('token-detail-view'), false)
+    assert.equal(ctrl.getState().draftsByUid['uid-pop-a1'], 'Preserve my draft')
+
+    ctrl.dispose()
+  })
+
+  test('Codex Drill-Down (app.mjs Portal + Full-Width L2): hover 130ms/scroll close, L1 CTA enters L2, Back/Esc restores saved list scrollTop, and restrained theme portal stays transparent', async () => {
+    const NOW = 1_780_310_000_000
+    const badge = {
+      pipelineKey: 'task:PROJ-PORTAL',
+      tone: 'warning' as const,
+      llmCalls: 9,
+      totalInputTokens: 120_000,
+      totalOutputTokens: 3_000,
+      totalCacheReadTokens: 80_000,
+      peakContextTokens: 110_000,
+      over200kCalls: 0,
+      cacheHitRate: 66,
+      spikeCount: 2,
+      isEstimated: false,
+      alerts: ['context_spike' as const]
+    }
+    const snap = makeSnapshot({
+      colorTheme: 'restrained',
+      items: [
+        makeItem({
+          uid: 'uid-portal-1',
+          botId: 'dev-bot',
+          botName: 'dev-bot',
+          number: 72,
+          title: 'PROJ-PORTAL Portal test',
+          version: 1,
+          askEventId: 'evt-72',
+          askedAt: NOW - 30_000,
+          questions: [],
+          externalLinks: [],
+          pipelineKey: 'task:PROJ-PORTAL',
+          tokenBadge: badge
+        })
+      ],
+      activePipelines: [],
+      waitingPipelines: [],
+      completedPipelines: []
+    })
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => snap,
+        'inbox.getBotAvatars': () => ({ avatars: {} }),
+        'inbox.getTokenDiagnosis': () => ({
+          pipelineKey: 'task:PROJ-PORTAL',
+          taskKey: 'PROJ-PORTAL',
+          title: 'Portal test',
+          badge,
+          sources: ['claude'],
+          isEstimated: false,
+          over200kCalls: 0,
+          peakContextTokens: 110_000,
+          totalInputTokens: 120_000,
+          totalOutputTokens: 3_000,
+          totalCacheReadTokens: 80_000,
+          cacheHitRate: 66,
+          llmCalls: 9,
+          spikes: [],
+          cacheBreakpoints: [],
+          nodeModels: [],
+          optimizationPrompt: 'Portal opt prompt'
+        }),
+        'inbox.listRegisteredRepos': () => ({ repos: [] })
+      }
+    })
+
+    const rootListeners = new Map<string, Array<(ev: any) => void>>()
+    const portalListeners = new Map<string, Array<(ev: any) => void>>()
+    const docListeners = new Map<string, Array<(ev: any) => void>>()
+    const winListeners = new Map<string, Array<(ev: any) => void>>()
+
+    class PortalMockEl {
+      tagName: string
+      id = ''
+      className = ''
+      dataset: Record<string, string> = {}
+      style: Record<string, any> = { setProperty() {} }
+      innerHTML = ''
+      scrollTop = 0
+      rect = { left: 220, right: 344, top: 90, bottom: 114, width: 124, height: 24 }
+      closestMap: Record<string, any>
+      constructor(tag = 'DIV', dataset: Record<string, string> = {}, closestMap: Record<string, any> = {}) {
+        this.tagName = tag
+        this.dataset = dataset
+        this.closestMap = closestMap
+      }
+      closest(sel: string) {
+        if (sel in this.closestMap) return this.closestMap[sel]
+        if (sel === '[data-action]' && this.dataset.action) return this
+        if (
+          sel === 'button.token-health-badge[data-action="toggle-token-drawer"]' &&
+          this.dataset.action === 'toggle-token-drawer'
+        ) {
+          return this
+        }
+        return null
+      }
+      contains(other: any) {
+        return other === this
+      }
+      getBoundingClientRect() {
+        return this.rect
+      }
+      setAttribute(k: string, v: string) {
+        if (k === 'data-inbox-theme') this.dataset.inboxTheme = v
+      }
+      querySelector(_sel: string): any {
+        return null
+      }
+      querySelectorAll(_sel: string): any[] {
+        return []
+      }
+      addEventListener(type: string, cb: (ev: any) => void) {
+        const map = this.id === 'ny-token-popover-portal' ? portalListeners : rootListeners
+        const arr = map.get(type) ?? []
+        arr.push(cb)
+        map.set(type, arr)
+      }
+    }
+
+    const anchorPill = new PortalMockEl('BUTTON', {
+      action: 'toggle-token-drawer',
+      cardKey: 'needs:uid-portal-1',
+      pipelineKey: 'task:PROJ-PORTAL'
+    })
+    const layerMock = new PortalMockEl('DIV')
+    layerMock.rect = { left: 0, right: 308, top: 0, bottom: 220, width: 308, height: 220 }
+    const scrollBodyMock = new PortalMockEl('DIV')
+    layerMock.querySelector = (sel: string) => (sel === '.token-pop-scroll-body' ? scrollBodyMock : null)
+
+    const mockRoot = new PortalMockEl('DIV')
+    mockRoot.querySelector = (sel: string) => (sel.includes('uid-portal-1') ? anchorPill : null)
+
+    const portalHolder: { el: PortalMockEl | null } = { el: null }
+    const g = globalThis as Record<string, any>
+    const prevDoc = g.document
+    const prevWin = g.window
+    const prevElem = g.Element
+    const prevHtmlElem = g.HTMLElement
+    const prevTextArea = g.HTMLTextAreaElement
+    const prevInput = g.HTMLInputElement
+    const prevSelect = g.HTMLSelectElement
+    const prevBtn = g.HTMLButtonElement
+    const prevOrca = g.orca
+
+    try {
+      g.Element = PortalMockEl
+      g.HTMLElement = PortalMockEl
+      g.HTMLTextAreaElement = class extends PortalMockEl {}
+      g.HTMLInputElement = class extends PortalMockEl {}
+      g.HTMLSelectElement = class extends PortalMockEl {}
+      g.HTMLButtonElement = class extends PortalMockEl {}
+      g.orca = bridge.orcaApi
+      const scrollHistory: number[] = []
+      g.window = {
+        scrollY: 420,
+        innerWidth: 360,
+        innerHeight: 640,
+        scrollTo(_x: number, y: number) {
+          g.window.scrollY = y
+          scrollHistory.push(y)
+        },
+        addEventListener(type: string, cb: (ev: any) => void) {
+          const arr = winListeners.get(type) ?? []
+          arr.push(cb)
+          winListeners.set(type, arr)
+        },
+        removeEventListener(type: string, cb: (ev: any) => void) {
+          winListeners.set(type, (winListeners.get(type) ?? []).filter((fn) => fn !== cb))
+        }
+      }
+      g.document = {
+        visibilityState: 'visible',
+        activeElement: null,
+        documentElement: new PortalMockEl('HTML'),
+        body: {
+          appendChild(el: PortalMockEl) {
+            portalHolder.el = el
+            el.querySelector = (sel: string) => {
+              if (sel === '.token-popover-layer') return el.innerHTML.includes('token-popover-layer') ? layerMock : null
+              if (sel === '.token-pop-scroll-body') return el.innerHTML.includes('token-pop-scroll-body') ? scrollBodyMock : null
+              return null
+            }
+          }
+        },
+        createElement(tag: string) {
+          return new PortalMockEl(tag.toUpperCase())
+        },
+        getElementById(id: string) {
+          if (id === 'app') return mockRoot
+          if (id === 'ny-token-popover-portal') return portalHolder.el
+          return null
+        },
+        addEventListener(type: string, cb: (ev: any) => void) {
+          const arr = docListeners.get(type) ?? []
+          arr.push(cb)
+          docListeners.set(type, arr)
+        },
+        removeEventListener(type: string, cb: (ev: any) => void) {
+          docListeners.set(type, (docListeners.get(type) ?? []).filter((fn) => fn !== cb))
+        }
+      }
+
+      const { bootstrapPanel } = await import('../panel/app.mjs')
+      bootstrapPanel()
+      await flushMicrotasks()
+
+      assert.ok(portalHolder.el, 'app.mjs must mount singleton #ny-token-popover-portal on document.body')
+      const portalEl = portalHolder.el!
+      assert.equal(portalEl.dataset.inboxTheme, 'restrained', 'portal syncs active inbox theme')
+      assert.equal(mockRoot.innerHTML.includes('token-popover-layer'), false, 'popover not rendered inside #app when portal is active')
+
+      // L1 Hover open after 130ms delay
+      for (const cb of rootListeners.get('mouseover') ?? []) cb({ target: anchorPill })
+      assert.equal(portalEl.innerHTML, '', 'does not open synchronously before 130ms hover delay')
+      await new Promise((r) => setTimeout(r, 170))
+      assert.ok(portalEl.innerHTML.includes('token-popover-layer is-open is-hover'), 'L1 hover popover mounts into body portal')
+      assert.ok(portalEl.innerHTML.includes('查看完整明细与一键优化'), 'L1 hover popover renders bottom CTA button')
+      assert.equal(layerMock.style.left, '36px', 'right-aligned to pill right edge (344 - 308 = 36px)')
+      assert.equal(layerMock.style.top, '122px', 'placed below pill (114 + 8 = 122px)')
+
+      // Outer scroll closes hover popover immediately
+      for (const cb of winListeners.get('scroll') ?? []) cb({ target: new PortalMockEl('DIV') })
+      assert.equal(portalEl.innerHTML, '', 'outer scroll auto-closes hover popover')
+
+      // Click L1 CTA button inside portal -> closes hover popover, enters L2 full-width detail view, saves list scrollTop (420) & scrolls to top (0)
+      g.window.scrollY = 420
+      const enterDetailBtn = new PortalMockEl('BUTTON', {
+        action: 'open-token-detail',
+        cardKey: 'needs:uid-portal-1',
+        pipelineKey: 'task:PROJ-PORTAL'
+      })
+      const enterEv = { target: enterDetailBtn, preventDefault() {} }
+      for (const cb of portalListeners.get('click') ?? []) cb(enterEv)
+      for (const cb of docListeners.get('click') ?? []) cb(enterEv)
+      await flushMicrotasks()
+      assert.equal(portalEl.innerHTML, '', 'L1 hover portal clears upon entering L2 detail view')
+      assert.ok(mockRoot.innerHTML.includes('token-detail-view'), 'L2 full-width detail view renders inside panel')
+      assert.ok(mockRoot.innerHTML.includes('token-diag-drawer'), 'L2 detail view contains full diagnosis drawer')
+      assert.ok(mockRoot.innerHTML.includes('token-dv-footer'), 'L2 detail view renders sticky bottom action bar')
+      assert.equal(g.window.scrollY, 0, 'entering L2 detail view scrolls to top')
+
+      // Clicking "← 返回列表" exits L2 detail view and precisely restores saved list scrollY (420)
+      const backBtn = new PortalMockEl('BUTTON', { action: 'close-token-detail' })
+      for (const cb of rootListeners.get('click') ?? []) cb({ target: backBtn, preventDefault() {} })
+      assert.equal(mockRoot.innerHTML.includes('token-detail-view'), false, 'back button exits L2 detail view')
+      assert.equal(g.window.scrollY, 420, 'returning from L2 detail view restores saved list scrollTop (420)')
+
+      // Re-enter via clicking L0 pill at scrollY=315, then press Escape -> exits L2 detail view & restores scrollY=315
+      g.window.scrollY = 315
+      const clickEv = { target: anchorPill, preventDefault() {} }
+      for (const cb of rootListeners.get('click') ?? []) cb(clickEv)
+      for (const cb of docListeners.get('click') ?? []) cb(clickEv)
+      await flushMicrotasks()
+      assert.ok(mockRoot.innerHTML.includes('token-detail-view'))
+      assert.equal(g.window.scrollY, 0)
+      for (const cb of docListeners.get('keydown') ?? []) cb({ key: 'Escape', preventDefault() {} })
+      assert.equal(mockRoot.innerHTML.includes('token-detail-view'), false, 'Escape exits L2 detail view')
+      assert.equal(g.window.scrollY, 315, 'Escape from L2 detail view restores saved list scrollTop (315)')
+      assert.ok(scrollHistory.includes(420) && scrollHistory.includes(315))
+
+      // Regression: restrained theme canvas background must never paint an opaque full-viewport curtain over .token-popover-portal
+      const cssText = await fs.readFile(path.resolve(process.cwd(), 'panel/styles.css'), 'utf8')
+      assert.match(
+        cssText,
+        /\[data-inbox-theme="restrained"\]:not\(\.token-popover-portal\)\s*\{[^}]*background:\s*var\(--ny-bg\);/s,
+        'restrained theme canvas background must exclude .token-popover-portal'
+      )
+      assert.match(
+        cssText,
+        /\.token-popover-portal[\s\S]*?background:\s*transparent;/s,
+        '.token-popover-portal full-viewport overlay must enforce transparent background'
+      )
+
+      for (const cb of winListeners.get('pagehide') ?? []) cb({})
+    } finally {
+      g.document = prevDoc
+      g.window = prevWin
+      g.Element = prevElem
+      g.HTMLElement = prevHtmlElem
+      g.HTMLTextAreaElement = prevTextArea
+      g.HTMLInputElement = prevInput
+      g.HTMLSelectElement = prevSelect
+      g.HTMLButtonElement = prevBtn
+      g.orca = prevOrca
+    }
   })
 })

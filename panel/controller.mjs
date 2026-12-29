@@ -774,8 +774,95 @@ const SVG_CLOCK_12 =
   '<svg class="icon-clock-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>'
 const SVG_LINK_12 =
   '<svg class="badge-link-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>'
-const SVG_CARET_DOWN_11 =
-  '<svg class="badge-caret" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>'
+const SVG_CHEVRON_RIGHT_11 =
+  '<svg class="badge-chevron-right" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>'
+const SVG_ARROW_LEFT_13 =
+  '<svg class="dv-back-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"></path></svg>'
+const SVG_DIAG_12 =
+  '<svg class="pop-diag-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"></path></svg>'
+const SVG_COPY_12 =
+  '<svg class="opt-btn-svg" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5"></rect><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H11"></path></svg>'
+const SVG_LAUNCH_12 =
+  '<svg class="opt-btn-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3h7v7"></path><path d="M10 14 21 3"></path><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"></path></svg>'
+
+/**
+ * Pure geometry calculator for the floating Token Health Popover (Option A).
+ * Right-aligns to the trigger pill's right edge, flips upward when bottom viewport space
+ * is insufficient, clamps horizontally within viewport margins, and reports `visible: false`
+ * when the anchor pill has scrolled completely outside the viewport.
+ *
+ * @param {{ left: number; right: number; top: number; bottom: number; width: number; height: number }} anchorRect
+ * @param {{ width: number; height: number }} popoverSize
+ * @param {{ width: number; height: number }} viewport
+ * @param {{ gap?: number; margin?: number; minHeight?: number }} [opts]
+ * @returns {{ visible: boolean; placement: 'bottom' | 'top'; left: number; top: number; maxHeight: number }}
+ */
+export function computeTokenPopoverPosition(anchorRect, popoverSize, viewport, opts = {}) {
+  const gap = typeof opts.gap === 'number' && Number.isFinite(opts.gap) ? opts.gap : 8
+  const margin = typeof opts.margin === 'number' && Number.isFinite(opts.margin) ? opts.margin : 12
+  const minHeight =
+    typeof opts.minHeight === 'number' && Number.isFinite(opts.minHeight) ? opts.minHeight : 160
+
+  const vw = Math.max(240, Number.isFinite(viewport?.width) ? viewport.width : 360)
+  const vh = Math.max(240, Number.isFinite(viewport?.height) ? viewport.height : 640)
+
+  if (
+    !anchorRect ||
+    (anchorRect.width === 0 && anchorRect.height === 0) ||
+    anchorRect.bottom < 0 ||
+    anchorRect.top > vh ||
+    anchorRect.right < 0 ||
+    anchorRect.left > vw
+  ) {
+    return { visible: false, placement: 'bottom', left: margin, top: margin, maxHeight: minHeight }
+  }
+
+  const maxAllowedWidth = Math.max(220, vw - margin * 2)
+  const popWidth = Math.min(
+    Number.isFinite(popoverSize?.width) && popoverSize.width > 0 ? popoverSize.width : 320,
+    maxAllowedWidth
+  )
+  const popHeight =
+    Number.isFinite(popoverSize?.height) && popoverSize.height > 0 ? popoverSize.height : 260
+
+  // Default: right-align to the trigger pill's right edge, expanding leftward
+  let left = anchorRect.right - popWidth
+  if (left < margin) {
+    left = margin
+  }
+  if (left + popWidth > vw - margin) {
+    left = Math.max(margin, vw - margin - popWidth)
+  }
+
+  const spaceBelow = Math.max(0, vh - anchorRect.bottom - gap - margin)
+  const spaceAbove = Math.max(0, anchorRect.top - gap - margin)
+
+  /** @type {'bottom' | 'top'} */
+  const placement = spaceBelow >= popHeight || spaceBelow >= spaceAbove ? 'bottom' : 'top'
+
+  if (placement === 'bottom') {
+    const maxHeight = Math.max(minHeight, Math.floor(spaceBelow))
+    const top = Math.min(Math.max(margin, anchorRect.bottom + gap), Math.max(margin, vh - margin - minHeight))
+    return {
+      visible: true,
+      placement,
+      left: Math.round(left),
+      top: Math.round(top),
+      maxHeight
+    }
+  }
+
+  const maxHeight = Math.max(minHeight, Math.floor(spaceAbove))
+  const effectiveHeight = Math.min(popHeight, maxHeight)
+  const top = Math.max(margin, anchorRect.top - gap - effectiveHeight)
+  return {
+    visible: true,
+    placement,
+    left: Math.round(left),
+    top: Math.round(top),
+    maxHeight
+  }
+}
 
 /**
  * @param {RelayNode} node
@@ -868,6 +955,7 @@ function renderAvatarHtml(node, avatarsByBotId, size) {
  *   onScrollToZone?: (zone: 'needs' | 'active' | 'waiting' | 'completed', info: { empty: boolean }) => void
  *   now?: () => number
  *   retryDelaysMs?: readonly number[]
+ *   useTokenPopoverPortal?: boolean
  * }} options
  */
 export function createPanelController(options) {
@@ -875,6 +963,7 @@ export function createPanelController(options) {
   const now = options.now ?? (() => Date.now())
   const onRender = options.onRender ?? (() => {})
   const onScrollToZone = options.onScrollToZone ?? (() => {})
+  const useTokenPopoverPortal = Boolean(options.useTokenPopoverPortal)
   const retryDelaysMs = Array.isArray(options.retryDelaysMs)
     ? options.retryDelaysMs
     : DEFAULT_GET_STATE_RETRY_DELAYS_MS
@@ -914,7 +1003,8 @@ export function createPanelController(options) {
   function resetPerEnvironmentTransientState(nextEnvKey) {
     envSwitchEpoch += 1
     activeEnvKey = nextEnvKey
-    for (const k of Object.keys(openTokenDrawerByCardKey)) delete openTokenDrawerByCardKey[k]
+    tokenHoverPopover = null
+    tokenDetailView = null
     for (const k of Object.keys(tokenDetailByPipelineKey)) delete tokenDetailByPipelineKey[k]
     for (const k of Object.keys(tokenLoadingByPipelineKey)) delete tokenLoadingByPipelineKey[k]
     for (const k of Object.keys(tokenErrorByPipelineKey)) delete tokenErrorByPipelineKey[k]
@@ -981,9 +1071,11 @@ export function createPanelController(options) {
   /** @type {Set<string>} */
   const inFlightSubmitUids = new Set()
 
-  // v0.6.0 Token Diagnostics UI state (kept strictly independent of node inspector & approval drafts)
-  /** @type {Record<string, string | null>} */
-  const openTokenDrawerByCardKey = {}
+  // v0.6.0 Token Diagnostics UI state (Codex drill-down: L1 hover summary + L2 full-width detail view)
+  /** @type {{ cardKey: string; pipelineKey: string } | null} */
+  let tokenHoverPopover = null
+  /** @type {{ cardKey: string; pipelineKey: string } | null} */
+  let tokenDetailView = null
   /** @type {Record<string, boolean>} */
   const tokenLoadingByPipelineKey = {}
   /** @type {Record<string, string>} */
@@ -1709,14 +1801,21 @@ export function createPanelController(options) {
       nextBadgesByKey.set(pipe.pipelineKey, pipe.tokenBadge ?? null)
     }
 
-    const openPipelineKeys = new Set(Object.values(openTokenDrawerByCardKey))
+    const activeDetailPipelineKeys = new Set(
+      tokenDetailView ? [tokenDetailView.pipelineKey] : []
+    )
+    if (tokenHoverPopover && !nextBadgesByKey.has(tokenHoverPopover.pipelineKey)) {
+      tokenHoverPopover = null
+    }
     /** @type {string[]} */
     const openKeysToReload = []
 
     for (const pKey of Object.keys(tokenDetailByPipelineKey)) {
       if (!nextBadgesByKey.has(pKey)) {
-        delete tokenDetailByPipelineKey[pKey]
-        delete tokenErrorByPipelineKey[pKey]
+        if (!activeDetailPipelineKeys.has(pKey)) {
+          delete tokenDetailByPipelineKey[pKey]
+          delete tokenErrorByPipelineKey[pKey]
+        }
         continue
       }
       const cachedDetail = tokenDetailByPipelineKey[pKey]
@@ -1726,7 +1825,7 @@ export function createPanelController(options) {
       ) {
         delete tokenDetailByPipelineKey[pKey]
         delete tokenErrorByPipelineKey[pKey]
-        if (openPipelineKeys.has(pKey) && !tokenLoadingByPipelineKey[pKey]) {
+        if (activeDetailPipelineKeys.has(pKey) && !tokenLoadingByPipelineKey[pKey]) {
           openKeysToReload.push(pKey)
         }
       }
@@ -3584,7 +3683,8 @@ export function createPanelController(options) {
     if (!badge) {
       return ''
     }
-    const isOpen = Boolean(openTokenDrawerByCardKey[cardKey])
+    const isDetailOpen = Boolean(tokenDetailView && tokenDetailView.cardKey === cardKey)
+    const isHoverOpen = Boolean(tokenHoverPopover && tokenHoverPopover.cardKey === cardKey)
     const isRemoteUnsupported = Boolean(
       badge.remoteUnsupported || (isRemoteEnvSnapshot(snapshot) && badge.tone === 'unavailable')
     )
@@ -3594,7 +3694,7 @@ export function createPanelController(options) {
       return `
         <span
           class="token-health-badge is-unavailable is-remote-unsupported is-static"
-          title="${escapeHtml(remoteHint)}"
+          aria-label="${escapeHtml(remoteHint)}"
         >
           <svg class="badge-remote-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18"></path><path d="M12 3a14 14 0 0 1 0 18"></path><path d="M12 3a14 14 0 0 0 0 18"></path></svg>
           <span>远端暂不支持归因</span>
@@ -3604,6 +3704,19 @@ export function createPanelController(options) {
     const hasReusedSessions = (badge.reusedSessionCount ?? 0) > 0
     const isReusedOnlyZeroCalls =
       badge.tone === 'unavailable' && (badge.llmCalls ?? 0) === 0 && hasReusedSessions
+    const isUnavailableNoData =
+      badge.tone === 'unavailable' && (badge.llmCalls ?? 0) === 0 && !hasReusedSessions
+    if (isUnavailableNoData) {
+      return `
+        <span
+          class="token-health-badge is-unavailable is-static"
+          aria-label="暂无可归因的本地 Token 账单"
+        >
+          <span class="token-badge-dot dot-unavailable" aria-hidden="true"></span>
+          <span>暂无账单</span>
+        </span>
+      `
+    }
     const toneClass = `is-${badge.tone || 'unavailable'}${isReusedOnlyZeroCalls ? ' is-reused-only' : ''}`
     const badgeCacheRate = normalizeFiniteCacheHitRate(badge.cacheHitRate)
     let label = isReusedOnlyZeroCalls ? '复用会话 · 已计主链' : '暂无账单'
@@ -3635,26 +3748,359 @@ export function createPanelController(options) {
       label = `${badge.llmCalls} 呼${cachePart}`
       indicatorHtml = '<span class="token-badge-dot dot-healthy" aria-hidden="true"></span>'
     }
-    const titleHint = isReusedOnlyZeroCalls
-      ? '复用协调会话 Token 已计入主链路（不重复计费），点击展开诊断详情'
+    const ariaLabel = isReusedOnlyZeroCalls
+      ? `Token 健康度：${label}。复用协调会话 Token 已计入主链路，悬停速览或点击查看完整诊断`
       : hasReusedSessions
-        ? '点击展开/收起 Token 健康度诊断详情（不含已计入主链路的复用协调会话消耗）'
-        : '点击展开/收起 Token 健康度诊断详情'
+        ? `Token 健康度：${label}（不含已计入主链路的复用协调会话消耗），悬停速览或点击查看完整诊断`
+        : `Token 健康度：${label}，悬停速览或点击查看完整诊断`
 
     return `
       <button
         type="button"
-        class="token-health-badge ${escapeHtml(toneClass)} ${isOpen ? 'is-open' : ''}"
+        class="token-health-badge ${escapeHtml(toneClass)} ${isDetailOpen ? 'is-open' : ''} ${isHoverOpen ? 'is-hover-open' : ''}"
         data-action="toggle-token-drawer"
         data-card-key="${escapeHtml(cardKey)}"
         data-pipeline-key="${escapeHtml(pipelineKey)}"
-        aria-expanded="${isOpen ? 'true' : 'false'}"
-        title="${escapeHtml(titleHint)}"
+        aria-label="${escapeHtml(ariaLabel)}"
+        aria-expanded="${isDetailOpen ? 'true' : 'false'}"
       >
         ${indicatorHtml}
         <span>${escapeHtml(label)}</span>
-        ${SVG_CARET_DOWN_11}
+        <span class="token-badge-cta" aria-hidden="true"><span class="cta-full">查看诊断</span><span class="cta-short">诊断</span>${SVG_CHEVRON_RIGHT_11}</span>
       </button>
+    `
+  }
+
+  /**
+   * Resolves the latest card metadata & Token badge for a hover popover or full-width drill-down view.
+   * @param {string} cardKey
+   * @param {string} pipelineKey
+   * @returns {{ badge: PipelineTokenBadgeSummary | null; taskKey: string | null; itemNumber: number | null; title: string }}
+   */
+  function findCardMetaForTokenView(cardKey, pipelineKey) {
+    if (!snapshot) {
+      return { badge: null, taskKey: null, itemNumber: null, title: pipelineKey }
+    }
+    for (const item of snapshot.items ?? []) {
+      const cKey = `needs:${item.uid}`
+      const pKey = item.pipelineKey ?? item.tokenBadge?.pipelineKey ?? cKey
+      if (cKey === cardKey || pKey === pipelineKey) {
+        return {
+          badge: item.tokenBadge ?? null,
+          taskKey: item.taskKey ?? null,
+          itemNumber: item.number ?? null,
+          title: cleanDisplayTitle(item.title, item.taskKey)
+        }
+      }
+    }
+    for (const pipe of [
+      ...(snapshot.activePipelines ?? []),
+      ...(snapshot.waitingPipelines ?? []),
+      ...(snapshot.completedPipelines ?? [])
+    ]) {
+      const matchesCard =
+        `active:${pipe.pipelineKey}` === cardKey ||
+        `waiting:${pipe.pipelineKey}` === cardKey ||
+        `completed:${pipe.pipelineKey}` === cardKey
+      if (matchesCard || pipe.pipelineKey === pipelineKey) {
+        return {
+          badge: pipe.tokenBadge ?? null,
+          taskKey: pipe.taskKey ?? null,
+          itemNumber: pipe.itemNumber ?? null,
+          title: cleanDisplayTitle(pipe.title, pipe.taskKey)
+        }
+      }
+    }
+    return { badge: null, taskKey: null, itemNumber: null, title: pipelineKey }
+  }
+
+  /**
+   * Builds concise L1 hover summary bullet points (max 2) and a 1-line suggestion from badge data.
+   * @param {PipelineTokenBadgeSummary | null | undefined} badge
+   * @param {PipelineTokenDiagnosisDetail | undefined} cachedDetail
+   * @returns {{ reasons: string[]; advice: string }}
+   */
+  function buildHoverSummaryReasonsAndAdvice(badge, cachedDetail) {
+    if (!badge) {
+      return {
+        reasons: ['当前暂无可用 Token 归因摘要数据'],
+        advice: '点击下方按钮加载完整诊断明细'
+      }
+    }
+    const alerts = badge.alerts ?? []
+    const cacheRate = normalizeFiniteCacheHitRate(badge.cacheHitRate)
+    /** @type {string[]} */
+    const reasons = []
+
+    if ((badge.over200kCalls ?? 0) > 0 || alerts.includes('over_200k')) {
+      reasons.push(
+        `单轮上下文峰值达 ${formatCompactTokens(badge.peakContextTokens)}（${badge.over200kCalls} 次超 200k 窗口）`
+      )
+    }
+    if ((badge.spikeCount ?? 0) > 0 || alerts.includes('context_spike')) {
+      const topSpike = cachedDetail?.spikes?.[0]
+      if (topSpike) {
+        reasons.push(
+          `检测到 ${badge.spikeCount} 次单轮突刺，最大增量 +${formatCompactTokens(topSpike.deltaTokens)}（${topSpike.toolName}）`
+        )
+      } else {
+        reasons.push(`检测到 ${badge.spikeCount} 次单轮上下文骤增突刺`)
+      }
+    }
+    if (cacheRate !== null && cacheRate < 70) {
+      const hotBreaks = badge.hotCacheBreakCount ?? 0
+      const ttlDrops = badge.ttlCacheDropCount ?? 0
+      if (hotBreaks > 0) {
+        reasons.push(`缓存命中率 ${cacheRate}%，出现 ${hotBreaks} 次热执行前缀击穿`)
+      } else if (ttlDrops > 0) {
+        reasons.push(`缓存命中率 ${cacheRate}%（含 ${ttlDrops} 次空闲 TTL 过期）`)
+      } else {
+        reasons.push(`缓存命中率偏低（${cacheRate}%，建议维持 >= 70%）`)
+      }
+    }
+    if (alerts.includes('high_calls') || badge.callAlertTone === 'warning' || badge.callAlertTone === 'danger') {
+      const nodeHint = badge.peakNodeLabel ? `（${badge.peakNodeLabel} 峰值 ${badge.peakNodeCalls ?? badge.llmCalls} 呼）` : ''
+      reasons.push(`单会话调用偏高频：整链 ${badge.llmCalls} 呼${nodeHint}`)
+    }
+    if (badge.isEstimated) {
+      reasons.push('部分节点缺少精确账单，当前按估算口径展示')
+    }
+    if ((badge.reusedSessionCount ?? 0) > 0) {
+      reasons.push(`含 ${badge.reusedSessionCount} 个复用协调会话，消耗已归入主链不重复计费`)
+    }
+
+    if (reasons.length === 0) {
+      if (badge.tone === 'unavailable') {
+        reasons.push('尚未捕获到可归因的本地模型调用记录')
+      } else {
+        reasons.push(`整链共 ${badge.llmCalls} 次调用，峰值上下文 ${formatCompactTokens(badge.peakContextTokens)}，各项指标正常`)
+      }
+    }
+
+    let advice = '上下文与缓存效率良好，可进入详情查看分 Bot 明细'
+    if ((badge.over200kCalls ?? 0) > 0 || alerts.includes('over_200k')) {
+      advice = '建议按阶段拆分子任务或收窄单次读取窗口，避免突破 200k 上下文'
+    } else if ((badge.spikeCount ?? 0) > 0 || alerts.includes('context_spike')) {
+      advice = '建议检查单次工具大体积返回并改用切片读取，进入详情定位突刺源'
+    } else if (cacheRate !== null && cacheRate < 70) {
+      advice = '建议稳定热执行期系统前缀并合并串行探查命令，提升缓存复用率'
+    } else if (alerts.includes('high_calls') || badge.callAlertTone === 'warning' || badge.callAlertTone === 'danger') {
+      advice = '建议收敛工具循环或委派子代理分治，降低重复上下文重传'
+    } else if (badge.tone === 'unavailable') {
+      advice = '可进入详情页检查归因状态或重试加载'
+    }
+
+    return {
+      reasons: reasons.slice(0, 2),
+      advice
+    }
+  }
+
+  /**
+   * Renders L1 Hover 3-second glance summary popover (no pin toggle, no heavy inline detail).
+   * @param {string} cardKey
+   * @param {string} pipelineKey
+   * @param {PipelineTokenBadgeSummary | null} badge
+   * @returns {string}
+   */
+  function renderTokenHoverSummaryHtml(cardKey, pipelineKey, badge) {
+    const tone = badge?.tone || 'unavailable'
+    const cachedDetail = tokenDetailByPipelineKey[pipelineKey]
+    const cacheRate = normalizeFiniteCacheHitRate(badge?.cacheHitRate)
+    const isEst = Boolean(badge?.isEstimated)
+    const approx = isEst ? '≈ ' : ''
+
+    const peakVal =
+      badge && (badge.peakContextTokens ?? 0) > 0
+        ? `${approx}${formatCompactTokens(badge.peakContextTokens)}`
+        : '—'
+    const peakToneClass =
+      (badge?.over200kCalls ?? 0) > 0 || (badge?.peakContextTokens ?? 0) > 200_000
+        ? 'is-danger'
+        : (badge?.peakContextTokens ?? 0) > 120_000
+          ? 'is-warning'
+          : ''
+
+    const cacheVal = cacheRate !== null ? `${cacheRate}%` : '—'
+    const cacheToneClass =
+      cacheRate !== null && cacheRate < 50
+        ? 'is-danger'
+        : cacheRate !== null && cacheRate < 70
+          ? 'is-warning'
+          : cacheRate !== null
+            ? 'is-healthy'
+            : ''
+
+    const thirdLabel = (badge?.spikeCount ?? 0) > 0 ? '突刺 / 呼叫' : 'LLM 呼叫'
+    const thirdVal =
+      (badge?.spikeCount ?? 0) > 0
+        ? `${badge?.spikeCount} 突刺 · ${badge?.llmCalls ?? 0} 呼`
+        : `${badge?.llmCalls ?? 0} 呼`
+    const thirdToneClass =
+      (badge?.spikeCount ?? 0) > 0 || badge?.callAlertTone === 'warning'
+        ? 'is-warning'
+        : badge?.callAlertTone === 'danger'
+          ? 'is-danger'
+          : ''
+
+    const { reasons, advice } = buildHoverSummaryReasonsAndAdvice(badge, cachedDetail)
+
+    return `
+      <div
+        class="token-popover-layer is-open is-hover tone-${escapeHtml(tone)}"
+        role="dialog"
+        aria-label="Token 健康度速览"
+        data-card-key="${escapeHtml(cardKey)}"
+        data-pipeline-key="${escapeHtml(pipelineKey)}"
+        data-mode="hover"
+        data-tone="${escapeHtml(tone)}"
+      >
+        <div class="token-pop-card">
+          <div class="token-pop-accent-strip" aria-hidden="true"></div>
+          <div class="token-pop-body">
+            <div class="token-pop-header">
+              <div class="token-pop-title">
+                ${SVG_DIAG_12}
+                <span>Token 健康度速览</span>
+              </div>
+            </div>
+
+            <div class="token-pop-kpi-row">
+              <div class="token-pop-kpi-box">
+                <div class="token-pop-kpi-lbl">上下文水位</div>
+                <div class="token-pop-kpi-val ${peakToneClass}">${escapeHtml(peakVal)}</div>
+              </div>
+              <div class="token-pop-kpi-box">
+                <div class="token-pop-kpi-lbl">缓存命中</div>
+                <div class="token-pop-kpi-val ${cacheToneClass}">${escapeHtml(cacheVal)}</div>
+              </div>
+              <div class="token-pop-kpi-box">
+                <div class="token-pop-kpi-lbl">${escapeHtml(thirdLabel)}</div>
+                <div class="token-pop-kpi-val ${thirdToneClass}">${escapeHtml(thirdVal)}</div>
+              </div>
+            </div>
+
+            <ul class="token-pop-reasons">
+              ${reasons
+                .map(
+                  (r) =>
+                    `<li class="token-pop-reason-item"><span class="token-pop-bullet" aria-hidden="true"></span><span>${escapeHtml(r)}</span></li>`
+                )
+                .join('')}
+            </ul>
+
+            <div class="token-pop-advice">${escapeHtml(advice)}</div>
+          </div>
+
+          <div class="token-pop-cta-foot">
+            <button
+              type="button"
+              class="token-pop-enter-btn"
+              data-action="open-token-detail"
+              data-card-key="${escapeHtml(cardKey)}"
+              data-pipeline-key="${escapeHtml(pipelineKey)}"
+            >
+              <span>查看完整明细与一键优化</span>
+              ${SVG_CHEVRON_RIGHT_11}
+            </button>
+          </div>
+        </div>
+      </div>
+    `
+  }
+
+  /**
+   * Renders the active L1 Hover Popover HTML (empty when closed or when L2 drill-down is active).
+   * @returns {string}
+   */
+  function renderTokenPopoverHtml() {
+    if (!tokenHoverPopover || tokenDetailView) {
+      return ''
+    }
+    const { cardKey, pipelineKey } = tokenHoverPopover
+    const { badge } = findCardMetaForTokenView(cardKey, pipelineKey)
+    return renderTokenHoverSummaryHtml(cardKey, pipelineKey, badge)
+  }
+
+  /**
+   * Renders L2 Full-Width Sidebar Drill-Down View with sticky top back bar, full diagnosis content,
+   * and sticky bottom action bar.
+   * @returns {string}
+   */
+  function renderTokenDetailViewHtml() {
+    if (!tokenDetailView) {
+      return ''
+    }
+    const { cardKey, pipelineKey } = tokenDetailView
+    const meta = findCardMetaForTokenView(cardKey, pipelineKey)
+    const detail = tokenDetailByPipelineKey[pipelineKey]
+    const resolvedBadge = detail?.badge || meta.badge
+    const tone = resolvedBadge?.tone || 'unavailable'
+    const isCopied = Boolean(copiedPromptByPipelineKey[pipelineKey])
+    const isLaunching = Boolean(launchingChatByPipelineKey[pipelineKey])
+    const hasActions = Boolean(detail && !detail.remoteUnsupported)
+
+    const headingPrefixParts = []
+    if (meta.taskKey) {
+      headingPrefixParts.push(`<span class="task-badge tone-blue">${escapeHtml(meta.taskKey)}</span>`)
+    }
+    if (meta.itemNumber !== null) {
+      headingPrefixParts.push(`<span class="item-num">#${meta.itemNumber}</span>`)
+    }
+
+    const drawerHtml = renderTokenDrawerHtml(cardKey, pipelineKey, meta.badge)
+
+    return `
+      <div
+        class="token-detail-view tone-${escapeHtml(tone)}"
+        role="region"
+        aria-label="Token 健康度全景诊断详情"
+        data-card-key="${escapeHtml(cardKey)}"
+        data-pipeline-key="${escapeHtml(pipelineKey)}"
+        data-tone="${escapeHtml(tone)}"
+      >
+        <header class="token-dv-header">
+          <button
+            type="button"
+            class="token-dv-back-btn"
+            data-action="close-token-detail"
+            aria-label="返回列表"
+          >
+            ${SVG_ARROW_LEFT_13}
+            <span>返回列表</span>
+          </button>
+          <div class="token-dv-heading">
+            ${headingPrefixParts.join('')}
+            <span class="token-dv-title">${escapeHtml(meta.title || 'Token 全景归因与优化')}</span>
+          </div>
+        </header>
+
+        <div class="token-dv-scroll">
+          ${drawerHtml}
+        </div>
+
+        ${
+          hasActions
+            ? `
+              <footer class="token-dv-footer">
+                <button
+                  type="button"
+                  class="opt-btn opt-btn-launch token-dv-primary-btn"
+                  data-action="launch-opt-chat"
+                  data-pipeline-key="${escapeHtml(pipelineKey)}"
+                  ${isLaunching ? 'disabled' : ''}
+                >${isLaunching ? '启动中…' : `${SVG_LAUNCH_12}<span>启动独立分析 Chat</span>`}</button>
+                <button
+                  type="button"
+                  class="opt-btn opt-btn-copy ${isCopied ? 'is-copied' : ''}"
+                  data-action="copy-token-prompt"
+                  data-pipeline-key="${escapeHtml(pipelineKey)}"
+                >${isCopied ? '✓ 已复制 Prompt' : `${SVG_COPY_12}<span>复制优化 Prompt</span>`}</button>
+              </footer>
+            `
+            : ''
+        }
+      </div>
     `
   }
 
@@ -3716,14 +4162,7 @@ export function createPanelController(options) {
       return `
         <section class="token-diag-drawer" aria-label="Token 诊断详情加载中">
           <div class="drawer-head">
-            <div class="drawer-title">🔬 Token 健康度诊断加载中…</div>
-            <button
-              type="button"
-              class="btn btn-xs btn-outline"
-              data-action="toggle-token-drawer"
-              data-card-key="${escapeHtml(cardKey)}"
-              data-pipeline-key="${escapeHtml(pipelineKey)}"
-            >收起 ▴</button>
+            <div class="drawer-title">${SVG_DIAG_12}<span>Token 健康度诊断加载中…</span></div>
           </div>
           <div class="token-diag-loading">
             <div class="sk-line sk-w85"></div>
@@ -3737,14 +4176,7 @@ export function createPanelController(options) {
       return `
         <section class="token-diag-drawer" aria-label="Token 诊断加载异常">
           <div class="drawer-head">
-            <div class="drawer-title">🔬 Token 健康度诊断</div>
-            <button
-              type="button"
-              class="btn btn-xs btn-outline"
-              data-action="toggle-token-drawer"
-              data-card-key="${escapeHtml(cardKey)}"
-              data-pipeline-key="${escapeHtml(pipelineKey)}"
-            >收起 ▴</button>
+            <div class="drawer-title">${SVG_DIAG_12}<span>Token 健康度诊断</span></div>
           </div>
           <div class="callout tone-warning">
             <div class="callout-body">${escapeHtml(errMsg)}</div>
@@ -3772,14 +4204,7 @@ export function createPanelController(options) {
       return `
         <section class="token-diag-drawer is-remote-unsupported" aria-label="远端环境暂不支持 Token 归因">
           <div class="drawer-head">
-            <div class="drawer-title">🔬 Token 全景归因（远端环境暂不支持）</div>
-            <button
-              type="button"
-              class="btn btn-xs btn-outline"
-              data-action="toggle-token-drawer"
-              data-card-key="${escapeHtml(cardKey)}"
-              data-pipeline-key="${escapeHtml(pipelineKey)}"
-            >收起 ▴</button>
+            <div class="drawer-title">${SVG_DIAG_12}<span>Token 全景归因（远端环境暂不支持）</span></div>
           </div>
           <div class="callout tone-warning">
             <div class="callout-body">${escapeHtml(reason)}</div>
@@ -4835,19 +5260,10 @@ export function createPanelController(options) {
         <div class="drawer-head">
           <div class="drawer-title-group">
             <div class="drawer-title">
-              <span>🔬 Token 健康度全景归因</span>
+              <span>Token 健康度全景归因</span>
               <span class="mono-tag">${escapeHtml(headerMetaParts.join(' · '))}</span>
             </div>
             ${sourcePillsHtml}
-          </div>
-          <div class="drawer-head-actions">
-            <button
-              type="button"
-              class="btn btn-xs btn-outline"
-              data-action="toggle-token-drawer"
-              data-card-key="${escapeHtml(cardKey)}"
-              data-pipeline-key="${escapeHtml(pipelineKey)}"
-            >收起 ▴</button>
           </div>
         </div>
 
@@ -4862,21 +5278,6 @@ export function createPanelController(options) {
         </div>
 
         <div class="opt-action-bar">
-          <div class="opt-btn-row">
-            <button
-              type="button"
-              class="opt-btn opt-btn-copy ${isCopied ? 'is-copied' : ''}"
-              data-action="copy-token-prompt"
-              data-pipeline-key="${escapeHtml(pipelineKey)}"
-            >${isCopied ? '✓ 已复制 Prompt' : '📋 复制优化 Prompt'}</button>
-            <button
-              type="button"
-              class="opt-btn opt-btn-launch"
-              data-action="launch-opt-chat"
-              data-pipeline-key="${escapeHtml(pipelineKey)}"
-              ${isLaunching ? 'disabled' : ''}
-            >${isLaunching ? '启动中…' : '🚀 启动独立分析 Chat'}</button>
-          </div>
           <button
             type="button"
             class="prompt-preview-toggle"
@@ -4931,9 +5332,6 @@ export function createPanelController(options) {
       : ''
     const pipelineKey = item.pipelineKey ?? item.tokenBadge?.pipelineKey ?? cardKey
     const tokenBadgeHtml = renderTokenHealthBadgeHtml(cardKey, pipelineKey, item.tokenBadge)
-    const tokenDrawerHtml = openTokenDrawerByCardKey[cardKey]
-      ? renderTokenDrawerHtml(cardKey, openTokenDrawerByCardKey[cardKey], item.tokenBadge)
-      : ''
 
     return `
       <article class="inbox-card card-needs" data-card-key="${escapeHtml(cardKey)}">
@@ -4966,7 +5364,6 @@ export function createPanelController(options) {
               })
             : ''
         }
-        ${tokenDrawerHtml}
       </article>
     `
   }
@@ -4994,9 +5391,6 @@ export function createPanelController(options) {
     const statusText = isTrulyRunning ? '执行中' : '等待中'
     const statusTone = isTrulyRunning ? 'tone-blue' : 'tone-muted'
     const tokenBadgeHtml = renderTokenHealthBadgeHtml(cardKey, pipe.pipelineKey, pipe.tokenBadge)
-    const tokenDrawerHtml = openTokenDrawerByCardKey[cardKey]
-      ? renderTokenDrawerHtml(cardKey, openTokenDrawerByCardKey[cardKey], pipe.tokenBadge)
-      : ''
 
     return `
       <article class="inbox-card card-active" data-card-key="${escapeHtml(cardKey)}">
@@ -5026,7 +5420,6 @@ export function createPanelController(options) {
               })
             : ''
         }
-        ${tokenDrawerHtml}
       </article>
     `
   }
@@ -5047,9 +5440,6 @@ export function createPanelController(options) {
     const numHtml =
       pipe.itemNumber !== null ? `<span class="item-num">#${pipe.itemNumber}</span>` : ''
     const tokenBadgeHtml = renderTokenHealthBadgeHtml(cardKey, pipe.pipelineKey, pipe.tokenBadge)
-    const tokenDrawerHtml = openTokenDrawerByCardKey[cardKey]
-      ? renderTokenDrawerHtml(cardKey, openTokenDrawerByCardKey[cardKey], pipe.tokenBadge)
-      : ''
 
     return `
       <article class="inbox-card card-waiting" data-card-key="${escapeHtml(cardKey)}">
@@ -5079,7 +5469,6 @@ export function createPanelController(options) {
               })
             : ''
         }
-        ${tokenDrawerHtml}
       </article>
     `
   }
@@ -5202,9 +5591,6 @@ export function createPanelController(options) {
     const numHtml =
       pipe.itemNumber !== null ? `<span class="item-num">#${pipe.itemNumber}</span>` : ''
     const tokenBadgeHtml = renderTokenHealthBadgeHtml(cardKey, pipe.pipelineKey, pipe.tokenBadge)
-    const tokenDrawerHtml = openTokenDrawerByCardKey[cardKey]
-      ? renderTokenDrawerHtml(cardKey, openTokenDrawerByCardKey[cardKey], pipe.tokenBadge)
-      : ''
 
     return `
       <article class="inbox-card card-completed card-completed-expanded" data-card-key="${escapeHtml(cardKey)}" data-completed-level="detail">
@@ -5244,7 +5630,6 @@ export function createPanelController(options) {
               })
             : ''
         }
-        ${tokenDrawerHtml}
       </article>
     `
   }
@@ -5626,28 +6011,31 @@ export function createPanelController(options) {
         : ''
 
     return `
-      <div class="panel-container" data-inbox-theme="${activeTheme}">
-        ${renderTelemetryBar(
-          items.length,
-          activePipelines.length,
-          waitingPipelines.length,
-          completedPipelines.length,
-          snap.pollIntervalSeconds,
-          false,
-          activeTheme,
-          unreadCompletedCount
-        )}
-        ${stickySearchBarHtml}
-        ${filterBarHtml}
-        ${pollErrorBanner}
-        ${partialBanner}
-        ${noticeBanner}
-        ${emptyHtml}
-        ${filterEmptyHtml}
-        ${needsSection}
-        ${activeSection}
-        ${waitingSection}
-        ${completedSection}
+      <div class="${tokenDetailView ? 'panel-container is-token-detail-open' : 'panel-container'}" data-inbox-theme="${activeTheme}">
+        <div class="panel-list-shell" ${tokenDetailView ? 'hidden aria-hidden="true"' : ''}>
+          ${renderTelemetryBar(
+            items.length,
+            activePipelines.length,
+            waitingPipelines.length,
+            completedPipelines.length,
+            snap.pollIntervalSeconds,
+            false,
+            activeTheme,
+            unreadCompletedCount
+          )}
+          ${stickySearchBarHtml}
+          ${filterBarHtml}
+          ${pollErrorBanner}
+          ${partialBanner}
+          ${noticeBanner}
+          ${emptyHtml}
+          ${filterEmptyHtml}
+          ${needsSection}
+          ${activeSection}
+          ${waitingSection}
+          ${completedSection}
+        </div>
+        ${renderTokenDetailViewHtml()}
         ${
           viewportToast
             ? `
@@ -5664,6 +6052,7 @@ export function createPanelController(options) {
             `
             : ''
         }
+        ${useTokenPopoverPortal ? '' : renderTokenPopoverHtml()}
         ${renderAgentsMdModalHtml()}
         ${renderAgentsMdPreviewModalHtml()}
       </div>
@@ -6381,22 +6770,67 @@ export function createPanelController(options) {
     },
 
     /**
+     * L1 Hover: Opens the lightweight 3-second glance summary popover (no RPC fetch).
+     * Suppressed while L2 full-width detail view is active.
+     * @param {string} cardKey
+     * @param {string} pipelineKey
+     */
+    hoverTokenBadge(cardKey, pipelineKey) {
+      if (!cardKey || !pipelineKey || tokenDetailView) {
+        return
+      }
+      if (
+        tokenHoverPopover &&
+        tokenHoverPopover.cardKey === cardKey &&
+        tokenHoverPopover.pipelineKey === pipelineKey
+      ) {
+        return
+      }
+      tokenHoverPopover = { cardKey, pipelineKey }
+      notifyRender()
+    },
+
+    /**
+     * Closes the active L1 hover summary popover.
+     * @param {string} [cardKey]
+     */
+    unhoverTokenBadge(cardKey) {
+      if (!tokenHoverPopover) {
+        return
+      }
+      if (cardKey && tokenHoverPopover.cardKey !== cardKey) {
+        return
+      }
+      tokenHoverPopover = null
+      notifyRender()
+    },
+
+    /**
+     * Closes the active L1 hover summary popover (alias).
+     */
+    closeTokenPopover() {
+      if (!tokenHoverPopover) {
+        return
+      }
+      tokenHoverPopover = null
+      notifyRender()
+    },
+
+    /**
+     * L2 Drill-Down: Closes any hover popover and opens the full-width Token diagnosis detail page.
      * @param {string} cardKey
      * @param {string} pipelineKey
      * @param {{ forceReload?: boolean }} [opts]
      */
-    async toggleTokenDrawer(cardKey, pipelineKey, opts = {}) {
+    async openTokenDetailView(cardKey, pipelineKey, opts = {}) {
       if (!cardKey || !pipelineKey) {
         return
       }
-      if (openTokenDrawerByCardKey[cardKey] && !opts.forceReload) {
-        delete openTokenDrawerByCardKey[cardKey]
-        delete openExplainerByCardKey[cardKey]
-        notifyRender()
-        return
+      tokenHoverPopover = null
+      if (tokenDetailView && tokenDetailView.cardKey !== cardKey) {
+        delete openExplainerByCardKey[tokenDetailView.cardKey]
       }
-
-      openTokenDrawerByCardKey[cardKey] = pipelineKey
+      tokenDetailView = { cardKey, pipelineKey }
       if (opts.forceReload) {
         delete tokenDetailByPipelineKey[pipelineKey]
       }
@@ -6413,6 +6847,43 @@ export function createPanelController(options) {
       }
 
       await loadTokenDiagnosis(pipelineKey)
+    },
+
+    /**
+     * Exits the L2 full-width Token diagnosis detail page back to the inbox list.
+     */
+    closeTokenDetailView() {
+      if (!tokenDetailView) {
+        return
+      }
+      delete openExplainerByCardKey[tokenDetailView.cardKey]
+      tokenDetailView = null
+      notifyRender()
+    },
+
+    /**
+     * Renders the active L1 Hover Popover HTML (used by app.mjs body Portal).
+     * @returns {string}
+     */
+    renderTokenPopoverHtml() {
+      return renderTokenPopoverHtml()
+    },
+
+    /**
+     * Backwards-compatible toggle entry point: opens L2 full-width detail view (or closes if already open for the same card).
+     * @param {string} cardKey
+     * @param {string} pipelineKey
+     * @param {{ forceReload?: boolean }} [opts]
+     */
+    async toggleTokenDrawer(cardKey, pipelineKey, opts = {}) {
+      if (!cardKey || !pipelineKey) {
+        return
+      }
+      if (tokenDetailView && tokenDetailView.cardKey === cardKey && !opts.forceReload) {
+        this.closeTokenDetailView()
+        return
+      }
+      await this.openTokenDetailView(cardKey, pipelineKey, opts)
     },
 
     /**
@@ -7157,6 +7628,10 @@ export function createPanelController(options) {
         actionNotice,
         isIntervalMenuOpen,
         colorTheme: getActiveColorTheme(),
+        tokenHoverPopover: tokenHoverPopover ? { ...tokenHoverPopover } : null,
+        isTokenHoverOpen: Boolean(tokenHoverPopover),
+        tokenDetailView: tokenDetailView ? { ...tokenDetailView } : null,
+        isTokenDetailOpen: Boolean(tokenDetailView),
         hasOpenMetricExplainer: Object.values(openExplainerByCardKey).some(Boolean),
         openExplainerByCardKey: { ...openExplainerByCardKey },
         healthyMetricsOpenByCardKey: { ...healthyMetricsOpenByCardKey },
