@@ -766,6 +766,17 @@ function pickDefaultNodeId(zone, chain, approvalItem) {
   return chain[chain.length - 1].nodeId
 }
 
+const SVG_CHEVRON_RIGHT_12 =
+  '<svg class="zone-chevron-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>'
+const SVG_USER_13 =
+  '<svg class="avatar-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"></circle><path d="M5 20a7 7 0 0 1 14 0"></path></svg>'
+const SVG_CLOCK_12 =
+  '<svg class="icon-clock-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>'
+const SVG_LINK_12 =
+  '<svg class="badge-link-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>'
+const SVG_CARET_DOWN_11 =
+  '<svg class="badge-caret" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>'
+
 /**
  * @param {RelayNode} node
  * @param {{ hasDownstreamDelegation?: boolean; fallbackPods?: readonly WorkerPod[] }} [ctx]
@@ -778,8 +789,8 @@ function describeNodeState(node, ctx) {
     case 'working':
       if (runningCount > 0) {
         return {
-          badgeHtml: '<span class="node-status-icon spin-ring" aria-label="等待旗下 Worker 执行"></span>',
-          workerBadgeHtml: `<span class="node-worker-badge" aria-label="${runningCount} 个子 Worker 运行中">⚙️ ${runningCount}</span>`,
+          badgeHtml: `<span class="node-status-group" title="${runningCount} 个子 Worker 运行中" aria-label="${runningCount} 个子 Worker 运行中"><span class="node-status-icon spin-ring" aria-hidden="true"></span><span class="node-worker-count">${runningCount}</span></span>`,
+          workerBadgeHtml: '',
           stateLabel: `等待旗下 Worker 回报（${runningCount} 运行中 / ${settledCount} 已完成）`,
           nodeClass: 'is-working has-workers'
         }
@@ -799,7 +810,7 @@ function describeNodeState(node, ctx) {
       }
     case 'waiting':
       return {
-        badgeHtml: '<span class="node-status-text is-static-wait" aria-label="等待中">⏳</span>',
+        badgeHtml: `<span class="node-status-text is-static-wait" aria-label="等待中">${SVG_CLOCK_12}</span>`,
         workerBadgeHtml: '',
         stateLabel: ctx?.hasDownstreamDelegation ? '挂起督办 (Waiting)' : '静态等待',
         nodeClass: 'is-waiting'
@@ -831,7 +842,7 @@ function describeNodeState(node, ctx) {
 function renderAvatarHtml(node, avatarsByBotId, size) {
   const sizeClass = size === 'md' ? 'avatar-md' : 'avatar-sm'
   if (node.roleKind === 'owner') {
-    return `<span class="avatar-fallback avatar-owner ${sizeClass}" aria-hidden="true">👤</span>`
+    return `<span class="avatar-fallback avatar-owner ${sizeClass}" aria-hidden="true">${SVG_USER_13}</span>`
   }
   if (node.roleKind === 'automation') {
     return `<span class="avatar-fallback avatar-automation ${sizeClass}" aria-hidden="true">⏰</span>`
@@ -2468,10 +2479,36 @@ export function createPanelController(options) {
       return ''
     }
 
+    /**
+     * Running/active workers always sort ahead of settled workers; within each tier sort by latest timestamp descending.
+     * @param {WorkerPod} pod
+     * @returns {number}
+     */
+    const getPodSortTier = (pod) => {
+      if (pod.status === 'running') {
+        return 0
+      }
+      if (isActiveWorkerPod(pod)) {
+        return 1
+      }
+      return 2
+    }
+
+    const orderedPods = pods
+      .map((pod, origIdx) => ({ pod, origIdx }))
+      .sort((a, b) => {
+        const tierDiff = getPodSortTier(a.pod) - getPodSortTier(b.pod)
+        if (tierDiff !== 0) {
+          return tierDiff
+        }
+        return getWorkerPodRecencyMs(b.pod) - getWorkerPodRecencyMs(a.pod) || a.origIdx - b.origIdx
+      })
+      .map((entry) => entry.pod)
+
     /** @type {number[]} */
     const settledIndices = []
-    for (let i = 0; i < pods.length; i++) {
-      if (!isActiveWorkerPod(pods[i])) {
+    for (let i = 0; i < orderedPods.length; i++) {
+      if (!isActiveWorkerPod(orderedPods[i])) {
         settledIndices.push(i)
       }
     }
@@ -2483,14 +2520,11 @@ export function createPanelController(options) {
     let hiddenFailedCount = 0
 
     if (hasCollapsible) {
-      const sortedSettledByRecency = settledIndices
-        .slice()
-        .sort((a, b) => getWorkerPodRecencyMs(pods[b]) - getWorkerPodRecencyMs(pods[a]) || a - b)
-      const latestSettledSet = new Set(sortedSettledByRecency.slice(0, MAX_VISIBLE_SETTLED_WORKERS))
+      const latestSettledSet = new Set(settledIndices.slice(0, MAX_VISIBLE_SETTLED_WORKERS))
       for (const idx of settledIndices) {
         if (!latestSettledSet.has(idx)) {
           hiddenIndexSet.add(idx)
-          if (pods[idx].status === 'failed') {
+          if (orderedPods[idx].status === 'failed') {
             hiddenFailedCount++
           }
         }
@@ -2500,8 +2534,8 @@ export function createPanelController(options) {
     const hiddenCount = hiddenIndexSet.size
     const visiblePods =
       hasCollapsible && !isExpanded
-        ? pods.filter((_, idx) => !hiddenIndexSet.has(idx))
-        : pods
+        ? orderedPods.filter((_, idx) => !hiddenIndexSet.has(idx))
+        : orderedPods
 
     const items = visiblePods.map((pod, idx) => {
       const isLastRow = !hasCollapsible && idx === visiblePods.length - 1
@@ -2518,7 +2552,7 @@ export function createPanelController(options) {
         statusDot = '<span class="pod-spinner spin-ring" aria-label="运行中"></span>'
         podStateClass = 'is-running'
       } else if (isPaused) {
-        statusDot = '<span class="pod-static-icon" aria-label="等待中">⏳</span>'
+        statusDot = `<span class="pod-static-icon" aria-label="等待中">${SVG_CLOCK_12}</span>`
         podStateClass = 'is-paused'
       } else if (pod.status === 'failed') {
         statusDot = '<span class="pod-status-mark is-failed" aria-label="执行失败">✕</span>'
@@ -3015,7 +3049,7 @@ export function createPanelController(options) {
     }
 
     const waitingHtml = node.waitingNote
-      ? `<div class="inspector-waiting"><span class="inspector-wait-label">⏳ Waits on:</span> <span>${escapeHtml(node.waitingNote)}</span></div>`
+      ? `<div class="inspector-waiting"><span class="inspector-wait-label">${SVG_CLOCK_12}<span>Waits on:</span></span> <span>${escapeHtml(node.waitingNote)}</span></div>`
       : ''
 
     const markdownSource = node.outputMarkdown ?? ''
@@ -3122,28 +3156,28 @@ export function createPanelController(options) {
       if (matchItem) {
         title = title || matchItem.title
         badge = badge ?? matchItem.tokenBadge ?? null
-        zoneLabel = '🟠 待你拍板'
+        zoneLabel = '待你拍板'
       } else {
         const matchActive = (snap.activePipelines ?? []).find((p) => p.pipelineKey === pipelineKey)
         if (matchActive) {
           title = title || matchActive.title
           taskKey = taskKey || matchActive.taskKey || null
           badge = badge ?? matchActive.tokenBadge ?? null
-          zoneLabel = '🔵 正在执行'
+          zoneLabel = '正在执行'
         } else {
           const matchWaiting = (snap.waitingPipelines ?? []).find((p) => p.pipelineKey === pipelineKey)
           if (matchWaiting) {
             title = title || matchWaiting.title
             taskKey = taskKey || matchWaiting.taskKey || null
             badge = badge ?? matchWaiting.tokenBadge ?? null
-            zoneLabel = '⏳ 等待中'
+            zoneLabel = '等待中'
           } else {
             const matchDone = (snap.completedPipelines ?? []).find((p) => p.pipelineKey === pipelineKey)
             if (matchDone) {
               title = title || matchDone.title
               taskKey = taskKey || matchDone.taskKey || null
               badge = badge ?? matchDone.tokenBadge ?? null
-              zoneLabel = '🟢 已完成'
+              zoneLabel = '已完成'
             }
           }
         }
@@ -3592,13 +3626,17 @@ export function createPanelController(options) {
       badge.tone === 'unavailable' && (badge.llmCalls ?? 0) === 0 && hasReusedSessions
     const toneClass = `is-${badge.tone || 'unavailable'}${isReusedOnlyZeroCalls ? ' is-reused-only' : ''}`
     const badgeCacheRate = normalizeFiniteCacheHitRate(badge.cacheHitRate)
-    let label = isReusedOnlyZeroCalls ? '🔗 复用会话 · 已计主链' : '⚪ 暂无账单'
+    let label = isReusedOnlyZeroCalls ? '复用会话 · 已计主链' : '暂无账单'
+    let indicatorHtml = isReusedOnlyZeroCalls
+      ? SVG_LINK_12
+      : '<span class="token-badge-dot dot-unavailable" aria-hidden="true"></span>'
     if (badge.tone === 'danger') {
       const peakStr = formatCompactTokens(badge.peakContextTokens)
       label =
         badge.alerts.length > 0
-          ? `🔴 Token 高耗 · ${badge.alerts.length} 项异常 (${peakStr} 峰)`
-          : `🔴 Token 高耗 (${peakStr} 峰)`
+          ? `Token 高耗 · ${badge.alerts.length} 项异常 (${peakStr} 峰)`
+          : `Token 高耗 (${peakStr} 峰)`
+      indicatorHtml = '<span class="token-badge-dot dot-danger" aria-hidden="true"></span>'
     } else if (badge.tone === 'warning') {
       const spikeHint =
         badge.spikeCount > 0
@@ -3606,13 +3644,16 @@ export function createPanelController(options) {
           : badgeCacheRate !== null && badgeCacheRate < 70
             ? `${badgeCacheRate}% 缓存`
             : `${badge.alerts.length} 项关注`
-      label = `🟠 ${badge.llmCalls} 呼 · ${spikeHint}`
+      label = `${badge.llmCalls} 呼 · ${spikeHint}`
+      indicatorHtml = '<span class="token-badge-dot dot-warning" aria-hidden="true"></span>'
     } else if (badge.tone === 'estimated') {
-      label = `🔵 ${badge.llmCalls} 呼 · ≈ 估算`
+      label = `${badge.llmCalls} 呼 · ≈ 估算`
+      indicatorHtml = '<span class="token-badge-dot dot-estimated" aria-hidden="true"></span>'
     } else if (badge.tone === 'healthy') {
       const cachePart =
         badgeCacheRate !== null ? ` · ${badgeCacheRate}% 缓存` : ' · 健康'
-      label = `🟢 ${badge.llmCalls} 呼${cachePart}`
+      label = `${badge.llmCalls} 呼${cachePart}`
+      indicatorHtml = '<span class="token-badge-dot dot-healthy" aria-hidden="true"></span>'
     }
     const titleHint = isReusedOnlyZeroCalls
       ? '复用协调会话 Token 已计入主链路（不重复计费），点击展开诊断详情'
@@ -3630,8 +3671,9 @@ export function createPanelController(options) {
         aria-expanded="${isOpen ? 'true' : 'false'}"
         title="${escapeHtml(titleHint)}"
       >
+        ${indicatorHtml}
         <span>${escapeHtml(label)}</span>
-        <span class="badge-caret" aria-hidden="true">▾</span>
+        ${SVG_CARET_DOWN_11}
       </button>
     `
   }
@@ -5480,7 +5522,7 @@ export function createPanelController(options) {
       visibleItems.length > 0
         ? `
           <section class="zone-section" id="zone-needs" data-zone-section="needs">
-            <h2 class="zone-heading"><span class="zone-heading-static">🟠 待你拍板 (${needsCountLabel})</span></h2>
+            <h2 class="zone-heading"><span class="zone-heading-static"><span class="zone-status-dot dot-needs" aria-hidden="true"></span><span class="zone-title-text">待你拍板</span><span class="zone-count">(${needsCountLabel})</span></span></h2>
             <div class="zone-cards" id="zone-cards-needs">${visibleItems.map((it) => renderNeedsYouCardHtml(it, nowMs)).join('')}</div>
           </section>
         `
@@ -5503,8 +5545,10 @@ export function createPanelController(options) {
                 aria-expanded="${isActiveCollapsed ? 'false' : 'true'}"
                 aria-controls="zone-cards-active"
               >
-                <span class="zone-chevron" aria-hidden="true">${isActiveCollapsed ? '▸' : '▾'}</span>
-                <span>🔵 正在执行 (${activeCountLabel})</span>
+                <span class="zone-chevron" aria-hidden="true">${SVG_CHEVRON_RIGHT_12}</span>
+                <span class="zone-status-dot dot-active" aria-hidden="true"></span>
+                <span class="zone-title-text">正在执行</span>
+                <span class="zone-count">(${activeCountLabel})</span>
               </button>
             </h2>
             ${
@@ -5533,8 +5577,10 @@ export function createPanelController(options) {
                 aria-expanded="${isWaitingCollapsed ? 'false' : 'true'}"
                 aria-controls="zone-cards-waiting"
               >
-                <span class="zone-chevron" aria-hidden="true">${isWaitingCollapsed ? '▸' : '▾'}</span>
-                <span>⏳ 等待中 (${waitingCountLabel})</span>
+                <span class="zone-chevron" aria-hidden="true">${SVG_CHEVRON_RIGHT_12}</span>
+                <span class="zone-status-dot dot-waiting" aria-hidden="true"></span>
+                <span class="zone-title-text">等待中</span>
+                <span class="zone-count">(${waitingCountLabel})</span>
               </button>
             </h2>
             ${
@@ -5582,8 +5628,10 @@ export function createPanelController(options) {
                   aria-expanded="${isCompletedCollapsed ? 'false' : 'true'}"
                   aria-controls="zone-cards-completed"
                 >
-                  <span class="zone-chevron" aria-hidden="true">${isCompletedCollapsed ? '▸' : '▾'}</span>
-                  <span>🟢 已完成 (${completedCountLabel})</span>
+                  <span class="zone-chevron" aria-hidden="true">${SVG_CHEVRON_RIGHT_12}</span>
+                  <span class="zone-status-dot dot-completed" aria-hidden="true"></span>
+                  <span class="zone-title-text">已完成</span>
+                  <span class="zone-count">(${completedCountLabel})</span>
                 </button>
               </h2>
               ${completedUnreadHeadingControls}

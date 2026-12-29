@@ -607,11 +607,15 @@ html.light .telemetry-bar {
   font-weight: 700;
   letter-spacing: 0.01em;
   color: var(--ny-fg);
+  min-width: 0;
 }
 
 .zone-heading-static {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
   padding: 3px 2px;
 }
 
@@ -619,7 +623,10 @@ html.light .telemetry-bar {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
   width: 100%;
+  min-width: 0;
   padding: 4px 6px;
   margin: 0 -6px;
   border-radius: 6px;
@@ -649,9 +656,54 @@ html.light .telemetry-bar {
   align-items: center;
   justify-content: center;
   width: 12px;
-  font-size: 11px;
+  height: 12px;
   color: var(--ny-muted);
   flex-shrink: 0;
+}
+
+.zone-chevron-svg {
+  display: block;
+  transition: transform 140ms ease;
+}
+
+.zone-toggle-btn[aria-expanded="true"] .zone-chevron-svg {
+  transform: rotate(90deg);
+}
+
+.zone-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.zone-status-dot.dot-needs {
+  background: var(--ny-dot-danger);
+}
+
+.zone-status-dot.dot-active {
+  background: var(--ny-dot-info);
+}
+
+.zone-status-dot.dot-waiting {
+  background: var(--ny-dot-warning);
+}
+
+.zone-status-dot.dot-completed {
+  background: var(--ny-dot-success);
+}
+
+.zone-title-text {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.zone-count {
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--ny-muted);
 }
 
 .zone-cards {
@@ -865,26 +917,31 @@ html.light .relay-node.is-waiting {
   flex-shrink: 0;
 }
 
-.node-worker-badge {
+.node-status-group {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 1px 5px;
-  border-radius: 999px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 1.15;
-  color: var(--ny-blue);
-  background: rgba(59, 130, 246, 0.18);
-  border: 1px solid rgba(59, 130, 246, 0.38);
+  gap: 3px;
   white-space: nowrap;
   flex-shrink: 0;
 }
 
-html.light .node-worker-badge {
-  background: rgba(37, 99, 235, 0.13);
-  border-color: rgba(37, 99, 235, 0.34);
+.node-worker-count {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--ny-blue);
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+
+.icon-clock-svg,
+.avatar-svg,
+.badge-link-icon {
+  display: block;
+  flex-shrink: 0;
 }
 
 .node-round {
@@ -989,7 +1046,18 @@ html.light .node-worker-badge {
 }
 
 .node-status-text.is-static-wait {
-  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ny-waiting);
+}
+
+.pod-static-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ny-waiting);
+  flex-shrink: 0;
 }
 
 .node-status-text.is-canceled {
@@ -1114,6 +1182,9 @@ html.light .node-worker-badge {
 }
 
 .inspector-wait-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 10.5px;
   font-weight: 700;
@@ -1701,9 +1772,37 @@ html.light .node-worker-badge {
   box-shadow: 0 0 0 1.5px currentColor;
 }
 
+.token-badge-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.token-badge-dot.dot-danger {
+  background: var(--ny-dot-danger);
+}
+
+.token-badge-dot.dot-warning {
+  background: var(--ny-dot-warning);
+}
+
+.token-badge-dot.dot-healthy {
+  background: var(--ny-dot-success);
+}
+
+.token-badge-dot.dot-estimated {
+  background: var(--ny-dot-info);
+}
+
+.token-badge-dot.dot-unavailable {
+  background: var(--ny-muted);
+}
+
 .badge-caret {
-  font-size: 9px;
-  opacity: 0.8;
+  display: block;
+  flex-shrink: 0;
+  opacity: 0.78;
   transition: transform 140ms ease;
 }
 
@@ -3977,11 +4076,14 @@ body.light [data-inbox-theme="restrained"] {
   box-shadow: none;
 }
 
-[data-inbox-theme="restrained"] .node-worker-badge,
 [data-inbox-theme="restrained"] .node-reused-tag {
   background: var(--ny-unknown-bg);
   color: var(--ny-muted);
   border-color: var(--ny-card-border);
+}
+
+[data-inbox-theme="restrained"] .node-worker-count {
+  color: var(--ny-muted);
 }
 
 /* Primary CTA & ghost button accent mapping */
@@ -4069,18 +4171,33 @@ body.light [data-inbox-theme="restrained"] {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: nowrap;
 }
 
 .zone-heading-row .zone-heading {
   margin: 0;
   min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+}
+
+.zone-heading-row .zone-toggle-btn {
+  display: inline-flex;
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  flex-wrap: nowrap;
+  white-space: nowrap;
 }
 
 .zone-heading-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .zone-unread-pill {
@@ -4094,6 +4211,8 @@ body.light [data-inbox-theme="restrained"] {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .zone-mark-all-read-btn {

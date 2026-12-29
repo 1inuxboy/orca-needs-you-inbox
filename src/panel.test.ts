@@ -418,9 +418,9 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.match(renderedHtml, /<span class="telemetry-num">1<\/span><span class="telemetry-label">待拍板<\/span>/)
     assert.match(renderedHtml, /<span class="telemetry-num">2<\/span><span class="telemetry-label">正在执行<\/span>/)
     assert.match(renderedHtml, /<span class="telemetry-num">1<\/span><span class="telemetry-label">已完成<\/span>/)
-    assert.match(renderedHtml, /🟠 待你拍板/)
-    assert.match(renderedHtml, /🔵 正在执行/)
-    assert.match(renderedHtml, /🟢 已完成/)
+    assert.match(renderedHtml, /<span class="zone-status-dot dot-needs"[^>]*><\/span><span class="zone-title-text">待你拍板<\/span><span class="zone-count">\(1\)<\/span>/)
+    assert.match(renderedHtml, /<span class="zone-status-dot dot-active"[^>]*><\/span>\s*<span class="zone-title-text">正在执行<\/span>\s*<span class="zone-count">\(2\)<\/span>/)
+    assert.match(renderedHtml, /<span class="zone-status-dot dot-completed"[^>]*><\/span>\s*<span class="zone-title-text">已完成<\/span>\s*<span class="zone-count">\(1\)<\/span>/)
     assert.equal(renderedHtml.includes('展开每棒记录'), false, 'AC-03: legacy 展开每棒记录 collapsible must be deleted')
 
     // AC-02: Avatars fetched once on mount; repeated `inbox.updated` with same bots (even ones without avatar.png) triggers 0 extra avatar RPCs!
@@ -653,7 +653,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
         assert.equal(sendCount, 2)
         assert.equal(ctrl.getState().draftsByUid['e2e-42'], undefined)
-        assert.match(html, /🟢 已完成/)
+        assert.match(html, /<span class="zone-title-text">已完成<\/span>/)
         const completedKey = ctrl.getState().snapshot?.completedPipelines?.[0]?.pipelineKey
         if (completedKey) {
           ctrl.toggleCompletedDetail(completedKey)
@@ -751,7 +751,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       })
     )
     assert.equal(html.includes('全员待命'), false, 'EmptyState must not render when completedPipelines is non-empty')
-    assert.ok(html.includes('🟢 已完成 (1)'))
+    assert.match(html, /<span class="zone-title-text">已完成<\/span>\s*<span class="zone-count">\(1\)<\/span>/)
     ctrl.toggleCompletedDetail('task:PROJ-9')
     assert.ok(html.includes('已取消'))
 
@@ -975,7 +975,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     extCtrl.toggleZone('completed')
     await flushMicrotasks()
     assert.equal(extCtrl.getState().collapsedZones.completed, true)
-    assert.ok(html.includes('🟢 已完成 (1)'), 'collapsed zone must keep heading row and count')
+    assert.match(html, /<span class="zone-title-text">已完成<\/span>\s*<span class="zone-count">\(1\)<\/span>/, 'collapsed zone must keep heading row and count')
     assert.ok(html.includes('aria-expanded="false"'), 'collapsed zone toggle button must set aria-expanded="false"')
     assert.equal(html.includes('契约校验 0 差异'), false, 'collapsed zone must hide its card list')
     assert.deepEqual(bridge.storageData['inbox.collapsedZones.v1'], {
@@ -1401,13 +1401,18 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('#158'), 'upstream supervisor capsule must display #158 item badge')
     assert.ok(html.includes('#159'), 'midstream PM capsule must display #159 item badge')
     assert.ok(html.includes('#160'), 'frontline Developer capsule must display #160 item badge')
-    assert.ok(html.includes('⚙️ 2'), 'Developer capsule with 2 running + 1 completed pods must show ⚙️ 2 badge')
-    assert.equal(html.includes('⚙️ 3'), false, 'settled completed WorkerPod must not inflate active ⚙️ count')
+    assert.match(
+      html,
+      /class="node-status-group"[^>]*title="2 个子 Worker 运行中"[\s\S]*?spin-ring[\s\S]*?<span class="node-worker-count">2<\/span>/,
+      'Developer capsule with 2 running + 1 completed pods must show spinner + 2 count without pill-in-pill or gear emoji'
+    )
+    assert.equal(html.includes('<span class="node-worker-count">3</span>'), false, 'settled completed WorkerPod must not inflate active worker count')
+    assert.equal(html.includes('⚙️'), false, 'capsule must not render coarse gear emoji')
 
     const archCapsuleMatch = /data-node-id="bot-arch:1"[\s\S]*?<\/button>/.exec(html)
     assert.ok(archCapsuleMatch, 'Architect self-working capsule must render')
     assert.ok(archCapsuleMatch[0].includes('spin-ring'), 'self-working Bot capsule must show blue spin-ring')
-    assert.equal(archCapsuleMatch[0].includes('⚙️'), false, 'self-working Bot without child Workers must NOT show ⚙️')
+    assert.equal(archCapsuleMatch[0].includes('node-worker-count'), false, 'self-working Bot without child Workers must NOT show worker count')
 
     // 2. AC-04 Frontline default focus priority:
     // - On PROJ-15: `Developer` (`bot-dev:3`, working with active Workers) is selected by default (not trailing completed `bot-audit:4`)
@@ -2134,9 +2139,9 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     // Micro-badge checks: no "undefined% 缓存", no "null% 缓存"
     assert.equal(html.includes('undefined%'), false, 'undefined cacheHitRate must never render undefined%')
     assert.equal(html.includes('null%'), false, 'null cacheHitRate must never render null%')
-    assert.ok(html.includes('🟢 1 呼 · 健康'))
-    assert.ok(html.includes('🟠 24 呼 · 1 项关注'))
-    assert.ok(html.includes('🟠 3 呼 · 0% 缓存'))
+    assert.match(html, /token-badge-dot dot-healthy[\s\S]*?<span>1 呼 · 健康<\/span>/)
+    assert.match(html, /token-badge-dot dot-warning[\s\S]*?<span>24 呼 · 1 项关注<\/span>/)
+    assert.match(html, /token-badge-dot dot-warning[\s\S]*?<span>3 呼 · 0% 缓存<\/span>/)
 
     // Drawer 1: null cacheHitRate -> folds into healthy summary bar as 缓存 N/A, expands to >N/A< and NEVER "缓存连续命中良好"
     await ctrl.toggleTokenDrawer('active:task:PROJ-23-NULL', 'task:PROJ-23-NULL')
@@ -2286,7 +2291,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       2,
       'open drawer must automatically re-fetch diagnosis when snapshot badge advances from 0 to 4 calls'
     )
-    assert.ok(html.includes('🟢 4 呼 · 87% 缓存'))
+    assert.match(html, /token-badge-dot dot-healthy[\s\S]*?<span>4 呼 · 87% 缓存<\/span>/)
     assert.ok(html.includes('5 项指标正常'), 'healthy 4-call chain folds into 5-item summary bar by default')
     ctrl.toggleHealthyMetrics('active:task:PROJ-24')
     assert.ok(
@@ -2324,7 +2329,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await ctrl.toggleTokenDrawer('active:task:PROJ-24', 'task:PROJ-24')
     await flushMicrotasks()
     assert.equal(diagnosisCalls, 3, 're-opening drawer after badge change must fetch fresh 6-call detail')
-    assert.ok(html.includes('🟢 6 呼 · 87% 缓存'))
+    assert.match(html, /token-badge-dot dot-healthy[\s\S]*?<span>6 呼 · 87% 缓存<\/span>/)
     assert.ok(html.includes('dev-bot (6 次)'))
     assert.ok(html.includes('确认按统一时间窗方案执行'))
 
@@ -6946,20 +6951,20 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       req42HtmlBefore.includes('复用协调会话 · Token 已计入主链路 PROJ-REQ-44（不重复计费）'),
       'Node Inspector must clearly explain reused session Token attribution'
     )
-    assert.ok(req42HtmlBefore.includes('🟢 3 呼'), 'badge shows only REQ-42 own 3 worker calls, not 9+3=12')
+    assert.match(req42HtmlBefore, /token-badge-dot dot-healthy[\s\S]*?<span>3 呼/, 'badge shows only REQ-42 own 3 worker calls, not 9+3=12')
     assert.equal(req42HtmlBefore.includes('9 呼'), false)
     assert.equal(req42HtmlBefore.includes('PR #14'), false, 'foreign PR #14 must not appear on REQ-42 card')
     assert.ok(req42HtmlBefore.includes('PR #15'), 'REQ-42 own worker PR #15 renders cleanly')
 
     // 2. Zero-own-bill reused card displays clear reused badge instead of misleading duplicate count
-    assert.ok(req45Html.includes('🔗 复用会话 · 已计主链'))
+    assert.match(req45Html, /badge-link-icon[\s\S]*?<span>复用会话 · 已计主链<\/span>/)
     assert.ok(req45Html.includes('复用协调会话 · Token 已计入主链路 PROJ-REQ-44（不重复计费）'))
 
     // 3. Primary owner card `PROJ-REQ-44 #351` retains its 9 calls & PR #14 without reused warning
     ctrl.toggleCompletedDetail('task:PROJ-REQ-44')
     const req44HtmlExpanded =
       html.match(/<article[^>]*data-card-key="completed:task:PROJ-REQ-44"[\s\S]*?<\/article>/)?.[0] ?? ''
-    assert.ok(req44HtmlExpanded.includes('🟢 9 呼'))
+    assert.match(req44HtmlExpanded, /token-badge-dot dot-healthy[\s\S]*?<span>9 呼/)
     assert.ok(req44HtmlExpanded.includes('#351'))
     assert.ok(req44HtmlExpanded.includes('PR #14'))
     assert.equal(req44HtmlExpanded.includes('inspector-reused-note'), false)
@@ -7189,7 +7194,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('定时任务'), 'Automation 1st hop must display 定时任务 instead of 你')
     assert.ok(html.includes('avatar-system') && html.includes('⚡'), 'System 1st hop must render ⚡ avatar-system badge')
     assert.ok(html.includes('自动化触发'), 'System 1st hop must display 自动化触发')
-    assert.ok(html.includes('avatar-owner') && html.includes('👤') && html.includes('>你<'), 'Human-initiated chain must still render 👤 你')
+    assert.ok(html.includes('avatar-owner') && html.includes('avatar-svg') && html.includes('>你<'), 'Human-initiated chain must render linear SVG owner avatar + 你')
 
     // Inspecting the automation 1st hop shows its trigger summary and NO open-chat button
     ctrl.selectNode('needs:uid-auto-fallback', 'origin:0')
@@ -7943,7 +7948,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.match(html, /dot-completed"[^>]*><\/span><span class="telemetry-num">0<\/span><span class="telemetry-label">已完成<\/span>/)
     assert.ok(html.includes('data-zone="waiting"'), 'waiting capsule must carry data-zone="waiting"')
     assert.ok(html.includes('id="zone-waiting"'), 'waiting zone section must render with id="zone-waiting"')
-    assert.ok(html.includes('⏳ 等待中 (1)'), 'waiting zone heading must show count')
+    assert.match(html, /<span class="zone-title-text">等待中<\/span>\s*<span class="zone-count">\(1\)<\/span>/, 'waiting zone heading must show count')
     assert.ok(html.includes('等待上游 PR 合并后继续'), 'waiting card title must render when expanded')
     assert.ok(html.includes('等待上游 PR #99 合并'), 'waiting note must render in inspector')
 
@@ -8148,8 +8153,8 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     ctrl.setBotFilter('bot-gpu')
     assert.equal(ctrl.getState().selectedBotFilter, 'bot-gpu')
     assert.match(html, /匹配 2 \/ 共 4/)
-    assert.match(html, /🟠 待你拍板 \(匹配 1 \/ 共 2\)/)
-    assert.match(html, /🔵 正在执行 \(匹配 1 \/ 共 1\)/)
+    assert.match(html, /<span class="zone-title-text">待你拍板<\/span><span class="zone-count">\(匹配 1 \/ 共 2\)<\/span>/)
+    assert.match(html, /<span class="zone-title-text">正在执行<\/span>\s*<span class="zone-count">\(匹配 1 \/ 共 1\)<\/span>/)
     assert.equal(html.includes('data-card-key="needs:item-bot-a"'), true)
     assert.equal(html.includes('data-card-key="needs:item-bot-b"'), false)
     assert.equal(html.includes('data-card-key="active:active-gpu-1"'), true)
@@ -8961,7 +8966,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     // 3. Filtering by bot-qa keeps only waitingQa in Waiting zone and shows 匹配 1 / 共 2
     ctrl.setBotFilter('bot-qa')
-    assert.ok(html.includes('⏳ 等待中 (匹配 1 / 共 2)'))
+    assert.match(html, /<span class="zone-title-text">等待中<\/span>\s*<span class="zone-count">\(匹配 1 \/ 共 2\)<\/span>/)
     assert.ok(html.includes('PROJ-702'))
     assert.equal(html.includes('PROJ-701'), false)
     assert.equal(html.includes('PROJ-703'), false)
@@ -8969,7 +8974,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     // 4. Keyword search matches waitingNote in Waiting zone
     ctrl.resetFilters()
     ctrl.setSearchQuery('上游回调窗口')
-    assert.ok(html.includes('⏳ 等待中 (匹配 1 / 共 2)'))
+    assert.match(html, /<span class="zone-title-text">等待中<\/span>\s*<span class="zone-count">\(匹配 1 \/ 共 2\)<\/span>/)
     assert.ok(html.includes('PROJ-701'))
     assert.equal(html.includes('PROJ-702'), false)
 
@@ -9643,6 +9648,390 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl3.dispose()
     ctrl2.dispose()
+    ctrl.dispose()
+  })
+
+  test('Zone header single-line nowrap CSS, zero coarse status emoji, linear SVG icons, and flat spinner+count worker indicator', async () => {
+    const NOW = 1_780_000_000_000
+    const snap = makeSnapshot({
+      items: [
+        makeItem({
+          uid: 'uid-clean-1',
+          number: 501,
+          title: '[PROJ-501] 审批单',
+          tokenBadge: {
+            pipelineKey: 'needs:uid-clean-1',
+            tone: 'danger',
+            llmCalls: 18,
+            totalInputTokens: 500_000,
+            totalOutputTokens: 20_000,
+            peakContextTokens: 215_000,
+            over200kCalls: 1,
+            cacheHitRate: 42,
+            spikeCount: 2,
+            isEstimated: false,
+            alerts: ['over_200k'],
+            reusedSessionCount: 0
+          },
+          relayChain: [
+            {
+              nodeId: 'owner:0',
+              roleKind: 'owner',
+              botId: null,
+              displayName: '你',
+              visualState: 'completed',
+              round: 1,
+              chatId: null,
+              chatAvailable: false,
+              handedOffAt: NOW - 120_000,
+              handoffSummary: '发起审批',
+              links: []
+            },
+            {
+              nodeId: 'bot-dev:1',
+              roleKind: 'bot',
+              botId: 'bot-dev',
+              displayName: 'dev-bot',
+              visualState: 'waiting_owner',
+              round: 1,
+              chatId: 'chat-501',
+              chatAvailable: true,
+              handedOffAt: NOW - 60_000,
+              handoffSummary: '待拍板',
+              links: [],
+              itemNumber: 501
+            }
+          ]
+        })
+      ],
+      activePipelines: [
+        {
+          pipelineKey: 'task:PROJ-502',
+          taskKey: 'PROJ-502',
+          title: '[PROJ-502] 执行中任务',
+          status: 'working',
+          currentBotId: 'bot-dev',
+          currentBotName: 'dev-bot',
+          currentChatId: 'chat-502',
+          itemNumber: null,
+          waitingNote: null,
+          tokenBadge: {
+            pipelineKey: 'task:PROJ-502',
+            tone: 'healthy',
+            llmCalls: 5,
+            totalInputTokens: 80_000,
+            totalOutputTokens: 6_000,
+            peakContextTokens: 48_000,
+            over200kCalls: 0,
+            cacheHitRate: 88,
+            spikeCount: 0,
+            isEstimated: false,
+            alerts: [],
+            reusedSessionCount: 0
+          },
+          relayChain: [
+            {
+              nodeId: 'owner:0',
+              roleKind: 'owner',
+              botId: null,
+              displayName: '你',
+              visualState: 'completed',
+              round: 1,
+              chatId: null,
+              chatAvailable: false,
+              handedOffAt: NOW - 90_000,
+              handoffSummary: '派发实现',
+              links: []
+            },
+            {
+              nodeId: 'bot-dev:1',
+              roleKind: 'bot',
+              botId: 'bot-dev',
+              displayName: 'dev-bot',
+              visualState: 'working',
+              round: 1,
+              chatId: 'chat-502',
+              chatAvailable: true,
+              handedOffAt: NOW - 10_000,
+              handoffSummary: '执行中',
+              links: [],
+              workerPods: [
+                {
+                  podId: 'pod-run-1',
+                  status: 'running',
+                  agentName: 'codex',
+                  branch: 'feat/proj-502',
+                  taskSummary: 'Worker · 实现中',
+                  startedAt: NOW - 15_000,
+                  terminalHandle: null,
+                  worktreeId: 'wt-502',
+                  workspaceKind: 'worktree',
+                  hostId: 'local'
+                }
+              ]
+            }
+          ],
+          workerPods: [],
+          externalLinks: [],
+          updatedAt: NOW - 10_000
+        }
+      ],
+      waitingPipelines: [
+        {
+          pipelineKey: 'task:PROJ-503',
+          taskKey: 'PROJ-503',
+          title: '[PROJ-503] 等待回调',
+          status: 'waiting',
+          currentBotId: 'bot-qa',
+          currentBotName: 'qa-bot',
+          currentChatId: 'chat-503',
+          itemNumber: null,
+          waitingNote: '等待上游 CI 回调',
+          tokenBadge: {
+            pipelineKey: 'task:PROJ-503',
+            tone: 'unavailable',
+            llmCalls: 0,
+            totalInputTokens: 0,
+            totalOutputTokens: 0,
+            peakContextTokens: 0,
+            over200kCalls: 0,
+            cacheHitRate: null,
+            spikeCount: 0,
+            isEstimated: false,
+            alerts: [],
+            reusedSessionCount: 0
+          },
+          relayChain: [
+            {
+              nodeId: 'bot-qa:1',
+              roleKind: 'bot',
+              botId: 'bot-qa',
+              displayName: 'qa-bot',
+              visualState: 'waiting',
+              round: 1,
+              waitingNote: '等待上游 CI 回调',
+              chatId: 'chat-503',
+              chatAvailable: true,
+              handedOffAt: NOW - 30_000,
+              handoffSummary: '等待回调',
+              links: []
+            }
+          ],
+          workerPods: [],
+          externalLinks: [],
+          updatedAt: NOW - 30_000
+        }
+      ],
+      completedPipelines: Array.from({ length: 20 }, (_, i) => ({
+        pipelineKey: `task:PROJ-6${String(i).padStart(2, '0')}`,
+        taskKey: `PROJ-6${String(i).padStart(2, '0')}`,
+        title: `[PROJ-6${String(i).padStart(2, '0')}] 已完成项`,
+        status: 'done' as const,
+        currentBotId: 'bot-dev',
+        currentBotName: 'dev-bot',
+        currentChatId: `chat-6${String(i).padStart(2, '0')}`,
+        itemNumber: null,
+        closeNote: '已完成',
+        isUnreadCompleted: i < 2,
+        relayChain: [],
+        workerPods: [],
+        externalLinks: [],
+        completedAt: NOW - (i + 1) * 60_000,
+        updatedAt: NOW - (i + 1) * 60_000
+      }))
+    })
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => snap,
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // 1. All 4 zone headers use CSS solid dots + single-line title/count spans + linear chevron SVG (zero emoji)
+    assert.match(html, /<span class="zone-status-dot dot-needs" aria-hidden="true"><\/span><span class="zone-title-text">待你拍板<\/span><span class="zone-count">\(1\)<\/span>/)
+    assert.match(html, /<svg class="zone-chevron-svg" width="12" height="12"[\s\S]*?<span class="zone-status-dot dot-active" aria-hidden="true"><\/span>\s*<span class="zone-title-text">正在执行<\/span>\s*<span class="zone-count">\(1\)<\/span>/)
+    assert.match(html, /<span class="zone-status-dot dot-waiting" aria-hidden="true"><\/span>\s*<span class="zone-title-text">等待中<\/span>\s*<span class="zone-count">\(1\)<\/span>/)
+    assert.match(html, /<span class="zone-status-dot dot-completed" aria-hidden="true"><\/span>\s*<span class="zone-title-text">已完成<\/span>\s*<span class="zone-count">\(20\)<\/span>/)
+    assert.ok(html.includes('全部标为已阅'))
+
+    // 2. Zero coarse status emojis across the rendered panel HTML
+    assert.equal(/[🟠🔵🟢🔴⚪⏳👤⚙️]/.test(html), false, 'Rendered panel must contain zero coarse status/icon emojis')
+
+    // 3. Token badges use CSS solid dots, waiting icons use linear SVG clock, owner uses linear SVG user
+    assert.ok(html.includes('token-badge-dot dot-danger'))
+    assert.ok(html.includes('token-badge-dot dot-healthy'))
+    assert.ok(html.includes('token-badge-dot dot-unavailable'))
+    assert.ok(html.includes('<svg class="avatar-svg" width="13" height="13"'))
+    assert.ok(html.includes('<svg class="icon-clock-svg" width="12" height="12"'))
+    assert.match(
+      html,
+      /class="node-status-group" title="1 个子 Worker 运行中"[^>]*><span class="node-status-icon spin-ring"[^>]*><\/span><span class="node-worker-count">1<\/span><\/span>/
+    )
+    assert.equal(html.includes('node-worker-badge'), false, 'Pill-in-pill node-worker-badge must be removed')
+
+    ctrl.dispose()
+
+    // 4. CSS guardrails: strict single-line nowrap on zone headers & flat borderless worker count
+    const cssText = await fs.readFile(path.resolve(process.cwd(), 'panel/styles.css'), 'utf8')
+    assert.match(cssText, /\.zone-heading-static\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*white-space:\s*nowrap;/s)
+    assert.match(cssText, /\.zone-toggle-btn\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*white-space:\s*nowrap;/s)
+    assert.match(cssText, /\.zone-heading-row\s*\{[^}]*justify-content:\s*space-between;[^}]*flex-wrap:\s*nowrap;/s)
+    assert.match(cssText, /\.zone-heading-actions\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;/s)
+    assert.match(cssText, /\.zone-count\s*\{[^}]*white-space:\s*nowrap;/s)
+    assert.match(cssText, /\.node-worker-count\s*\{[^}]*background:\s*transparent;[^}]*border:\s*none;/s)
+    assert.equal(cssText.includes('.node-worker-badge'), false, 'Legacy pill-in-pill .node-worker-badge CSS must be removed')
+  })
+
+  test('WorkerPod list always sorts running/active sub-workers ahead of settled/completed sub-workers regardless of input order', async () => {
+    const NOW = 1_780_100_000_000
+    const snap = makeSnapshot({
+      items: [],
+      activePipelines: [
+        {
+          pipelineKey: 'task:PROJ-SORT-1',
+          taskKey: 'PROJ-SORT-1',
+          title: '[PROJ-SORT-1] 子 Worker 排序校验',
+          status: 'working',
+          currentBotId: 'bot-dev',
+          currentBotName: 'dev-bot',
+          currentChatId: 'chat-sort-1',
+          itemNumber: null,
+          waitingNote: null,
+          relayChain: [
+            {
+              nodeId: 'bot-dev:1',
+              roleKind: 'bot',
+              botId: 'bot-dev',
+              displayName: 'dev-bot',
+              visualState: 'working',
+              round: 1,
+              chatId: 'chat-sort-1',
+              chatAvailable: true,
+              handedOffAt: NOW - 5_000,
+              handoffSummary: '子 Worker 派发中',
+              links: [],
+              workerPods: [
+                {
+                  podId: 'pod-done-old',
+                  status: 'completed',
+                  agentName: 'codex',
+                  branch: 'feat/done-old',
+                  taskSummary: 'DONE_OLDER_22M',
+                  startedAt: NOW - 25 * 60_000,
+                  settledAt: NOW - 22 * 60_000,
+                  terminalHandle: null,
+                  worktreeId: 'wt-1',
+                  workspaceKind: 'worktree',
+                  hostId: 'local'
+                },
+                {
+                  podId: 'pod-done-mid',
+                  status: 'completed',
+                  agentName: 'codex',
+                  branch: 'feat/done-mid',
+                  taskSummary: 'DONE_MID_10M',
+                  startedAt: NOW - 12 * 60_000,
+                  settledAt: NOW - 10 * 60_000,
+                  terminalHandle: null,
+                  worktreeId: 'wt-2',
+                  workspaceKind: 'worktree',
+                  hostId: 'local'
+                },
+                {
+                  podId: 'pod-done-oldest',
+                  status: 'failed',
+                  agentName: 'codex',
+                  branch: 'feat/done-oldest',
+                  taskSummary: 'DONE_OLDEST_40M',
+                  startedAt: NOW - 45 * 60_000,
+                  settledAt: NOW - 40 * 60_000,
+                  terminalHandle: null,
+                  worktreeId: 'wt-3',
+                  workspaceKind: 'worktree',
+                  hostId: 'local'
+                },
+                {
+                  podId: 'pod-paused',
+                  status: 'waiting',
+                  agentName: 'codex',
+                  branch: 'feat/paused',
+                  taskSummary: 'PAUSED_WAIT_3M',
+                  startedAt: NOW - 3 * 60_000,
+                  terminalHandle: null,
+                  worktreeId: 'wt-4',
+                  workspaceKind: 'worktree',
+                  hostId: 'local'
+                },
+                {
+                  podId: 'pod-running-now',
+                  status: 'running',
+                  agentName: 'codex',
+                  branch: 'feat/running-now',
+                  taskSummary: 'RUNNING_JUST_NOW',
+                  startedAt: NOW - 10_000,
+                  terminalHandle: null,
+                  worktreeId: 'wt-5',
+                  workspaceKind: 'worktree',
+                  hostId: 'local'
+                }
+              ]
+            }
+          ],
+          workerPods: [],
+          externalLinks: [],
+          updatedAt: NOW - 5_000
+        }
+      ],
+      completedPipelines: []
+    })
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => snap,
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    const idxRunning = html.indexOf('RUNNING_JUST_NOW')
+    const idxPaused = html.indexOf('PAUSED_WAIT_3M')
+    const idxDoneMid = html.indexOf('DONE_MID_10M')
+    const idxDoneOld = html.indexOf('DONE_OLDER_22M')
+    assert.ok(idxRunning > 0, 'Running worker must be rendered')
+    assert.ok(idxPaused > 0, 'Paused/waiting active worker must be rendered')
+    assert.ok(idxDoneMid > 0, 'Most recent settled worker must be rendered')
+    assert.ok(idxDoneOld > 0, 'Second most recent settled worker must be rendered')
+    assert.ok(idxRunning < idxPaused, 'Running worker must render above paused/waiting worker')
+    assert.ok(idxPaused < idxDoneMid, 'Active workers must render above settled workers')
+    assert.ok(idxDoneMid < idxDoneOld, 'Settled workers must sort by latest timestamp descending')
+    assert.equal(
+      html.includes('DONE_OLDEST_40M'),
+      false,
+      '3rd oldest settled worker (>2 settled) must remain collapsed by default'
+    )
+
     ctrl.dispose()
   })
 })
