@@ -9027,10 +9027,12 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await ctrl.init()
     await flushMicrotasks()
 
-    // Default classic theme rendered on panel root + top-bar toggle button present
+    // Default classic theme rendered on panel root + top-bar palette toggle button present
     assert.match(html, /class="panel-container" data-inbox-theme="classic"/)
     assert.match(html, /data-action="toggle-color-theme"/)
-    assert.match(html, /切换配色主题：原版多彩 \/ 克制专业/)
+    assert.match(html, /<svg class="theme-toggle-icon" width="14" height="14"/)
+    assert.match(html, />主题·原版</)
+    assert.match(html, /title="当前配色主题：原版多彩 · 点击切换为「克制专业」"/)
     assert.equal(ctrl.getColorTheme(), 'classic')
 
     // Populate draft text & collapse state before switching theme
@@ -9045,6 +9047,9 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.deepEqual(setThemeCalls, [{ colorTheme: 'restrained' }])
     assert.equal(ctrl.getColorTheme(), 'restrained')
     assert.match(html, /class="panel-container" data-inbox-theme="restrained"/)
+    assert.match(html, /<svg class="theme-toggle-icon" width="14" height="14"/)
+    assert.match(html, />主题·克制</)
+    assert.match(html, /title="当前配色主题：克制专业 · 点击切换为「原版多彩」"/)
     assert.equal(ctrl.getState().draftsByUid['uid-theme-1'], '保留这段草稿文字')
     assert.deepEqual(ctrl.getState().collapsedZones, collapsedBefore)
 
@@ -9058,6 +9063,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await flushMicrotasks()
     assert.equal(ctrl.getColorTheme(), 'classic')
     assert.match(html, /class="panel-container" data-inbox-theme="classic"/)
+    assert.match(html, />主题·原版</)
     assert.equal(ctrl.getState().draftsByUid['uid-theme-1'], '保留这段草稿文字')
 
     ctrl.dispose()

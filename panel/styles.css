@@ -289,6 +289,10 @@ html.light .telemetry-bar {
   border-color: var(--ny-accent);
 }
 
+.theme-toggle-btn:hover:not(:disabled) .theme-toggle-icon {
+  color: var(--ny-fg);
+}
+
 .theme-toggle-btn:focus-visible {
   outline: 2px solid var(--ny-accent);
   outline-offset: 1px;
@@ -299,16 +303,16 @@ html.light .telemetry-bar {
   cursor: default;
 }
 
-.theme-toggle-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
+.theme-toggle-icon {
+  width: 14px;
+  height: 14px;
   flex-shrink: 0;
-  background: var(--ny-dot-info);
+  color: var(--ny-muted);
+  transition: color 120ms ease;
 }
 
-.theme-toggle-btn.is-restrained .theme-toggle-dot {
-  background: var(--ny-muted);
+.theme-toggle-label {
+  line-height: 1;
 }
 
 .interval-control {
@@ -3632,6 +3636,17 @@ body.light [data-inbox-theme="restrained"] {
   background: var(--ny-sticky-bg);
   background-color: var(--ny-sticky-bg);
   border-bottom: 1px solid var(--ny-card-border);
+}
+
+[data-inbox-theme="restrained"] .theme-toggle-btn {
+  background: var(--ny-surface-2);
+  border-color: var(--ny-card-border);
+  color: var(--ny-fg);
+}
+
+[data-inbox-theme="restrained"] .theme-toggle-btn:hover:not(:disabled) {
+  background: var(--ny-pill-hover);
+  border-color: var(--ny-muted);
 }
 
 [data-inbox-theme="restrained"] .inbox-card {

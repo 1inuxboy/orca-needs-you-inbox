@@ -2152,10 +2152,10 @@ export function createPanelController(options) {
             data-action="toggle-color-theme"
             data-color-theme="${activeTheme}"
             aria-pressed="${isRestrained ? 'true' : 'false'}"
-            aria-label="切换配色主题（当前：${isRestrained ? '克制专业' : '原版多彩'}）"
-            title="切换配色主题：原版多彩 / 克制专业（当前：${isRestrained ? '克制专业' : '原版多彩'}）"
+            aria-label="${isRestrained ? '当前配色主题：克制专业 · 点击切换为「原版多彩」' : '当前配色主题：原版多彩 · 点击切换为「克制专业」'}"
+            title="${isRestrained ? '当前配色主题：克制专业 · 点击切换为「原版多彩」' : '当前配色主题：原版多彩 · 点击切换为「克制专业」'}"
             ${disableControls ? 'disabled' : ''}
-          ><span class="theme-toggle-dot" aria-hidden="true"></span><span>${isRestrained ? '克制' : '原版'}</span></button>
+          ><svg class="theme-toggle-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r="0.75" fill="currentColor"></circle><circle cx="17.5" cy="10.5" r="0.75" fill="currentColor"></circle><circle cx="8.5" cy="7.5" r="0.75" fill="currentColor"></circle><circle cx="6.5" cy="12.5" r="0.75" fill="currentColor"></circle><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.65-.75 1.65-1.69 0-.43-.18-.84-.44-1.13-.29-.29-.44-.65-.44-1.13a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.56-2.5 5.56-5.55C21.97 6.01 17.46 2 12 2Z"></path></svg><span class="theme-toggle-label">${isRestrained ? '主题·克制' : '主题·原版'}</span></button>
           <div class="interval-control">
             <button
               type="button"
