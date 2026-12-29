@@ -881,6 +881,41 @@ export function createPanelController(options) {
   let snapshotEpoch = 0
   /** @type {Promise<void> | null} */
   let inFlightStateSyncPromise = null
+  let isSwitchingEnvironment = false
+  let activeEnvKey = 'local'
+  let envSwitchEpoch = 0
+
+  /**
+   * @param {string} uid
+   * @param {string} [envKey]
+   * @returns {string}
+   */
+  function draftKeyFor(uid, envKey = activeEnvKey) {
+    return `${envKey}:${uid}`
+  }
+
+  /**
+   * Resets per-environment transient UI state when switching environments (either via
+   * top-bar dropdown or via Orca Settings hot-reload). Drafts/selections remain safely
+   * bucketed by `${envKey}:${uid}` so switching back restores them without cross-env bleed.
+   * @param {string} nextEnvKey
+   */
+  function resetPerEnvironmentTransientState(nextEnvKey) {
+    envSwitchEpoch += 1
+    activeEnvKey = nextEnvKey
+    for (const k of Object.keys(openTokenDrawerByCardKey)) delete openTokenDrawerByCardKey[k]
+    for (const k of Object.keys(tokenDetailByPipelineKey)) delete tokenDetailByPipelineKey[k]
+    for (const k of Object.keys(tokenLoadingByPipelineKey)) delete tokenLoadingByPipelineKey[k]
+    for (const k of Object.keys(tokenErrorByPipelineKey)) delete tokenErrorByPipelineKey[k]
+    for (const k of Object.keys(avatarsByBotId)) delete avatarsByBotId[k]
+    knownAvatarBotIds.clear()
+    inFlightAvatarBotIds.clear()
+    for (const k of Object.keys(agentsMdContextByPipelineKey)) delete agentsMdContextByPipelineKey[k]
+    for (const k of Object.keys(selectedNodeByCardKey)) delete selectedNodeByCardKey[k]
+    registeredRepos = []
+    agentsMdModal = null
+    agentsMdPreviewModal = null
+  }
 
   const initialLocalZones = readLocalCollapsedZones()
   /** @type {{ active: boolean; waiting: boolean; completed: boolean }} */
@@ -1039,7 +1074,7 @@ export function createPanelController(options) {
   const manualCopyPromptByPipelineKey = {}
   /** @type {RegisteredRepoOption[]} */
   let registeredRepos = []
-  /** @type {Record<string, { inferredRepoId: string | null; diagnosticRules: AgentsMdGuardrailRule[] }>} */
+  /** @type {Record<string, { inferredRepoId: string | null; diagnosticRules: AgentsMdGuardrailRule[]; localDirectWriteDisabled?: boolean; localDirectWriteDisabledReason?: string | null }>} */
   const agentsMdContextByPipelineKey = {}
   /** @type {Record<string, string>} */
   const selectedRepoIdByScope = {}
@@ -1116,6 +1151,9 @@ export function createPanelController(options) {
    * @param {InboxSnapshot} snap
    */
   function ensureAvatarsForSnapshot(snap) {
+    if (isRemoteEnvSnapshot(snap)) {
+      return
+    }
     const allIds = collectBotIdsFromSnapshot(snap)
     const unknownIds = allIds.filter(
       (id) => !knownAvatarBotIds.has(id) && !inFlightAvatarBotIds.has(id)
@@ -1126,11 +1164,12 @@ export function createPanelController(options) {
     for (const id of unknownIds) {
       inFlightAvatarBotIds.add(id)
     }
+    const reqEnvEpoch = envSwitchEpoch
 
     void orcaApi.plugin
       .request('inbox.getBotAvatars', { botIds: unknownIds })
       .then((res) => {
-        if (disposed) {
+        if (disposed || reqEnvEpoch !== envSwitchEpoch) {
           return
         }
         let added = false
@@ -1153,6 +1192,9 @@ export function createPanelController(options) {
         }
       })
       .catch(() => {
+        if (reqEnvEpoch !== envSwitchEpoch) {
+          return
+        }
         for (const id of unknownIds) {
           inFlightAvatarBotIds.delete(id)
           knownAvatarBotIds.add(id)
@@ -1168,13 +1210,14 @@ export function createPanelController(options) {
     if (!pipelineKey || tokenLoadingByPipelineKey[pipelineKey]) {
       return
     }
+    const reqEnvEpoch = envSwitchEpoch
     tokenLoadingByPipelineKey[pipelineKey] = true
     delete tokenErrorByPipelineKey[pipelineKey]
     notifyRender()
 
     try {
       const detail = await orcaApi.plugin.request('inbox.getTokenDiagnosis', { pipelineKey })
-      if (disposed) return
+      if (disposed || reqEnvEpoch !== envSwitchEpoch) return
       tokenDetailByPipelineKey[pipelineKey] = detail
       if (snapshot && detail?.badge) {
         const freshSig = buildTokenBadgeSignature(detail.badge)
@@ -1205,12 +1248,14 @@ export function createPanelController(options) {
       }
       await loadAgentsMdContext(pipelineKey, detail)
     } catch (err) {
-      if (disposed) return
+      if (disposed || reqEnvEpoch !== envSwitchEpoch) return
       tokenErrorByPipelineKey[pipelineKey] = toPanelError(err).message
     } finally {
-      delete tokenLoadingByPipelineKey[pipelineKey]
-      if (!disposed) {
-        notifyRender()
+      if (reqEnvEpoch === envSwitchEpoch) {
+        delete tokenLoadingByPipelineKey[pipelineKey]
+        if (!disposed) {
+          notifyRender()
+        }
       }
     }
   }
@@ -1497,10 +1542,11 @@ export function createPanelController(options) {
    * @param {any} [knownDetail]
    */
   async function loadAgentsMdContext(pipelineKey, knownDetail) {
+    const reqEnvEpoch = envSwitchEpoch
     try {
       const reqArg = pipelineKey ? { pipelineKey } : undefined
       const ctx = await orcaApi.plugin.request('inbox.getAgentsMdContext', reqArg)
-      if (disposed || !ctx || typeof ctx !== 'object') {
+      if (disposed || reqEnvEpoch !== envSwitchEpoch || !ctx || typeof ctx !== 'object') {
         return
       }
       if (Array.isArray(ctx.repos)) {
@@ -1515,7 +1561,12 @@ export function createPanelController(options) {
           : deriveFallbackDiagnosticRules(detailRef)
         agentsMdContextByPipelineKey[pipelineKey] = {
           inferredRepoId: typeof ctx.inferredRepoId === 'string' ? ctx.inferredRepoId : null,
-          diagnosticRules: diagRules
+          diagnosticRules: diagRules,
+          localDirectWriteDisabled: ctx.localDirectWriteDisabled === true,
+          localDirectWriteDisabledReason:
+            typeof ctx.localDirectWriteDisabledReason === 'string'
+              ? ctx.localDirectWriteDisabledReason
+              : null
         }
         const scopeKey = `diag:${pipelineKey}`
         if (!selectedRepoIdByScope[scopeKey]) {
@@ -1524,6 +1575,9 @@ export function createPanelController(options) {
         }
       }
     } catch {
+      if (reqEnvEpoch !== envSwitchEpoch) {
+        return
+      }
       if (pipelineKey) {
         agentsMdContextByPipelineKey[pipelineKey] = {
           inferredRepoId: null,
@@ -1622,6 +1676,12 @@ export function createPanelController(options) {
           }
         : rawNext
     snapshotEpoch++
+    const nextEnvKey = normalizeTargetEnv(next.targetEnvironment)
+    if (snapshot === null) {
+      activeEnvKey = nextEnvKey
+    } else if (nextEnvKey !== activeEnvKey) {
+      resetPerEnvironmentTransientState(nextEnvKey)
+    }
     /** @type {Map<string, PipelineTokenBadgeSummary | null>} */
     const nextBadgesByKey = new Map()
     for (const item of next.items ?? []) {
@@ -1705,7 +1765,7 @@ export function createPanelController(options) {
    * @returns {boolean}
    */
   function hasAnySelectedOption(item) {
-    const byQ = selectionsByUid[item.uid]
+    const byQ = selectionsByUid[draftKeyFor(item.uid)]
     if (!byQ) {
       return false
     }
@@ -1717,7 +1777,7 @@ export function createPanelController(options) {
    * @returns {SubmitAnswer[]}
    */
   function buildAnswersFromSelections(item) {
-    const byQ = selectionsByUid[item.uid] ?? {}
+    const byQ = selectionsByUid[draftKeyFor(item.uid)] ?? {}
     return item.questions.map((q, idx) => ({
       prompt: q.prompt,
       selectedLabels: byQ[idx] ?? []
@@ -1726,11 +1786,134 @@ export function createPanelController(options) {
 
   /**
    * @param {string} uid
+   * @param {string} [envKey]
    */
-  function clearCardDraftState(uid) {
-    delete draftsByUid[uid]
-    delete selectionsByUid[uid]
-    delete submitErrorsByUid[uid]
+  function clearCardDraftState(uid, envKey = activeEnvKey) {
+    const key = draftKeyFor(uid, envKey)
+    delete draftsByUid[key]
+    delete selectionsByUid[key]
+    delete submitErrorsByUid[key]
+  }
+
+  /**
+   * @param {unknown} raw
+   * @returns {string}
+   */
+  function normalizeTargetEnv(raw) {
+    if (typeof raw !== 'string') {
+      return 'local'
+    }
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.toLowerCase() === 'local') {
+      return 'local'
+    }
+    return trimmed
+  }
+
+  /**
+   * @param {InboxSnapshot | null | undefined} snap
+   * @returns {boolean}
+   */
+  function isRemoteEnvSnapshot(snap) {
+    if (!snap) return false
+    if (typeof snap.isRemoteEnvironment === 'boolean') {
+      return snap.isRemoteEnvironment
+    }
+    return normalizeTargetEnv(snap.targetEnvironment) !== 'local'
+  }
+
+  /**
+   * @param {InboxSnapshot | null | undefined} snap
+   * @returns {string}
+   */
+  function resolveEnvDisplayName(snap) {
+    const target = normalizeTargetEnv(snap?.targetEnvironment)
+    if (target === 'local') {
+      return 'local'
+    }
+    const envs = Array.isArray(snap?.availableEnvironments) ? snap.availableEnvironments : []
+    const exact = envs.find((e) => e && (e.id === target || e.name === target))
+    if (exact?.name) {
+      return exact.name
+    }
+    const lower = target.toLowerCase()
+    const ci = envs.find(
+      (e) => e && (String(e.id || '').toLowerCase() === lower || String(e.name || '').toLowerCase() === lower)
+    )
+    if (ci?.name) {
+      return ci.name
+    }
+    return target
+  }
+
+  /**
+   * @param {InboxSnapshot | null | undefined} snap
+   * @param {boolean} disableControls
+   * @returns {string}
+   */
+  function renderEnvSelectorHtml(snap, disableControls) {
+    const targetEnv = normalizeTargetEnv(snap?.targetEnvironment)
+    const isRemote = isRemoteEnvSnapshot(snap)
+    const envDisplayName = resolveEnvDisplayName(snap)
+    const envs = Array.isArray(snap?.availableEnvironments) ? snap.availableEnvironments : []
+
+    if (!isRemote && envs.length === 0) {
+      return ''
+    }
+
+    const nameCount = new Map()
+    for (const e of envs) {
+      if (e && typeof e.name === 'string' && e.name.trim()) {
+        const key = e.name.trim().toLowerCase()
+        nameCount.set(key, (nameCount.get(key) ?? 0) + 1)
+      }
+    }
+
+    let matchedOption = targetEnv === 'local'
+    const optionsHtml = [
+      `<option value="local" ${targetEnv === 'local' ? 'selected' : ''}>本机</option>`
+    ]
+
+    for (const e of envs) {
+      if (!e || typeof e !== 'object') continue
+      const id = typeof e.id === 'string' ? e.id.trim() : ''
+      const name = typeof e.name === 'string' ? e.name.trim() : id
+      if (!id && !name) continue
+      const isDupName = (nameCount.get(name.toLowerCase()) ?? 0) > 1
+      const optionValue = !isDupName && name ? name : id
+      const isSelected =
+        targetEnv !== 'local' &&
+        (id === targetEnv ||
+          name === targetEnv ||
+          id.toLowerCase() === targetEnv.toLowerCase() ||
+          name.toLowerCase() === targetEnv.toLowerCase())
+      if (isSelected) {
+        matchedOption = true
+      }
+      const labelText = isSelected ? `Remote: ${name}` : name
+      optionsHtml.push(
+        `<option value="${escapeHtml(optionValue)}" ${isSelected ? 'selected' : ''}>${escapeHtml(labelText)}</option>`
+      )
+    }
+
+    if (!matchedOption && targetEnv !== 'local') {
+      optionsHtml.push(
+        `<option value="${escapeHtml(targetEnv)}" selected>Remote: ${escapeHtml(targetEnv)}</option>`
+      )
+    }
+
+    return `
+      <div class="env-control ${isRemote ? 'is-remote' : ''}">
+        <svg class="env-control-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18"></path><path d="M12 3a14 14 0 0 1 0 18"></path><path d="M12 3a14 14 0 0 0 0 18"></path></svg>
+        <select
+          class="env-select ${isRemote ? 'is-remote' : ''}"
+          data-action="set-target-environment"
+          aria-label="选择观测环境"
+          title="${isRemote ? `当前远端环境：Remote: ${escapeHtml(envDisplayName)}` : '切换本机或已配对远端 Orca 环境'}"
+          ${disableControls || isSwitchingEnvironment ? 'disabled' : ''}
+        >${optionsHtml.join('')}</select>
+      </div>
+    `
   }
 
   /**
@@ -2001,6 +2184,7 @@ export function createPanelController(options) {
           ${clearBtnHtml}
         </div>
         <div class="telemetry-actions">
+          ${renderEnvSelectorHtml(snapshot, disableControls)}
           <button
             type="button"
             class="theme-toggle-btn ${isRestrained ? 'is-restrained' : 'is-classic'}"
@@ -2588,9 +2772,10 @@ export function createPanelController(options) {
    * @returns {string}
    */
   function renderApprovalFormHtml(item) {
+    const dKey = draftKeyFor(item.uid)
     const submitting = Boolean(submittingByUid[item.uid]) || inFlightSubmitUids.has(item.uid)
-    const draft = draftsByUid[item.uid] ?? ''
-    const submitError = submitErrorsByUid[item.uid]
+    const draft = draftsByUid[dKey] ?? ''
+    const submitError = submitErrorsByUid[dKey]
     const hasSelection = hasAnySelectedOption(item)
     const isSingleQuickSelect = item.questions.length === 1 && !item.questions[0].multi
 
@@ -2633,7 +2818,7 @@ export function createPanelController(options) {
         const isComposite = item.questions.length > 1
         const qBlocks = item.questions
           .map((q, qIdx) => {
-            const chosen = selectionsByUid[item.uid]?.[qIdx] ?? []
+            const chosen = selectionsByUid[draftKeyFor(item.uid)]?.[qIdx] ?? []
             const controls = q.multi
               ? q.options
                   .map((opt, optIdx) => {
@@ -3111,16 +3296,27 @@ export function createPanelController(options) {
       </div>
     `
 
+    const isRemoteEnv =
+      isRemoteEnvSnapshot(snapshot) ||
+      Boolean(agentsMdContextByPipelineKey[pipelineKey]?.localDirectWriteDisabled)
+    const remoteDirectWriteReason =
+      agentsMdContextByPipelineKey[pipelineKey]?.localDirectWriteDisabledReason ||
+      `当前观测远端环境 ${resolveEnvDisplayName(snapshot)}，已禁用本地原子直写 AGENTS.md；可使用「复制规则」或「启动远端 Chat 写入」。`
+    const repoLabelText = isRemoteEnv ? '目标远端项目：' : '目标本地项目：'
+    const repoEmptyText = isRemoteEnv
+      ? '未检测到远端 Orca 已登记仓库，仍可直接点击「复制规则」手动粘贴至项目 AGENTS.md。'
+      : '未检测到 Orca 已登记本地仓库，仍可直接点击「复制规则」手动粘贴至项目 AGENTS.md。'
+
     const repoSelectHtml =
       registeredRepos.length > 0
         ? `
           <label class="agents-repo-row">
-            <span class="agents-repo-label">目标本地项目：</span>
+            <span class="agents-repo-label">${repoLabelText}</span>
             <select
               class="agents-repo-select"
               data-action="select-agents-repo"
               data-scope-key="${escapeHtml(scopeKey)}"
-              aria-label="选择目标本地项目 AGENTS.md"
+              aria-label="${isRemoteEnv ? '选择目标远端项目 AGENTS.md' : '选择目标本地项目 AGENTS.md'}"
             >
               ${registeredRepos
                 .map((r) => {
@@ -3132,7 +3328,11 @@ export function createPanelController(options) {
             </select>
           </label>
         `
-        : `<div class="agents-repo-empty">未检测到 Orca 已登记本地仓库，仍可直接点击「复制规则」手动粘贴至项目 AGENTS.md。</div>`
+        : `<div class="agents-repo-empty">${repoEmptyText}</div>`
+
+    const remoteWriteNoticeHtml = isRemoteEnv
+      ? `<div class="callout tone-warning agents-remote-notice"><div class="callout-body">${escapeHtml(remoteDirectWriteReason)}</div></div>`
+      : ''
 
     const rulesSectionsHtml =
       attributedRules.length > 0
@@ -3162,6 +3362,7 @@ export function createPanelController(options) {
           </div>
           <div class="agents-modal-body">
             ${pipelineContextHtml}
+            ${remoteWriteNoticeHtml}
             ${repoSelectHtml}
             ${rulesSectionsHtml}
             ${
@@ -3202,14 +3403,15 @@ export function createPanelController(options) {
               data-scope-key="${escapeHtml(scopeKey)}"
               ${pKeyAttr}
               ${!canRepoWrite || busy === 'launch' ? 'disabled' : ''}
-            >${busy === 'launch' ? '启动中…' : '🚀 启动 Chat 写入 AGENTS.md'}</button>
+            >${busy === 'launch' ? '启动中…' : isRemoteEnv ? '🚀 启动远端 Chat 写入 AGENTS.md' : '🚀 启动 Chat 写入 AGENTS.md'}</button>
             <button
               type="button"
               class="opt-btn opt-btn-direct-write"
               data-action="open-agents-write-preview"
               data-scope-key="${escapeHtml(scopeKey)}"
               ${pKeyAttr}
-              ${!canRepoWrite || busy === 'preview' ? 'disabled' : ''}
+              ${isRemoteEnv || !canRepoWrite || busy === 'preview' ? 'disabled' : ''}
+              ${isRemoteEnv ? `title="${escapeHtml(remoteDirectWriteReason)}"` : ''}
             >${busy === 'preview' ? '校验中…' : '🛡️ 一键写入 AGENTS.md'}</button>
           </div>
         </div>
@@ -3369,6 +3571,22 @@ export function createPanelController(options) {
       return ''
     }
     const isOpen = Boolean(openTokenDrawerByCardKey[cardKey])
+    const isRemoteUnsupported = Boolean(
+      badge.remoteUnsupported || (isRemoteEnvSnapshot(snapshot) && badge.tone === 'unavailable')
+    )
+    if (isRemoteUnsupported) {
+      const envName = resolveEnvDisplayName(snapshot)
+      const remoteHint = `当前观测远端环境 ${envName}，暂不支持跨机读取宿主机本地 SQLite Token 归因；请切回本机或在宿主机查看`
+      return `
+        <span
+          class="token-health-badge is-unavailable is-remote-unsupported is-static"
+          title="${escapeHtml(remoteHint)}"
+        >
+          <svg class="badge-remote-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18"></path><path d="M12 3a14 14 0 0 1 0 18"></path><path d="M12 3a14 14 0 0 0 0 18"></path></svg>
+          <span>远端暂不支持归因</span>
+        </span>
+      `
+    }
     const hasReusedSessions = (badge.reusedSessionCount ?? 0) > 0
     const isReusedOnlyZeroCalls =
       badge.tone === 'unavailable' && (badge.llmCalls ?? 0) === 0 && hasReusedSessions
@@ -3522,6 +3740,38 @@ export function createPanelController(options) {
 
     if (!detail) {
       return ''
+    }
+
+    if (detail.remoteUnsupported) {
+      const envName = detail.remoteEnvironmentName || resolveEnvDisplayName(snapshot)
+      const reason =
+        detail.remoteUnsupportedReason ||
+        `当前观测远端环境 ${envName}，暂不支持跨机读取宿主机本地 SQLite Token 归因；请切回本机或在宿主机查看`
+      return `
+        <section class="token-diag-drawer is-remote-unsupported" aria-label="远端环境暂不支持 Token 归因">
+          <div class="drawer-head">
+            <div class="drawer-title">🔬 Token 全景归因（远端环境暂不支持）</div>
+            <button
+              type="button"
+              class="btn btn-xs btn-outline"
+              data-action="toggle-token-drawer"
+              data-card-key="${escapeHtml(cardKey)}"
+              data-pipeline-key="${escapeHtml(pipelineKey)}"
+            >收起 ▴</button>
+          </div>
+          <div class="callout tone-warning">
+            <div class="callout-body">${escapeHtml(reason)}</div>
+            <div class="callout-actions">
+              <button
+                type="button"
+                class="btn btn-xs btn-outline"
+                data-action="switch-to-local-env"
+                ${isSwitchingEnvironment ? 'disabled' : ''}
+              >切回本机</button>
+            </div>
+          </div>
+        </section>
+      `
     }
 
     const b = detail.badge || badge
@@ -5023,6 +5273,7 @@ export function createPanelController(options) {
 
     if (
       snapshot !== null &&
+      !isRemoteEnvSnapshot(snapshot) &&
       snapshot.items.length === 0 &&
       (snapshot.activePipelines?.length ?? 0) === 0 &&
       (snapshot.waitingPipelines?.length ?? 0) === 0 &&
@@ -5082,14 +5333,44 @@ export function createPanelController(options) {
     )
     const partialWarnings = snap.partialWarnings ?? []
 
+    const isRemoteSnap = isRemoteEnvSnapshot(snap)
+    const remoteEnvName = resolveEnvDisplayName(snap)
+    const hasCachedData =
+      snap.lastSyncedAt !== null ||
+      items.length > 0 ||
+      activePipelines.length > 0 ||
+      completedPipelines.length > 0
+    const isRemotePartialDegrade = isRemoteSnap && snap.pollErrorKind === 'partial'
     const pollErrorBanner = snap.pollError
-      ? `
-        <div class="callout tone-warning">
-          <div class="callout-title">轮询异常</div>
-          <div class="callout-body">${escapeHtml(snap.pollError)}</div>
-          <button type="button" class="btn btn-xs btn-outline" data-action="refresh" ${isRefreshing ? 'disabled' : ''}>重试</button>
-        </div>
-      `
+      ? isRemoteSnap
+        ? isRemotePartialDegrade
+          ? `
+            <div class="callout tone-warning remote-partial-banner" role="alert">
+              <div class="callout-title">远端部分 Bot 轮询降级（${escapeHtml(remoteEnvName)}）</div>
+              <div class="callout-body">${escapeHtml(snap.pollError)}</div>
+              <div class="callout-actions">
+                <button type="button" class="btn btn-xs btn-outline" data-action="refresh" ${isRefreshing ? 'disabled' : ''}>重试</button>
+                <button type="button" class="btn btn-xs btn-outline" data-action="switch-to-local-env" ${isSwitchingEnvironment ? 'disabled' : ''}>切回本机</button>
+              </div>
+            </div>
+          `
+          : `
+            <div class="callout tone-warning remote-offline-banner" role="alert">
+              <div class="callout-title">远端环境离线或不可达（${escapeHtml(remoteEnvName)}）</div>
+              <div class="callout-body">${escapeHtml(snap.pollError)}${hasCachedData ? '（已保留上次成功同步的缓存快照）' : ''}</div>
+              <div class="callout-actions">
+                <button type="button" class="btn btn-xs btn-outline" data-action="refresh" ${isRefreshing ? 'disabled' : ''}>重试</button>
+                <button type="button" class="btn btn-xs btn-outline" data-action="switch-to-local-env" ${isSwitchingEnvironment ? 'disabled' : ''}>切回本机</button>
+              </div>
+            </div>
+          `
+        : `
+          <div class="callout tone-warning">
+            <div class="callout-title">轮询异常</div>
+            <div class="callout-body">${escapeHtml(snap.pollError)}</div>
+            <button type="button" class="btn btn-xs btn-outline" data-action="refresh" ${isRefreshing ? 'disabled' : ''}>重试</button>
+          </div>
+        `
       : ''
 
     const partialBanner =
@@ -5454,6 +5735,7 @@ export function createPanelController(options) {
       return
     }
     const startEpoch = snapshotEpoch
+    const reqEnvEpoch = envSwitchEpoch
     isRefreshing = true
     if (!opts.silent) {
       actionNotice = null
@@ -5465,6 +5747,10 @@ export function createPanelController(options) {
       })
       if (disposed) return
       isRefreshing = false
+      if (reqEnvEpoch !== envSwitchEpoch) {
+        notifyRender()
+        return
+      }
       if (!isValidSnapshotObject(next)) {
         throw new Error('inbox.refresh answered with an invalid snapshot')
       }
@@ -5472,7 +5758,7 @@ export function createPanelController(options) {
     } catch (err) {
       if (disposed) return
       isRefreshing = false
-      if (!opts.silent && snapshotEpoch === startEpoch) {
+      if (!opts.silent && reqEnvEpoch === envSwitchEpoch && snapshotEpoch === startEpoch) {
         const parsed = toPanelError(err)
         if (snapshot === null) {
           loadError = formatUserFacingSyncError(parsed, 'load')
@@ -5497,10 +5783,13 @@ export function createPanelController(options) {
     if (inFlightSubmitUids.has(item.uid) || submittingByUid[item.uid]) {
       return
     }
+    const submitEnvKey = activeEnvKey
+    const reqEnvEpoch = envSwitchEpoch
+    const dKey = draftKeyFor(item.uid, submitEnvKey)
     const customText = (rawCustomText || '').trim()
     const hasAnswer = answers.some((ans) => ans.selectedLabels.length > 0)
     if (!hasAnswer && !customText) {
-      submitErrorsByUid[item.uid] = '请选择至少一个选项或填写自定义批复内容。'
+      submitErrorsByUid[dKey] = '请选择至少一个选项或填写自定义批复内容。'
       notifyRender()
       return
     }
@@ -5508,7 +5797,7 @@ export function createPanelController(options) {
     // Establish synchronous re-entrancy lock BEFORE first await!
     inFlightSubmitUids.add(item.uid)
     submittingByUid[item.uid] = true
-    delete submitErrorsByUid[item.uid]
+    delete submitErrorsByUid[dKey]
     const submissionId = makeSubmissionId()
     notifyRender()
 
@@ -5525,7 +5814,11 @@ export function createPanelController(options) {
         ...(customText ? { customText } : {})
       })
       if (disposed) return
-      clearCardDraftState(item.uid)
+      clearCardDraftState(item.uid, submitEnvKey)
+      if (reqEnvEpoch !== envSwitchEpoch) {
+        notifyRender()
+        return
+      }
       actionNotice = res?.notice ? { tone: 'success', message: res.notice } : null
       if (res?.snapshot) {
         applySnapshot(res.snapshot)
@@ -5535,9 +5828,11 @@ export function createPanelController(options) {
     } catch (err) {
       if (disposed) return
       const parsed = toPanelError(err)
-      submitErrorsByUid[item.uid] = parsed.message
+      submitErrorsByUid[dKey] = parsed.message
       notifyRender()
-      void refresh({ silent: true })
+      if (reqEnvEpoch === envSwitchEpoch) {
+        void refresh({ silent: true })
+      }
     } finally {
       inFlightSubmitUids.delete(item.uid)
       delete submittingByUid[item.uid]
@@ -5762,23 +6057,24 @@ export function createPanelController(options) {
       }
       notifyRender()
 
+      const reqEnvEpoch = envSwitchEpoch
       try {
         const res = await orcaApi.plugin.request('inbox.setPollInterval', {
           pollIntervalSeconds: seconds
         })
-        if (disposed) return
+        if (disposed || reqEnvEpoch !== envSwitchEpoch) return
         if (res?.snapshot) {
           applySnapshot(res.snapshot)
         }
       } catch (err) {
-        if (disposed) return
+        if (disposed || reqEnvEpoch !== envSwitchEpoch) return
         const parsed = toPanelError(err)
         if (parsed.code === 'unknown_method' && orcaApi.settings?.set) {
           try {
             await orcaApi.settings.set('pollIntervalSeconds', seconds)
             return
           } catch (setErr) {
-            if (disposed) return
+            if (disposed || reqEnvEpoch !== envSwitchEpoch) return
             if (snapshot) {
               snapshot = { ...snapshot, pollIntervalSeconds: prevSec }
             }
@@ -5865,6 +6161,40 @@ export function createPanelController(options) {
     },
 
     /**
+     * @param {string} targetEnvironment
+     */
+    async setTargetEnvironment(targetEnvironment) {
+      const nextEnv = normalizeTargetEnv(targetEnvironment)
+      const prevEnv = normalizeTargetEnv(snapshot?.targetEnvironment)
+      if (isSwitchingEnvironment) {
+        return
+      }
+      if (snapshot && prevEnv === nextEnv) {
+        return
+      }
+      isSwitchingEnvironment = true
+      isIntervalMenuOpen = false
+      notifyRender()
+
+      try {
+        const res = await orcaApi.plugin.request('inbox.setTargetEnvironment', {
+          targetEnvironment: nextEnv
+        })
+        if (disposed) return
+        if (res?.snapshot) {
+          applySnapshot(res.snapshot)
+        }
+      } catch (err) {
+        if (disposed) return
+        actionNotice = { tone: 'warning', message: toPanelError(err).message }
+      } finally {
+        isSwitchingEnvironment = false
+        if (!disposed) {
+          notifyRender()
+        }
+      }
+    },
+    /**
      * @param {string} cardKey
      * @param {string} nodeId
      */
@@ -5915,7 +6245,7 @@ export function createPanelController(options) {
      * @param {{ silentDom?: boolean }} [opts]
      */
     setDraft(uid, value, opts) {
-      draftsByUid[uid] = value
+      draftsByUid[draftKeyFor(uid)] = value
       if (!opts?.silentDom) {
         notifyRender()
       }
@@ -5933,7 +6263,7 @@ export function createPanelController(options) {
       if (!item) {
         return false
       }
-      const draft = (draftsByUid[uid] ?? '').trim()
+      const draft = (draftsByUid[draftKeyFor(uid)] ?? '').trim()
       return hasAnySelectedOption(item) || draft.length > 0
     },
 
@@ -5944,14 +6274,15 @@ export function createPanelController(options) {
      * @param {boolean} checked
      */
     toggleMultiOption(uid, qIdx, label, checked) {
-      const itemSel = { ...(selectionsByUid[uid] ?? {}) }
+      const dKey = draftKeyFor(uid)
+      const itemSel = { ...(selectionsByUid[dKey] ?? {}) }
       const current = itemSel[qIdx] ?? []
       itemSel[qIdx] = checked
         ? current.includes(label)
           ? current
           : [...current, label]
         : current.filter((l) => l !== label)
-      selectionsByUid[uid] = itemSel
+      selectionsByUid[dKey] = itemSel
       notifyRender()
     },
 
@@ -5978,10 +6309,11 @@ export function createPanelController(options) {
       const item = snapshot?.items.find((it) => it.uid === uid)
       const label = item?.questions[qIdx]?.options[optIdx]?.label
       if (!label) return
-      const itemSel = { ...(selectionsByUid[uid] ?? {}) }
+      const dKey = draftKeyFor(uid)
+      const itemSel = { ...(selectionsByUid[dKey] ?? {}) }
       const current = itemSel[qIdx] ?? []
       itemSel[qIdx] = current[0] === label ? [] : [label]
-      selectionsByUid[uid] = itemSel
+      selectionsByUid[dKey] = itemSel
       notifyRender()
     },
 
@@ -5999,7 +6331,7 @@ export function createPanelController(options) {
       await submitCard(
         item,
         [{ prompt: q.prompt, selectedLabels: [opt.label] }],
-        draftsByUid[uid] ?? ''
+        draftsByUid[draftKeyFor(uid)] ?? ''
       )
     },
 
@@ -6012,11 +6344,12 @@ export function createPanelController(options) {
       if (!item) {
         return
       }
+      const dKey = draftKeyFor(uid)
       if (overrideDraft !== undefined) {
-        draftsByUid[uid] = overrideDraft
+        draftsByUid[dKey] = overrideDraft
       }
       const answers = buildAnswersFromSelections(item)
-      await submitCard(item, answers, draftsByUid[uid] ?? '')
+      await submitCard(item, answers, draftsByUid[dKey] ?? '')
     },
 
     /**
@@ -6063,6 +6396,7 @@ export function createPanelController(options) {
       if (!pKey) {
         return
       }
+      const reqEnvEpoch = envSwitchEpoch
       const scopeKey = `diag:${pKey}`
       agentsMdModal = { scopeKey, pipelineKey: pKey }
       notifyRender()
@@ -6072,15 +6406,18 @@ export function createPanelController(options) {
           const detail = await orcaApi.plugin.request('inbox.getTokenDiagnosis', {
             pipelineKey: pKey
           })
-          if (!disposed && detail && typeof detail === 'object') {
+          if (!disposed && reqEnvEpoch === envSwitchEpoch && detail && typeof detail === 'object') {
             tokenDetailByPipelineKey[pKey] = detail
           }
         } catch {
           // loadAgentsMdContext below handles fallback gracefully
         }
       }
+      if (disposed || reqEnvEpoch !== envSwitchEpoch) {
+        return
+      }
       await loadAgentsMdContext(pKey, tokenDetailByPipelineKey[pKey])
-      if (!disposed) {
+      if (!disposed && reqEnvEpoch === envSwitchEpoch) {
         notifyRender()
       }
     },
@@ -6256,6 +6593,15 @@ export function createPanelController(options) {
      */
     async openAgentsMdWritePreview(scopeKey, opts = {}) {
       if (!scopeKey) return
+      if (isRemoteEnvSnapshot(snapshot)) {
+        const envName = resolveEnvDisplayName(snapshot)
+        agentsMdFeedbackByScope[scopeKey] = {
+          ok: false,
+          msg: `⚠️ 当前观测远端环境 ${envName}，已禁用本地原子直写 AGENTS.md；请使用「复制规则」或「启动远端 Chat 写入」。`
+        }
+        notifyRender()
+        return
+      }
       const pipelineKey = opts.pipelineKey ?? (scopeKey.startsWith('diag:') ? scopeKey.slice(5) : null)
       const selectedRules = getSelectedRulesForScope(scopeKey, pipelineKey)
       const repoId = getSelectedRepoIdForScope(scopeKey, pipelineKey)
@@ -6282,12 +6628,18 @@ export function createPanelController(options) {
       }
       notifyRender()
 
+      const reqEnvEpoch = envSwitchEpoch
       try {
         const preview = await orcaApi.plugin.request('inbox.previewAgentsMdWrite', {
           repoId,
           rules: selectedRules
         })
-        if (disposed || !agentsMdPreviewModal || agentsMdPreviewModal.scopeKey !== scopeKey) {
+        if (
+          disposed ||
+          reqEnvEpoch !== envSwitchEpoch ||
+          !agentsMdPreviewModal ||
+          agentsMdPreviewModal.scopeKey !== scopeKey
+        ) {
           return
         }
         agentsMdPreviewModal = {
@@ -6296,7 +6648,12 @@ export function createPanelController(options) {
           preview
         }
       } catch (err) {
-        if (disposed || !agentsMdPreviewModal || agentsMdPreviewModal.scopeKey !== scopeKey) {
+        if (
+          disposed ||
+          reqEnvEpoch !== envSwitchEpoch ||
+          !agentsMdPreviewModal ||
+          agentsMdPreviewModal.scopeKey !== scopeKey
+        ) {
           return
         }
         agentsMdPreviewModal = {
@@ -6588,7 +6945,12 @@ export function createPanelController(options) {
     async openChat(botId, chatId) {
       actionNotice = null
       try {
-        await orcaApi.plugin.request('inbox.openChat', { botId, chatId })
+        const res = await orcaApi.plugin.request('inbox.openChat', { botId, chatId })
+        if (res?.focused === false) {
+          const msg =
+            res.notice || '已在远端环境恢复该会话，Orca 暂不支持跨机聚焦本地窗口。'
+          showViewportToast('success', msg)
+        }
         if (chatId && snapshot?.completedPipelines) {
           const matchedKeys = snapshot.completedPipelines
             .filter(
@@ -6782,8 +7144,28 @@ export function createPanelController(options) {
         searchQuery,
         isBotPillsExpanded,
         avatarsByBotId: { ...avatarsByBotId },
-        draftsByUid: { ...draftsByUid },
-        selectionsByUid: { ...selectionsByUid },
+        draftsByUid: (() => {
+          const prefix = `${activeEnvKey}:`
+          /** @type {Record<string, string>} */
+          const scoped = {}
+          for (const [k, v] of Object.entries(draftsByUid)) {
+            if (k.startsWith(prefix)) {
+              scoped[k.slice(prefix.length)] = v
+            }
+          }
+          return scoped
+        })(),
+        selectionsByUid: (() => {
+          const prefix = `${activeEnvKey}:`
+          /** @type {Record<string, Record<number, string[]>>} */
+          const scoped = {}
+          for (const [k, v] of Object.entries(selectionsByUid)) {
+            if (k.startsWith(prefix)) {
+              scoped[k.slice(prefix.length)] = v
+            }
+          }
+          return scoped
+        })(),
         selectedNodeByCardKey: { ...selectedNodeByCardKey }
       }
     },

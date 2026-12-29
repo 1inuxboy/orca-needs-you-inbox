@@ -14,13 +14,23 @@ import {
   resolveRegisteredRepoTarget,
   type GitExecFn
 } from './agents-md-rules.ts'
-import { createNodeCliRunner, mapWithConcurrency, runOrcaJson, type CliRunner } from './cli.ts'
+import {
+  createNodeCliRunner,
+  mapWithConcurrency,
+  runOrcaJson,
+  type CliEnvelope,
+  type CliExecOptions,
+  type CliRunner
+} from './cli.ts'
 import {
   aggregateDualZoneState,
   annotateSharedSessionsAcrossPipelines,
   applyMarkCompletedRead,
   areTaskKeysSuffixCompatible,
+  buildEnvStorageKey,
   buildOwnerReplyMessage,
+  buildRemoteAgentsMdDirectWriteDisabledMessage,
+  buildRemoteTokenUnsupportedMessage,
   capRepliedSnapshots,
   computeStatusBarState,
   ensureSafeInboxSnapshot,
@@ -32,17 +42,22 @@ import {
   findLatestAskEvent,
   formatReplySummary,
   isPreservedPipelineSupersededByUpperNeeds,
+  isRemoteShadowBot,
+  isRemoteTargetEnvironment,
   isValidColorTheme,
   isValidPollInterval,
   mapRawItemToInboxItem,
+  normalizeAvailableEnvironments,
   normalizeChatId,
   normalizeLocalWorktrees,
+  normalizeTargetEnvironment,
   parseCompletedReadWatermarks,
   parseSettings,
   parseTitleBotPrefix,
   pickCanonicalTaskKey,
   reconcileCompletedReadState,
   reconcileRepliedSnapshots,
+  resolveTargetEnvironmentDisplayName,
   sanitizeJsonValue,
   selectItemsToNotify,
   sortInboxItems,
@@ -68,6 +83,7 @@ import {
   DEFAULT_COLOR_THEME,
   DEFAULT_NOTIFICATIONS_ENABLED,
   DEFAULT_POLL_INTERVAL_SECONDS,
+  DEFAULT_TARGET_ENVIRONMENT,
   InboxRpcError,
   MAX_COMPLETED_PIPELINES,
   MAX_COMPLETED_SUBMISSIONS,
@@ -106,6 +122,7 @@ import {
   type MarkCompletedReadInput,
   type MarkCompletedReadResult,
   type NotifiedKeysMap,
+  type OrcaEnvironmentOption,
   type PipelineTokenBadgeSummary,
   type PipelineTokenDiagnosisDetail,
   type PreviewAgentsMdWriteInput,
@@ -117,6 +134,8 @@ import {
   type SetColorThemeResult,
   type SetPollIntervalInput,
   type SetPollIntervalResult,
+  type SetTargetEnvironmentInput,
+  type SetTargetEnvironmentResult,
   type SubmitReplyInput,
   type SubmitReplyResult
 } from './protocol.ts'
@@ -464,7 +483,11 @@ function isPermissionErrorCode(code: string): boolean {
   return code === 'capability_denied' || code === 'consent_required' || code === 'not_permitted'
 }
 
-function makeDefaultSnapshot(settings: PluginSettingsValues): InboxSnapshot {
+function makeDefaultSnapshot(
+  settings: PluginSettingsValues,
+  availableEnvironments: readonly OrcaEnvironmentOption[] = []
+): InboxSnapshot {
+  const targetEnvironment = normalizeTargetEnvironment(settings.targetEnvironment)
   return {
     items: [],
     activePipelines: [],
@@ -475,7 +498,35 @@ function makeDefaultSnapshot(settings: PluginSettingsValues): InboxSnapshot {
     partialWarnings: [],
     pollIntervalSeconds: settings.pollIntervalSeconds,
     notificationsEnabled: settings.notificationsEnabled,
-    colorTheme: settings.colorTheme
+    colorTheme: settings.colorTheme,
+    targetEnvironment,
+    availableEnvironments: normalizeAvailableEnvironments(availableEnvironments),
+    isRemoteEnvironment: isRemoteTargetEnvironment(targetEnvironment)
+  }
+}
+
+type EnvironmentListResult = {
+  environments?: Array<{
+    id?: unknown
+    name?: unknown
+    hostPlatform?: unknown
+  }>
+}
+
+function buildRemoteUnsupportedBadge(pipelineKey: string): PipelineTokenBadgeSummary {
+  return {
+    pipelineKey,
+    tone: 'unavailable',
+    llmCalls: 0,
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    peakContextTokens: 0,
+    over200kCalls: 0,
+    cacheHitRate: null,
+    spikeCount: 0,
+    isEstimated: false,
+    alerts: [],
+    remoteUnsupported: true
   }
 }
 
@@ -647,8 +698,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   let cachedPluginKey: string | null = null
 
   let replyEpoch = 0
+  let envEpoch = 0
   const repliedEpochByUid = new Map<string, number>()
   let latestRepliedSnapshots: RepliedSnapshotsMap | null = null
+  let availableEnvironments: OrcaEnvironmentOption[] = []
   let stateMutexChain: Promise<void> = Promise.resolve()
 
   const withStateLock = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -668,9 +721,52 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   let currentSettings: PluginSettingsValues = {
     pollIntervalSeconds: DEFAULT_POLL_INTERVAL_SECONDS,
     notificationsEnabled: DEFAULT_NOTIFICATIONS_ENABLED,
-    colorTheme: DEFAULT_COLOR_THEME
+    colorTheme: DEFAULT_COLOR_THEME,
+    targetEnvironment: DEFAULT_TARGET_ENVIRONMENT
   }
-  let currentSnapshot: InboxSnapshot = makeDefaultSnapshot(currentSettings)
+  let currentSnapshot: InboxSnapshot = makeDefaultSnapshot(currentSettings, availableEnvironments)
+
+  const storageKeyFor = (baseKey: string, targetEnv?: string): string =>
+    buildEnvStorageKey(baseKey, targetEnv ?? currentSettings.targetEnvironment)
+
+  const runTargetOrcaJson = <T>(
+    args: readonly string[],
+    options: Omit<CliExecOptions, 'scope'>
+  ): Promise<CliEnvelope<T>> =>
+    runOrcaJson<T>(cliRunner, args, {
+      ...options,
+      scope: 'target',
+      environment: options.environment ?? currentSettings.targetEnvironment
+    })
+
+  const runLocalOrcaJson = <T>(
+    args: readonly string[],
+    options: Omit<CliExecOptions, 'environment' | 'scope'>
+  ): Promise<CliEnvelope<T>> =>
+    runOrcaJson<T>(cliRunner, args, {
+      ...options,
+      scope: 'local'
+    })
+
+  const discoverEnvironments = async (
+    signal: AbortSignal,
+    timeoutMs: number = pollCliTimeoutMs
+  ): Promise<OrcaEnvironmentOption[]> => {
+    try {
+      const env = await runLocalOrcaJson<EnvironmentListResult>(
+        ['environment', 'list', '--json'],
+        { timeoutMs, signal }
+      )
+      if (!env.ok || !env.result) {
+        return availableEnvironments
+      }
+      const next = normalizeAvailableEnvironments(env.result.environments)
+      availableEnvironments = next
+      return next
+    } catch {
+      return availableEnvironments
+    }
+  }
 
   const showCache = new Map<string, RawItemShowResult>()
   const avatarMemoryCache = new Map<
@@ -759,8 +855,11 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
   }
 
-  const invalidateShowCacheForUid = (uid: string): void => {
-    const prefix = `${uid}:`
+  const invalidateShowCacheForUid = (
+    uid: string,
+    targetEnv: string = currentSettings.targetEnvironment
+  ): void => {
+    const prefix = `${targetEnv}:${uid}:`
     for (const key of Array.from(showCache.keys())) {
       if (key.startsWith(prefix)) {
         showCache.delete(key)
@@ -834,17 +933,134 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
   }
 
-  const loadSettings = async (): Promise<PluginSettingsValues> => {
+  const readSettings = async (): Promise<PluginSettingsValues> => {
     try {
       const raw = await orca.settings.get()
-      currentSettings = parseSettings(raw)
+      return parseSettings(raw)
     } catch (err) {
       if (isHostError(err) && isPermissionErrorCode(err.code)) {
         throw err
       }
       orca.log(`needs-you-inbox: settings.get failed (${shortErrorForLog(err)})`)
+      return currentSettings
     }
-    return currentSettings
+  }
+
+  const applyEnvironmentSwitchLocked = async (
+    nextSettings: PluginSettingsValues,
+    opts?: { preserveInFlightPoll?: boolean }
+  ): Promise<InboxSnapshot> => {
+    if (disposed) {
+      return currentSnapshot
+    }
+    if (!opts?.preserveInFlightPoll) {
+      clearPollTimer()
+      if (activePollController) {
+        activePollController.abort()
+        activePollController = null
+      }
+      inFlightPoll = null
+    }
+    currentSettings = nextSettings
+    showCache.clear()
+    pipelineTargetsByKey.clear()
+    diagnosedDetailByKey.clear()
+    latestRepliedSnapshots = null
+    repliedEpochByUid.clear()
+    latestHomeChatIds = new Set<string>()
+    latestWorktreePathById = new Map<string, string>()
+    latestCompletedReadWatermarks = null
+    prevBotUnreadByBotId = new Map<string, boolean>()
+
+    const cached = parseStoredSnapshot(
+      await safeStorageGet(storageKeyFor(STORAGE_KEY_CACHED, nextSettings.targetEnvironment)),
+      nextSettings
+    )
+    currentSnapshot = cached
+      ? ensureSafeInboxSnapshot(
+          {
+            ...cached,
+            pollIntervalSeconds: nextSettings.pollIntervalSeconds,
+            notificationsEnabled: nextSettings.notificationsEnabled,
+            colorTheme: nextSettings.colorTheme,
+            targetEnvironment: nextSettings.targetEnvironment,
+            availableEnvironments,
+            isRemoteEnvironment: isRemoteTargetEnvironment(nextSettings.targetEnvironment)
+          },
+          nextSettings
+        )
+      : makeDefaultSnapshot(nextSettings, availableEnvironments)
+    await safeUpdateStatusBar(currentSnapshot)
+    safePostSnapshot(currentSnapshot)
+    return currentSnapshot
+  }
+
+  const switchActiveEnvironmentState = async (
+    nextSettings: PluginSettingsValues
+  ): Promise<InboxSnapshot> => {
+    // Advance epoch and cancel in-flight poll immediately so any concurrent stale readSettings()
+    // or in-flight poll is invalidated before acquiring stateMutexChain.
+    envEpoch += 1
+    clearPollTimer()
+    if (activePollController) {
+      activePollController.abort()
+      activePollController = null
+    }
+    inFlightPoll = null
+
+    return withStateLock(async () => {
+      return applyEnvironmentSwitchLocked(nextSettings, { preserveInFlightPoll: false })
+    })
+  }
+
+  const syncSettingsFromHost = async (opts?: {
+    preserveInFlightPoll?: boolean
+  }): Promise<{
+    settings: PluginSettingsValues
+    environmentChanged: boolean
+    stale: boolean
+  }> => {
+    const readEpoch = envEpoch
+    const nextSettings = await readSettings()
+    return withStateLock(async () => {
+      if (disposed || readEpoch !== envEpoch) {
+        return { settings: currentSettings, environmentChanged: false, stale: true }
+      }
+      if (nextSettings.targetEnvironment !== currentSettings.targetEnvironment) {
+        envEpoch += 1
+        await applyEnvironmentSwitchLocked(nextSettings, {
+          preserveInFlightPoll: opts?.preserveInFlightPoll === true
+        })
+        return { settings: currentSettings, environmentChanged: true, stale: false }
+      }
+      const settingsChanged =
+        nextSettings.pollIntervalSeconds !== currentSettings.pollIntervalSeconds ||
+        nextSettings.notificationsEnabled !== currentSettings.notificationsEnabled ||
+        nextSettings.colorTheme !== currentSettings.colorTheme
+      if (settingsChanged) {
+        currentSettings = {
+          ...currentSettings,
+          pollIntervalSeconds: nextSettings.pollIntervalSeconds,
+          notificationsEnabled: nextSettings.notificationsEnabled,
+          colorTheme: nextSettings.colorTheme
+        }
+        currentSnapshot = ensureSafeInboxSnapshot(
+          {
+            ...currentSnapshot,
+            pollIntervalSeconds: currentSettings.pollIntervalSeconds,
+            notificationsEnabled: currentSettings.notificationsEnabled,
+            colorTheme: currentSettings.colorTheme
+          },
+          currentSettings
+        )
+        await safeStorageSet(
+          storageKeyFor(STORAGE_KEY_CACHED, currentSettings.targetEnvironment),
+          truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
+        )
+        safePostSnapshot(currentSnapshot)
+      }
+      return { settings: currentSettings, environmentChanged: false, stale: false }
+    })
   }
 
   const initializeState = async (): Promise<void> => {
@@ -853,24 +1069,30 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
     initPromise = (async () => {
       try {
-        await loadSettings()
+        currentSettings = await readSettings()
         const cached = parseStoredSnapshot(
-          await safeStorageGet(STORAGE_KEY_CACHED),
+          await safeStorageGet(storageKeyFor(STORAGE_KEY_CACHED, currentSettings.targetEnvironment)),
           currentSettings
         )
         if (cached) {
-          currentSnapshot = {
-            ...cached,
-            pollIntervalSeconds: currentSettings.pollIntervalSeconds,
-            notificationsEnabled: currentSettings.notificationsEnabled,
-            colorTheme: currentSettings.colorTheme
-          }
+          currentSnapshot = ensureSafeInboxSnapshot(
+            {
+              ...cached,
+              pollIntervalSeconds: currentSettings.pollIntervalSeconds,
+              notificationsEnabled: currentSettings.notificationsEnabled,
+              colorTheme: currentSettings.colorTheme,
+              targetEnvironment: currentSettings.targetEnvironment,
+              availableEnvironments,
+              isRemoteEnvironment: isRemoteTargetEnvironment(currentSettings.targetEnvironment)
+            },
+            currentSettings
+          )
         } else {
-          currentSnapshot = makeDefaultSnapshot(currentSettings)
+          currentSnapshot = makeDefaultSnapshot(currentSettings, availableEnvironments)
         }
       } catch (err) {
         currentSnapshot = {
-          ...makeDefaultSnapshot(currentSettings),
+          ...makeDefaultSnapshot(currentSettings, availableEnvironments),
           pollError: toUserErrorMessage(err)
         }
       }
@@ -886,6 +1108,15 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
   }
 
+  const triggerBackgroundPoll = (): void => {
+    if (disposed || isCheckMode) {
+      return
+    }
+    void pollOnce().catch((err) => {
+      orca.log(`needs-you-inbox: background poll error (${shortErrorForLog(err)})`)
+    })
+  }
+
   const scheduleNextPoll = (): void => {
     clearPollTimer()
     if (disposed || isCheckMode) {
@@ -895,7 +1126,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     pollTimer = setTimeout(() => {
       pollTimer = null
       if (!disposed) {
-        void pollOnce()
+        triggerBackgroundPoll()
       }
     }, delayMs)
   }
@@ -904,7 +1135,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     bot: RawBotSummary,
     signal: AbortSignal,
     getRemainingTimeout: () => number | null,
-    getEffectiveBudgetMs: () => number
+    getEffectiveBudgetMs: () => number,
+    targetEnv: string = currentSettings.targetEnvironment
   ): Promise<{ needsYou: RawBotItem[]; active: RawBotItem[]; closed: RawBotItem[] }> => {
     const needsYou: RawBotItem[] = []
     const active: RawBotItem[] = []
@@ -934,9 +1166,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       }
       args.push('--json')
 
-      const env = await runOrcaJson<BotItemListResult>(cliRunner, args, {
+      const env = await runTargetOrcaJson<BotItemListResult>(args, {
         timeoutMs,
-        signal
+        signal,
+        environment: targetEnv
       })
       if (!env.ok) {
         throw new InboxRpcError('action_failed', env.error.message || env.error.code || 'item list failed')
@@ -993,7 +1226,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     bot: RawBotSummary,
     signal: AbortSignal,
     getRemainingTimeout: () => number | null,
-    checkBudgetExceeded: () => boolean
+    checkBudgetExceeded: () => boolean,
+    targetEnv: string = currentSettings.targetEnvironment
   ): Promise<{ chats: RawBotChat[] | null; warning: string | null }> => {
     if (disposed || lifecycleController.signal.aborted || checkBudgetExceeded()) {
       return { chats: null, warning: null }
@@ -1003,10 +1237,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       return { chats: null, warning: null }
     }
     try {
-      const env = await runOrcaJson<BotChatsResult>(
-        cliRunner,
+      const env = await runTargetOrcaJson<BotChatsResult>(
         ['bot', 'chats', '--bot', bot.id, '--all', '--json'],
-        { timeoutMs, signal }
+        { timeoutMs, signal, environment: targetEnv }
       )
       if (!env.ok) {
         orca.log(`needs-you-inbox: bot chats ${bot.name} failed (${env.error.code ?? 'action_failed'})`)
@@ -1037,7 +1270,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   const fetchTerminalList = async (
     signal: AbortSignal,
     getRemainingTimeout: () => number | null,
-    checkBudgetExceeded: () => boolean
+    checkBudgetExceeded: () => boolean,
+    targetEnv: string = currentSettings.targetEnvironment
   ): Promise<{ terminals: RawTerminalEntry[]; warning: string | null }> => {
     if (disposed || lifecycleController.signal.aborted || checkBudgetExceeded()) {
       return { terminals: [], warning: null }
@@ -1047,10 +1281,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       return { terminals: [], warning: null }
     }
     try {
-      const env = await runOrcaJson<TerminalListResult>(
-        cliRunner,
+      const env = await runTargetOrcaJson<TerminalListResult>(
         ['terminal', 'list', '--limit', '100', '--json'],
-        { timeoutMs, signal }
+        { timeoutMs, signal, environment: targetEnv }
       )
       if (!env.ok) {
         orca.log(`needs-you-inbox: terminal list degraded (${env.error.code || 'action_failed'})`)
@@ -1082,7 +1315,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     rawItem: RawBotItem,
     signal: AbortSignal,
     getRemainingTimeout: () => number | null,
-    checkBudgetExceeded: () => boolean
+    checkBudgetExceeded: () => boolean,
+    targetEnv: string = currentSettings.targetEnvironment
   ): Promise<RawItemShowResult | null> => {
     const uid = typeof rawItem.uid === 'string' ? rawItem.uid.trim() : ''
     const number = typeof rawItem.number === 'number' ? rawItem.number : NaN
@@ -1092,7 +1326,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     const version = typeof rawItem.version === 'number' ? rawItem.version : 1
     const qEventId =
       typeof rawItem.question?.eventId === 'string' ? rawItem.question.eventId.trim() : ''
-    const cacheKey = `${uid}:${qEventId || `v${version}`}`
+    const cacheKey = `${targetEnv}:${uid}:${qEventId || `v${version}`}`
 
     const cached = showCache.get(cacheKey)
     if (cached) {
@@ -1105,10 +1339,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
 
     try {
-      const env = await runOrcaJson<RawItemShowResult>(
-        cliRunner,
+      const env = await runTargetOrcaJson<RawItemShowResult>(
         ['bot', 'item', 'show', String(number), '--json'],
-        { timeoutMs, signal }
+        { timeoutMs, signal, environment: targetEnv }
       )
       if (env.ok && env.result) {
         setShowCache(cacheKey, env.result)
@@ -1131,6 +1364,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     if (disposed || lifecycleController.signal.aborted || isCheckMode) {
       return currentSnapshot
     }
+
+    let pollEnvEpoch = envEpoch
+    let pollTargetEnv = currentSettings.targetEnvironment
+    let isRemotePoll = isRemoteTargetEnvironment(pollTargetEnv)
 
     const pollStartEpoch = replyEpoch
     const pollStartMs = now()
@@ -1200,33 +1437,40 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
 
     try {
-      await loadSettings()
+      const syncRes = await syncSettingsFromHost({ preserveInFlightPoll: true })
+      if (disposed || lifecycleController.signal.aborted || controller.signal.aborted || syncRes.stale) {
+        return currentSnapshot
+      }
+      pollEnvEpoch = envEpoch
+      pollTargetEnv = currentSettings.targetEnvironment
+      isRemotePoll = isRemoteTargetEnvironment(pollTargetEnv)
+
       const phase1Timeout = getRemainingTimeout()
       if (phase1Timeout === null) {
-        if (disposed || lifecycleController.signal.aborted) {
+        if (disposed || lifecycleController.signal.aborted || pollEnvEpoch !== envEpoch) {
           return currentSnapshot
         }
         throw new InboxRpcError('timeout', `轮询总耗时超过 ${effectivePollBudgetMs}ms 预算。`)
       }
 
       const [botListSettled, inboxMsgsSettled, worktreePsSettled] = await Promise.allSettled([
-        runOrcaJson<BotListResult>(cliRunner, ['bot', 'list', '--json'], {
+        runTargetOrcaJson<BotListResult>(['bot', 'list', '--json'], {
           timeoutMs: phase1Timeout,
-          signal
+          signal,
+          environment: pollTargetEnv
         }),
-        runOrcaJson<OrchestrationInboxResult>(
-          cliRunner,
+        runTargetOrcaJson<OrchestrationInboxResult>(
           ['orchestration', 'inbox', '--limit', '100', '--full', '--json'],
-          { timeoutMs: phase1Timeout, signal }
+          { timeoutMs: phase1Timeout, signal, environment: pollTargetEnv }
         ),
-        runOrcaJson<WorktreePsResult>(
-          cliRunner,
+        runTargetOrcaJson<WorktreePsResult>(
           ['worktree', 'ps', '--since', '7d', '--limit', '100', '--json'],
-          { timeoutMs: phase1Timeout, signal }
-        )
+          { timeoutMs: phase1Timeout, signal, environment: pollTargetEnv }
+        ),
+        discoverEnvironments(signal, phase1Timeout)
       ])
 
-      if (disposed || lifecycleController.signal.aborted) {
+      if (disposed || lifecycleController.signal.aborted || pollEnvEpoch !== envEpoch) {
         return currentSnapshot
       }
 
@@ -1243,7 +1487,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
       const bots = (botListEnv.result?.bots ?? []).filter(
         (b): b is RawBotSummary =>
-          Boolean(b && typeof b.id === 'string' && typeof b.name === 'string')
+          Boolean(b && typeof b.id === 'string' && typeof b.name === 'string') &&
+          !isRemoteShadowBot(b)
       )
 
       if (!hasPinnedPollBudget) {
@@ -1317,7 +1562,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             bot,
             signal,
             getRemainingTimeout,
-            () => effectivePollBudgetMs
+            () => effectivePollBudgetMs,
+            pollTargetEnv
           )
           if (disposed || lifecycleController.signal.aborted) {
             return
@@ -1361,7 +1607,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             rawItem,
             signal,
             getRemainingTimeout,
-            checkBudgetExceeded
+            checkBudgetExceeded,
+            pollTargetEnv
           )
           if (disposed || lifecycleController.signal.aborted) {
             return null
@@ -1466,7 +1713,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       }
 
       let recentCompletedDispatches: RawCompletedDispatchRecord[] = []
-      if (tokenDiagnosticsEnabled) {
+      if (tokenDiagnosticsEnabled && !isRemotePoll) {
         try {
           recentCompletedDispatches = await tokenEngine.readRecentCompletedDispatches({
             nowMs: pollReferenceNow,
@@ -1687,7 +1934,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
                   bot,
                   signal,
                   getRemainingTimeout,
-                  checkBudgetExceeded
+                  checkBudgetExceeded,
+                  pollTargetEnv
                 )
                 if (chats !== null) {
                   chatsByBotId.set(bot.id, chats)
@@ -1700,8 +1948,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           preliminaryPods.length > 0
             ? (async () => {
                 const [{ terminals, warning }, structuredTerminals] = await Promise.all([
-                  fetchTerminalList(signal, getRemainingTimeout, checkBudgetExceeded),
-                  tokenDiagnosticsEnabled
+                  fetchTerminalList(signal, getRemainingTimeout, checkBudgetExceeded, pollTargetEnv),
+                  tokenDiagnosticsEnabled && !isRemotePoll
                     ? tokenEngine.readActiveWorkerTerminals().catch(() => [])
                     : Promise.resolve([])
                 ])
@@ -1776,7 +2024,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
 
         const storedReplied = parseStoredRecord<RepliedSnapshotsMap[string]>(
-          await safeStorageGet(STORAGE_KEY_REPLIED)
+          await safeStorageGet(storageKeyFor(STORAGE_KEY_REPLIED, pollTargetEnv))
         )
         const { visibleItems, nextReplied, changed: repliedChanged } = reconcileRepliedSnapshots(
           candidateItems,
@@ -1784,6 +2032,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           nowMs,
           { preserveMissing }
         )
+        if (pollEnvEpoch !== envEpoch) {
+          return visibleItems
+        }
         latestRepliedSnapshots = nextReplied
         for (const uid of Array.from(repliedEpochByUid.keys())) {
           if (!(uid in nextReplied)) {
@@ -1791,15 +2042,18 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           }
         }
         if (repliedChanged) {
-          await safeStorageSet(STORAGE_KEY_REPLIED, nextReplied as unknown as JsonValue)
+          await safeStorageSet(
+            storageKeyFor(STORAGE_KEY_REPLIED, pollTargetEnv),
+            nextReplied as unknown as JsonValue
+          )
         }
         epochAfterInitialReconcile = replyEpoch
         return visibleItems
       })
 
-      if (!allBotsFailed && !disposed && !lifecycleController.signal.aborted) {
+      if (!allBotsFailed && !disposed && !lifecycleController.signal.aborted && pollEnvEpoch === envEpoch) {
         const storedNotified = parseStoredRecord<number>(
-          await safeStorageGet(STORAGE_KEY_NOTIFIED)
+          await safeStorageGet(storageKeyFor(STORAGE_KEY_NOTIFIED, pollTargetEnv))
         ) as NotifiedKeysMap
         if (replyEpoch !== epochAfterInitialReconcile && latestRepliedSnapshots) {
           reconciledItems = reconcileRepliedSnapshots(
@@ -1815,11 +2069,17 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           currentSettings.notificationsEnabled,
           nowMs
         )
+        if (pollEnvEpoch !== envEpoch) {
+          return currentSnapshot
+        }
         if (notifiedChanged) {
-          await safeStorageSet(STORAGE_KEY_NOTIFIED, nextNotified as unknown as JsonValue)
+          await safeStorageSet(
+            storageKeyFor(STORAGE_KEY_NOTIFIED, pollTargetEnv),
+            nextNotified as unknown as JsonValue
+          )
         }
         for (const item of toNotify) {
-          if (disposed || lifecycleController.signal.aborted) {
+          if (disposed || lifecycleController.signal.aborted || pollEnvEpoch !== envEpoch) {
             break
           }
           if (replyEpoch !== epochAfterInitialReconcile && latestRepliedSnapshots) {
@@ -1834,9 +2094,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             }
           }
           const summary = item.title
+          const envPrefix = isRemotePoll
+            ? `[${resolveTargetEnvironmentDisplayName(pollTargetEnv, availableEnvironments)}] `
+            : ''
           try {
             await orca.host.call('notifications.show', {
-              title: `[${item.botName}] 需要你确认 · #${item.number}`,
+              title: `${envPrefix}[${item.botName}] 需要你确认 · #${item.number}`,
               body: summary
             })
           } catch (err) {
@@ -1846,7 +2109,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       }
 
       return await withStateLock(async () => {
-        if (disposed || lifecycleController.signal.aborted) {
+        if (disposed || lifecycleController.signal.aborted || pollEnvEpoch !== envEpoch) {
           return currentSnapshot
         }
         let finalItems = reconciledItems
@@ -1854,7 +2117,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           const latestReplied =
             latestRepliedSnapshots ??
             parseStoredRecord<RepliedSnapshotsMap[string]>(
-              await safeStorageGet(STORAGE_KEY_REPLIED)
+              await safeStorageGet(storageKeyFor(STORAGE_KEY_REPLIED, pollTargetEnv))
             )
           finalItems = reconcileRepliedSnapshots(finalItems, latestReplied, now(), {
             preserveMissing: true
@@ -1868,7 +2131,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           taskKey: string | null
         }> = []
         let dbChatTriggerOrigins = new Map<string, ChatTriggerOrigin>()
-        if (!allBotsFailed && tokenDiagnosticsEnabled) {
+        if (!allBotsFailed && tokenDiagnosticsEnabled && !isRemotePoll) {
           try {
             const candidateChatIds = new Set<string>(trackedChatIds)
             for (const it of finalItems) {
@@ -2111,7 +2374,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
         const storedCompletedWatermarks =
           latestCompletedReadWatermarks ??
-          parseCompletedReadWatermarks(await safeStorageGet(STORAGE_KEY_COMPLETED_READ))
+          parseCompletedReadWatermarks(
+            await safeStorageGet(storageKeyFor(STORAGE_KEY_COMPLETED_READ, pollTargetEnv))
+          )
         const botUnreadNow = worktreePsSucceeded
           ? extractBotUnreadSignals(rawWorktrees, bots)
           : new Map<string, boolean>()
@@ -2128,7 +2393,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
         if (completedReadReconciled.watermarksChanged) {
           await safeStorageSet(
-            STORAGE_KEY_COMPLETED_READ,
+            storageKeyFor(STORAGE_KEY_COMPLETED_READ, pollTargetEnv),
             completedReadReconciled.watermarks as unknown as JsonValue
           )
         }
@@ -2141,14 +2406,35 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           unreadCompletedCount: completedReadReconciled.unreadCompletedCount,
           lastSyncedAt: allBotsFailed ? currentSnapshot.lastSyncedAt : nowMs,
           pollError,
+          pollErrorKind: pollError === null ? null : allBotsFailed ? 'offline' : 'partial',
           partialWarnings,
           pollIntervalSeconds: currentSettings.pollIntervalSeconds,
           notificationsEnabled: currentSettings.notificationsEnabled,
-          colorTheme: currentSettings.colorTheme
+          colorTheme: currentSettings.colorTheme,
+          targetEnvironment: pollTargetEnv,
+          availableEnvironments,
+          isRemoteEnvironment: isRemotePoll
         }
 
         // Phase 2b: Lightweight Token Health Badge aggregation (mtime+size cached, 1500ms soft budget, never blocks snapshot)
-        if (tokenDiagnosticsEnabled) try {
+        if (isRemotePoll) {
+          nextSnapshot.items = nextSnapshot.items.map((item) => {
+            const pKey = item.pipelineKey ?? `needs:${item.uid}`
+            return { ...item, tokenBadge: buildRemoteUnsupportedBadge(pKey) }
+          })
+          nextSnapshot.activePipelines = nextSnapshot.activePipelines.map((pipe) => ({
+            ...pipe,
+            tokenBadge: buildRemoteUnsupportedBadge(pipe.pipelineKey)
+          }))
+          nextSnapshot.waitingPipelines = (nextSnapshot.waitingPipelines ?? []).map((pipe) => ({
+            ...pipe,
+            tokenBadge: buildRemoteUnsupportedBadge(pipe.pipelineKey)
+          }))
+          nextSnapshot.completedPipelines = (nextSnapshot.completedPipelines ?? []).map((pipe) => ({
+            ...pipe,
+            tokenBadge: buildRemoteUnsupportedBadge(pipe.pipelineKey)
+          }))
+        } else if (tokenDiagnosticsEnabled) try {
           const homeChatIds = new Set<string>()
           for (const pair of [...botRawPairs, ...botActivePairs, ...botClosedPairs]) {
             if (pair.rawItem.chat?.kind === 'home' && typeof pair.rawItem.chat.id === 'string') {
@@ -2260,13 +2546,16 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           }
 
           const storedTokenCache = parseStoredRecord<TokenSummaryCacheEntry>(
-            await safeStorageGet(STORAGE_KEY_TOKEN_CACHE)
+            await safeStorageGet(storageKeyFor(STORAGE_KEY_TOKEN_CACHE, pollTargetEnv))
           )
           const { badgesByPipelineKey, nextPersistedCache, cacheChanged } =
             await tokenEngine.collectPipelineBadges(targets, storedTokenCache, signal)
 
           if (cacheChanged) {
-            await safeStorageSet(STORAGE_KEY_TOKEN_CACHE, nextPersistedCache as unknown as JsonValue)
+            await safeStorageSet(
+              storageKeyFor(STORAGE_KEY_TOKEN_CACHE, pollTargetEnv),
+              nextPersistedCache as unknown as JsonValue
+            )
           }
 
           nextSnapshot.items = nextSnapshot.items.map((item) => {
@@ -2321,10 +2610,13 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           orca.log(`needs-you-inbox: token badge aggregation skipped (${shortErrorForLog(tokErr)})`)
         }
 
+        if (pollEnvEpoch !== envEpoch) {
+          return currentSnapshot
+        }
         const safeNextSnapshot = ensureSafeInboxSnapshot(nextSnapshot, currentSettings)
         currentSnapshot = safeNextSnapshot
         await safeStorageSet(
-          STORAGE_KEY_CACHED,
+          storageKeyFor(STORAGE_KEY_CACHED, pollTargetEnv),
           truncateSnapshotForCache(safeNextSnapshot) as unknown as JsonValue
         )
         await safeUpdateStatusBar(safeNextSnapshot)
@@ -2332,7 +2624,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         return safeNextSnapshot
       })
     } catch (err) {
-      if (disposed || lifecycleController.signal.aborted) {
+      if (disposed || lifecycleController.signal.aborted || pollEnvEpoch !== envEpoch) {
         return currentSnapshot
       }
       checkBudgetExceeded()
@@ -2345,7 +2637,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           : rawErrMsg
 
       return await withStateLock(async () => {
-        if (disposed || lifecycleController.signal.aborted) {
+        if (disposed || lifecycleController.signal.aborted || pollEnvEpoch !== envEpoch) {
           return currentSnapshot
         }
         let preservedItems = currentSnapshot.items
@@ -2361,15 +2653,19 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           ...currentSnapshot,
           items: preservedItems,
           pollError: errMsg,
+          pollErrorKind: 'offline',
           pollIntervalSeconds: currentSettings.pollIntervalSeconds,
           notificationsEnabled: currentSettings.notificationsEnabled,
-          colorTheme: currentSettings.colorTheme
+          colorTheme: currentSettings.colorTheme,
+          targetEnvironment: pollTargetEnv,
+          availableEnvironments,
+          isRemoteEnvironment: isRemoteTargetEnvironment(pollTargetEnv)
         }
         const safeErrSnapshot = ensureSafeInboxSnapshot(nextSnapshot, currentSettings)
         currentSnapshot = safeErrSnapshot
         try {
           await safeStorageSet(
-            STORAGE_KEY_CACHED,
+            storageKeyFor(STORAGE_KEY_CACHED, pollTargetEnv),
             truncateSnapshotForCache(safeErrSnapshot) as unknown as JsonValue
           )
         } catch {
@@ -2395,11 +2691,15 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     if (inFlightPoll) {
       return inFlightPoll
     }
-    inFlightPoll = runPoll().finally(() => {
-      inFlightPoll = null
-      scheduleNextPoll()
+    let thisPoll!: Promise<InboxSnapshot>
+    thisPoll = runPoll().finally(() => {
+      if (inFlightPoll === thisPoll) {
+        inFlightPoll = null
+        scheduleNextPoll()
+      }
     })
-    return inFlightPoll
+    inFlightPoll = thisPoll
+    return thisPoll
   }
 
   const submitReply = (input: SubmitReplyInput, signal: AbortSignal): Promise<SubmitReplyResult> => {
@@ -2450,11 +2750,13 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
     const commitAcceptedReply = async (
       ackedVersion: number,
-      ackedAskEventId: string
+      ackedAskEventId: string,
+      targetEnv: string,
+      expectedEpoch: number
     ): Promise<InboxSnapshot> => {
       return withStateLock(async () => {
         const storedReplied = parseStoredRecord<RepliedSnapshotsMap[string]>(
-          await safeStorageGet(STORAGE_KEY_REPLIED)
+          await safeStorageGet(storageKeyFor(STORAGE_KEY_REPLIED, targetEnv))
         )
         const nextReplied = capRepliedSnapshots({
           ...storedReplied,
@@ -2465,10 +2767,38 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             summary
           }
         })
+        await safeStorageSet(
+          storageKeyFor(STORAGE_KEY_REPLIED, targetEnv),
+          nextReplied as unknown as JsonValue
+        )
+
+        const isStillActiveEnv =
+          expectedEpoch === envEpoch && currentSettings.targetEnvironment === targetEnv
+        if (!isStillActiveEnv) {
+          // Persist optimistic removal into the original environment's cache without touching the new active environment.
+          const targetCached = parseStoredSnapshot(
+            await safeStorageGet(storageKeyFor(STORAGE_KEY_CACHED, targetEnv)),
+            { ...currentSettings, targetEnvironment: targetEnv }
+          )
+          if (targetCached) {
+            const updatedTargetCached = ensureSafeInboxSnapshot(
+              {
+                ...targetCached,
+                items: targetCached.items.filter((item) => item.uid !== uid)
+              },
+              { ...currentSettings, targetEnvironment: targetEnv }
+            )
+            await safeStorageSet(
+              storageKeyFor(STORAGE_KEY_CACHED, targetEnv),
+              truncateSnapshotForCache(updatedTargetCached) as unknown as JsonValue
+            )
+          }
+          return currentSnapshot
+        }
+
         replyEpoch++
         repliedEpochByUid.set(uid, replyEpoch)
         latestRepliedSnapshots = nextReplied
-        await safeStorageSet(STORAGE_KEY_REPLIED, nextReplied as unknown as JsonValue)
 
         const updatedSnapshot = ensureSafeInboxSnapshot(
           {
@@ -2479,7 +2809,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         )
         currentSnapshot = updatedSnapshot
         await safeStorageSet(
-          STORAGE_KEY_CACHED,
+          storageKeyFor(STORAGE_KEY_CACHED, targetEnv),
           truncateSnapshotForCache(updatedSnapshot) as unknown as JsonValue
         )
         await safeUpdateStatusBar(updatedSnapshot)
@@ -2490,17 +2820,23 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
     const executeSubmit = async (): Promise<SubmitReplyResult> => {
       await initializeState()
+      const submitTargetEnv = currentSettings.targetEnvironment
+      const submitEnvEpoch = envEpoch
+      const triggerPollIfSameEnv = (): void => {
+        if (submitEnvEpoch === envEpoch && currentSettings.targetEnvironment === submitTargetEnv) {
+          triggerBackgroundPoll()
+        }
+      }
 
       // Step 1: Optimistic lock check via live `orca bot item show`.
-      const showEnv = await runOrcaJson<RawItemShowResult>(
-        cliRunner,
+      const showEnv = await runTargetOrcaJson<RawItemShowResult>(
         ['bot', 'item', 'show', String(input.itemNumber), '--json'],
-        { timeoutMs: pollCliTimeoutMs, signal }
+        { timeoutMs: pollCliTimeoutMs, signal, environment: submitTargetEnv }
       )
       if (!showEnv.ok || !showEnv.result?.item) {
         const code = showEnv.ok ? 'action_failed' : showEnv.error.code || 'action_failed'
         if (code === 'not_found') {
-          void pollOnce()
+          triggerPollIfSameEnv()
           throw new InboxRpcError('conflict', '该事项已不存在或已被移除，已刷新收件箱。')
         }
         throw new InboxRpcError('unavailable', '无法确认事项最新状态，草稿已保留，请稍后重试。')
@@ -2511,7 +2847,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         orca.log(
           `needs-you-inbox: submitReply #${input.itemNumber} status conflict (${String(liveItem.status)})`
         )
-        void pollOnce()
+        triggerPollIfSameEnv()
         throw new InboxRpcError(
           'conflict',
           `该事项已在其他会话中处理或关闭（当前状态：${String(liveItem.status)}），请查看最新状态。`
@@ -2525,7 +2861,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         orca.log(
           `needs-you-inbox: submitReply #${input.itemNumber} version conflict (expected v${input.expectedVersion}, live v${liveVersion})`
         )
-        void pollOnce()
+        triggerPollIfSameEnv()
         throw new InboxRpcError(
           'conflict',
           '该事项已更新为新一轮提问，请查看最新问题后再批复。'
@@ -2565,9 +2901,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
       const attemptSendOnce = async (): Promise<SendAttemptOutcome> => {
         try {
-          const env = await runOrcaJson<unknown>(cliRunner, freshSendArgs, {
+          const env = await runTargetOrcaJson<unknown>(freshSendArgs, {
             timeoutMs: SEND_CLI_TIMEOUT_MS,
-            signal
+            signal,
+            environment: submitTargetEnv
           })
           if (env.ok) {
             return { status: 'accepted' }
@@ -2579,8 +2916,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             const replayId = extractReplayRequestId(env)
             if (replayId) {
               try {
-                const replayEnv = await runOrcaJson<unknown>(
-                  cliRunner,
+                const replayEnv = await runTargetOrcaJson<unknown>(
                   [
                     'agent',
                     'send',
@@ -2590,7 +2926,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
                     replayId,
                     '--json'
                   ],
-                  { timeoutMs: SEND_CLI_TIMEOUT_MS, signal }
+                  { timeoutMs: SEND_CLI_TIMEOUT_MS, signal, environment: submitTargetEnv }
                 )
                 if (replayEnv.ok) {
                   return { status: 'accepted' }
@@ -2636,10 +2972,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
       if (outcome.status === 'agent_unknown') {
         orca.log(`needs-you-inbox: agent_unknown for #${input.itemNumber}, reopening chat`)
-        const openEnv = await runOrcaJson<unknown>(
-          cliRunner,
+        const openEnv = await runTargetOrcaJson<unknown>(
           ['bot', 'chats', 'open', normalizedChatId, '--bot', input.botId, '--json'],
-          { timeoutMs: pollCliTimeoutMs, signal }
+          { timeoutMs: pollCliTimeoutMs, signal, environment: submitTargetEnv }
         )
         if (!openEnv.ok) {
           throw new InboxRpcError(
@@ -2663,14 +2998,13 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         orca.log(
           `needs-you-inbox: submitReply #${input.itemNumber} uncertain (${outcome.reason}), reconciling live state`
         )
-        invalidateShowCacheForUid(uid)
+        invalidateShowCacheForUid(uid, submitTargetEnv)
 
         let recShowEnv: Awaited<ReturnType<typeof runOrcaJson<RawItemShowResult>>>
         try {
-          recShowEnv = await runOrcaJson<RawItemShowResult>(
-            cliRunner,
+          recShowEnv = await runTargetOrcaJson<RawItemShowResult>(
             ['bot', 'item', 'show', String(input.itemNumber), '--json'],
-            { timeoutMs: pollCliTimeoutMs, signal }
+            { timeoutMs: pollCliTimeoutMs, signal, environment: submitTargetEnv }
           )
         } catch {
           throw new InboxRpcError(
@@ -2680,9 +3014,14 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
 
         if (!recShowEnv.ok && recShowEnv.error.code === 'not_found') {
-          const updatedSnapshot = await commitAcceptedReply(liveVersion, liveAskEventId)
+          const updatedSnapshot = await commitAcceptedReply(
+            liveVersion,
+            liveAskEventId,
+            submitTargetEnv,
+            submitEnvEpoch
+          )
           rememberCompletedSubmission(submissionId)
-          void pollOnce()
+          triggerPollIfSameEnv()
           return {
             ok: true as const,
             reconciled: true,
@@ -2694,9 +3033,14 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         if (recShowEnv.ok && recShowEnv.result?.item) {
           const afterItem = recShowEnv.result.item
           if (afterItem.status !== 'needs_you') {
-            const updatedSnapshot = await commitAcceptedReply(liveVersion, liveAskEventId)
+            const updatedSnapshot = await commitAcceptedReply(
+              liveVersion,
+              liveAskEventId,
+              submitTargetEnv,
+              submitEnvEpoch
+            )
             rememberCompletedSubmission(submissionId)
-            void pollOnce()
+            triggerPollIfSameEnv()
             orca.log(
               `needs-you-inbox: submitReply #${input.itemNumber} reconciled as applied (status=${String(afterItem.status)})`
             )
@@ -2732,9 +3076,14 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
           if (itemUpdated) {
             if (afterAskEventId === liveAskEventId) {
-              const updatedSnapshot = await commitAcceptedReply(afterVersion, afterAskEventId)
+              const updatedSnapshot = await commitAcceptedReply(
+                afterVersion,
+                afterAskEventId,
+                submitTargetEnv,
+                submitEnvEpoch
+              )
               rememberCompletedSubmission(submissionId)
-              void pollOnce()
+              triggerPollIfSameEnv()
               orca.log(
                 `needs-you-inbox: submitReply #${input.itemNumber} reconciled as applied (v${afterVersion})`
               )
@@ -2746,7 +3095,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               }
             }
 
-            const refreshed = await pollOnce()
+            const refreshed =
+              submitEnvEpoch === envEpoch && currentSettings.targetEnvironment === submitTargetEnv
+                ? await pollOnce()
+                : currentSnapshot
             rememberCompletedSubmission(submissionId)
             return {
               ok: true as const,
@@ -2758,19 +3110,18 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
           // Item has not mutated yet (Bot turn may still be running): check chat transcript best-effort.
           const storedReplied = parseStoredRecord<RepliedSnapshotsMap[string]>(
-            await safeStorageGet(STORAGE_KEY_REPLIED)
+            await safeStorageGet(storageKeyFor(STORAGE_KEY_REPLIED, submitTargetEnv))
           )
           const priorSameReply =
             storedReplied[uid]?.version === liveVersion &&
             storedReplied[uid]?.summary === summary
           if (!priorSameReply) {
             try {
-              const readEnv = await runOrcaJson<{
+              const readEnv = await runTargetOrcaJson<{
                 entries?: Array<{ kind?: unknown; role?: unknown; text?: unknown }>
               }>(
-                cliRunner,
                 ['agent', 'read', sessionTarget, '--limit', '20', '--json'],
-                { timeoutMs: pollCliTimeoutMs, signal }
+                { timeoutMs: pollCliTimeoutMs, signal, environment: submitTargetEnv }
               )
               const deliveredToChat =
                 readEnv.ok &&
@@ -2782,7 +3133,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
                     entry?.text === message
                 )
               if (deliveredToChat) {
-                const updatedSnapshot = await commitAcceptedReply(liveVersion, liveAskEventId)
+                const updatedSnapshot = await commitAcceptedReply(
+                  liveVersion,
+                  liveAskEventId,
+                  submitTargetEnv,
+                  submitEnvEpoch
+                )
                 rememberCompletedSubmission(submissionId)
                 orca.log(
                   `needs-you-inbox: submitReply #${input.itemNumber} reconciled via chat transcript`
@@ -2819,7 +3175,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       }
 
       // Step 3: Serialized optimistic removal & Pending-Ack snapshot persistence.
-      const nextSnapshot = await commitAcceptedReply(liveVersion, liveAskEventId)
+      const nextSnapshot = await commitAcceptedReply(
+        liveVersion,
+        liveAskEventId,
+        submitTargetEnv,
+        submitEnvEpoch
+      )
       rememberCompletedSubmission(submissionId)
       orca.log(`needs-you-inbox: submitReply #${input.itemNumber} (v${liveVersion}) accepted`)
       return { ok: true as const, snapshot: nextSnapshot }
@@ -2843,8 +3204,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         '该节点暂无可跳转的具体子会话记录，无法精准打开。'
       )
     }
-    const env = await runOrcaJson<unknown>(
-      cliRunner,
+    const env = await runTargetOrcaJson<{ focused?: boolean; focus?: { navigated?: boolean } }>(
       ['bot', 'chats', 'open', cleanChatId, '--bot', cleanBotId, '--focus', '--json'],
       { timeoutMs: pollCliTimeoutMs, signal }
     )
@@ -2854,7 +3214,16 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         '原具体子会话已失效或不可用，未自动切换至默认会话，请检查该 Bot 会话列表。'
       )
     }
-    return { ok: true as const }
+    const isRemote = isRemoteTargetEnvironment(currentSettings.targetEnvironment)
+    const didFocus = env.result?.focused !== false && env.result?.focus?.navigated !== false
+    if (isRemote && !didFocus) {
+      return {
+        ok: true as const,
+        focused: false,
+        notice: '已在远端环境恢复该会话，Orca 暂不支持跨机聚焦本地窗口。'
+      }
+    }
+    return { ok: true as const, ...(didFocus ? {} : { focused: false }) }
   }
 
   const focusWorker = async (
@@ -2868,8 +3237,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
     if (terminalHandle) {
       try {
-        const termEnv = await runOrcaJson<{ focus?: { navigated?: boolean } }>(
-          cliRunner,
+        const termEnv = await runTargetOrcaJson<{ focus?: { navigated?: boolean } }>(
           ['terminal', 'switch', '--terminal', terminalHandle, '--json'],
           { timeoutMs: pollCliTimeoutMs, signal }
         )
@@ -2884,8 +3252,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
 
     if (worktreeId && workspaceKind === 'worktree') {
-      const wtEnv = await runOrcaJson<unknown>(
-        cliRunner,
+      const wtEnv = await runTargetOrcaJson<unknown>(
         ['worktree', 'activate', '--worktree', worktreeId, '--json'],
         { timeoutMs: pollCliTimeoutMs, signal }
       )
@@ -2919,8 +3286,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
     try {
       if (!cachedPluginKey) {
-        const listEnv = await runOrcaJson<PluginListResult>(
-          cliRunner,
+        const listEnv = await runLocalOrcaJson<PluginListResult>(
           ['plugin', 'list', '--json'],
           { timeoutMs: pollCliTimeoutMs, signal }
         )
@@ -2934,8 +3300,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
       }
       if (cachedPluginKey) {
-        const openEnv = await runOrcaJson<unknown>(
-          cliRunner,
+        const openEnv = await runLocalOrcaJson<unknown>(
           ['plugin', 'open', cachedPluginKey, '--panel', PANEL_ID, '--json'],
           { timeoutMs: pollCliTimeoutMs, signal }
         )
@@ -2947,12 +3312,16 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       orca.log(`needs-you-inbox: plugin open error (${shortErrorForLog(err)})`)
     } finally {
       if (!disposed) {
-        void pollOnce()
+        triggerBackgroundPoll()
       }
     }
   }
 
   const getBotAvatars = async (input?: GetBotAvatarsInput): Promise<GetBotAvatarsResult> => {
+    await initializeState()
+    if (isRemoteTargetEnvironment(currentSettings.targetEnvironment)) {
+      return { avatars: {} }
+    }
     const requestedIds =
       Array.isArray(input?.botIds) && input.botIds.length > 0
         ? new Set(
@@ -3149,7 +3518,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         currentSettings
       )
       await safeStorageSet(
-        STORAGE_KEY_CACHED,
+        storageKeyFor(STORAGE_KEY_CACHED),
         truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
       )
       safePostSnapshot(currentSnapshot)
@@ -3188,7 +3557,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         currentSettings
       )
       await safeStorageSet(
-        STORAGE_KEY_CACHED,
+        storageKeyFor(STORAGE_KEY_CACHED, currentSettings.targetEnvironment),
         truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
       )
       safePostSnapshot(currentSnapshot)
@@ -3216,9 +3585,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       if (disposed) {
         return
       }
+      const targetEnv = currentSettings.targetEnvironment
       const storedWatermarks =
         latestCompletedReadWatermarks ??
-        parseCompletedReadWatermarks(await safeStorageGet(STORAGE_KEY_COMPLETED_READ))
+        parseCompletedReadWatermarks(
+          await safeStorageGet(storageKeyFor(STORAGE_KEY_COMPLETED_READ, targetEnv))
+        )
       const applied = applyMarkCompletedRead({
         completedPipelines: currentSnapshot.completedPipelines ?? [],
         watermarks: storedWatermarks,
@@ -3230,7 +3602,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       markedCount = applied.markedCount
       unreadCompletedCount = applied.unreadCompletedCount
       await safeStorageSet(
-        STORAGE_KEY_COMPLETED_READ,
+        storageKeyFor(STORAGE_KEY_COMPLETED_READ, targetEnv),
         applied.watermarks as unknown as JsonValue
       )
       currentSnapshot = ensureSafeInboxSnapshot(
@@ -3242,7 +3614,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         currentSettings
       )
       await safeStorageSet(
-        STORAGE_KEY_CACHED,
+        storageKeyFor(STORAGE_KEY_CACHED, targetEnv),
         truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
       )
       safePostSnapshot(currentSnapshot)
@@ -3253,6 +3625,29 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       markedCount,
       unreadCompletedCount,
       snapshot: ensureSafeInboxSnapshot(currentSnapshot, currentSettings)
+    })
+  }
+
+  const setTargetEnvironment = async (
+    input: SetTargetEnvironmentInput
+  ): Promise<SetTargetEnvironmentResult> => {
+    if (!input || typeof input.targetEnvironment !== 'string') {
+      throw new InboxRpcError('invalid_params', '缺少有效的目标环境标识 targetEnvironment。')
+    }
+    await initializeState()
+    const nextTargetEnv = normalizeTargetEnvironment(input.targetEnvironment)
+    await orca.settings.set('targetEnvironment', nextTargetEnv)
+    const nextSettings: PluginSettingsValues = {
+      ...currentSettings,
+      targetEnvironment: nextTargetEnv
+    }
+    await switchActiveEnvironmentState(nextSettings)
+    const refreshed = isCheckMode ? currentSnapshot : await pollOnce()
+    return sanitizeJsonValue({
+      ok: true,
+      targetEnvironment: nextTargetEnv,
+      isRemoteEnvironment: isRemoteTargetEnvironment(nextTargetEnv),
+      snapshot: ensureSafeInboxSnapshot(refreshed, currentSettings)
     })
   }
 
@@ -3378,6 +3773,42 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       throw new InboxRpcError('invalid_params', '缺少有效的任务链标识 pipelineKey。')
     }
     await initializeState()
+    if (isRemoteTargetEnvironment(currentSettings.targetEnvironment)) {
+      const envName = resolveTargetEnvironmentDisplayName(
+        currentSettings.targetEnvironment,
+        availableEnvironments
+      )
+      const matchedItem = currentSnapshot.items.find(
+        (it) => (it.pipelineKey ?? `needs:${it.uid}`) === pKey
+      )
+      const matchedActive = currentSnapshot.activePipelines.find((p) => p.pipelineKey === pKey)
+      const matchedCompleted = (currentSnapshot.completedPipelines ?? []).find(
+        (p) => p.pipelineKey === pKey
+      )
+      const title =
+        matchedItem?.title ?? matchedActive?.title ?? matchedCompleted?.title ?? pKey
+      const taskKey =
+        matchedItem?.taskKey ?? matchedActive?.taskKey ?? matchedCompleted?.taskKey ?? null
+      return {
+        pipelineKey: pKey,
+        taskKey,
+        title,
+        badge: buildRemoteUnsupportedBadge(pKey),
+        sources: [],
+        cacheHitCount: 0,
+        totalSessionsCount: 0,
+        degradedNodes: [],
+        nodeCallsBreakdown: [],
+        cacheBreakpoints: [],
+        spikes: [],
+        nodeModels: [],
+        optimizationPrompt: '',
+        diagnosticRules: [],
+        remoteUnsupported: true,
+        remoteEnvironmentName: envName,
+        remoteUnsupportedReason: buildRemoteTokenUnsupportedMessage(envName)
+      }
+    }
     const target = findTargetByPipelineKey(pKey)
     if (!target) {
       throw new InboxRpcError('unavailable', '未找到该任务链上下文，请刷新收件箱后重试。')
@@ -3418,6 +3849,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     return { ok: true }
   }
 
+  const assertSameEnvironmentEpoch = (expectedEpoch: number, expectedEnv: string): void => {
+    if (expectedEpoch !== envEpoch || currentSettings.targetEnvironment !== expectedEnv) {
+      throw new InboxRpcError('conflict', '目标环境已切换，当前操作已取消，请在新环境中重试。')
+    }
+  }
+
   const launchOptimizationChat = async (
     input: LaunchOptimizationChatInput,
     signal: AbortSignal
@@ -3427,19 +3864,31 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       throw new InboxRpcError('invalid_params', '缺少有效的任务链标识 pipelineKey。')
     }
     await initializeState()
+    const requestEnv = currentSettings.targetEnvironment
+    const requestEpoch = envEpoch
+    if (isRemoteTargetEnvironment(requestEnv)) {
+      const envName = resolveTargetEnvironmentDisplayName(requestEnv, availableEnvironments)
+      throw new InboxRpcError('unavailable', buildRemoteTokenUnsupportedMessage(envName))
+    }
     const target = findTargetByPipelineKey(pKey)
     if (!target) {
       throw new InboxRpcError('unavailable', '未找到该任务链上下文，请刷新后重试。')
     }
 
     const detail = diagnosedDetailByKey.get(pKey) ?? (await getTokenDiagnosis({ pipelineKey: pKey }))
+    assertSameEnvironmentEpoch(requestEpoch, requestEnv)
     const launchCtx = await tokenEngine.resolveLaunchContext(target)
+    assertSameEnvironmentEpoch(requestEpoch, requestEnv)
 
     let selectedAgentId = ''
     try {
-      const installedEnv = await runOrcaJson<{
+      const installedEnv = await runTargetOrcaJson<{
         agents?: Array<{ id?: unknown; default?: unknown }>
-      }>(cliRunner, ['agent', 'installed', '--json'], { timeoutMs: pollCliTimeoutMs, signal })
+      }>(['agent', 'installed', '--json'], {
+        timeoutMs: pollCliTimeoutMs,
+        signal,
+        environment: requestEnv
+      })
       if (installedEnv.ok && Array.isArray(installedEnv.result?.agents)) {
         const validAgents = installedEnv.result.agents.filter(
           (a): a is { id: string; default?: unknown } =>
@@ -3480,10 +3929,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     let lastErrorMsg = ''
 
     const tryLaunchOnce = async (worktreeSel: string | null): Promise<boolean> => {
+      assertSameEnvironmentEpoch(requestEpoch, requestEnv)
       try {
-        const launchEnv = await runOrcaJson<unknown>(cliRunner, buildLaunchArgs(worktreeSel), {
+        const launchEnv = await runTargetOrcaJson<unknown>(buildLaunchArgs(worktreeSel), {
           timeoutMs: SEND_CLI_TIMEOUT_MS,
-          signal
+          signal,
+          environment: requestEnv
         })
         if (launchEnv.ok) {
           finalWorktreeSelector = worktreeSel
@@ -3496,7 +3947,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           disposed ||
           lifecycleController.signal.aborted ||
           signal.aborted ||
-          (err instanceof InboxRpcError && err.code === 'unavailable')
+          (err instanceof InboxRpcError && (err.code === 'unavailable' || err.code === 'conflict'))
         ) {
           throw err
         }
@@ -3531,17 +3982,20 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   }
 
   const listRegisteredLocalRepos = async (
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    targetEnv: string = currentSettings.targetEnvironment
   ): Promise<InternalRegisteredRepo[]> => {
     try {
-      const env = await runOrcaJson<
+      const isRemote = isRemoteTargetEnvironment(targetEnv)
+      const env = await runTargetOrcaJson<
         | {
             repos?: Array<Record<string, unknown>>
           }
         | Array<Record<string, unknown>>
-      >(cliRunner, ['repo', 'list', '--json'], {
+      >(['repo', 'list', '--json'], {
         timeoutMs: pollCliTimeoutMs,
-        signal
+        signal,
+        environment: targetEnv
       })
       if (!env.ok || !env.result) {
         return []
@@ -3559,25 +4013,32 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         if (!raw || typeof raw !== 'object') continue
         const repoId = typeof raw.id === 'string' ? raw.id.trim() : ''
         const rawPath = typeof raw.path === 'string' ? raw.path.trim() : ''
-        if (!repoId || !rawPath || !path.isAbsolute(rawPath) || seenIds.has(repoId)) {
+        if (!repoId || !rawPath || seenIds.has(repoId)) {
           continue
         }
-        let realRepoPath: string
-        try {
-          realRepoPath = await fs.realpath(path.resolve(rawPath))
-          const st = await fs.stat(realRepoPath)
-          if (!st.isDirectory()) continue
-        } catch {
-          continue
+        let resolvedRepoPath: string
+        if (isRemote) {
+          resolvedRepoPath = rawPath
+        } else {
+          if (!path.isAbsolute(rawPath)) {
+            continue
+          }
+          try {
+            resolvedRepoPath = await fs.realpath(path.resolve(rawPath))
+            const st = await fs.stat(resolvedRepoPath)
+            if (!st.isDirectory()) continue
+          } catch {
+            continue
+          }
         }
-        if (seenPaths.has(realRepoPath)) {
+        if (seenPaths.has(resolvedRepoPath)) {
           continue
         }
         seenIds.add(repoId)
-        seenPaths.add(realRepoPath)
+        seenPaths.add(resolvedRepoPath)
 
         const rawName = typeof raw.displayName === 'string' ? raw.displayName.trim() : ''
-        const displayName = rawName || path.basename(realRepoPath) || repoId
+        const displayName = rawName || path.posix.basename(resolvedRepoPath.replace(/\\/g, '/')) || repoId
         const remoteSlugs: string[] = []
         const remoteObj =
           raw.gitRemoteIdentity && typeof raw.gitRemoteIdentity === 'object'
@@ -3597,7 +4058,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         out.push({
           repoId,
           displayName,
-          repoPath: realRepoPath,
+          repoPath: resolvedRepoPath,
           remoteSlugs
         })
       }
@@ -3649,7 +4110,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   const inferTargetRepoIdForPipeline = async (
     pipelineKey: string,
     repos: readonly InternalRegisteredRepo[],
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    targetEnv: string = currentSettings.targetEnvironment
   ): Promise<string | null> => {
     if (repos.length === 0) {
       return null
@@ -3698,32 +4160,43 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       }
     }
 
-    try {
-      const launchCtx = await tokenEngine.resolveLaunchContext(target)
-      if (launchCtx.worktreeSelector?.startsWith('path:')) {
-        const dir = launchCtx.worktreeSelector.slice(5).trim()
-        if (dir && path.isAbsolute(dir)) {
-          candidateDirs.add(dir)
+    const isRemote = isRemoteTargetEnvironment(targetEnv)
+    if (!isRemote) {
+      try {
+        const launchCtx = await tokenEngine.resolveLaunchContext(target)
+        if (launchCtx.worktreeSelector?.startsWith('path:')) {
+          const dir = launchCtx.worktreeSelector.slice(5).trim()
+          if (dir && path.isAbsolute(dir)) {
+            candidateDirs.add(dir)
+          }
         }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
 
     // Resolve realpaths for candidate directories
     const resolvedDirs: string[] = []
     for (const d of candidateDirs) {
-      try {
-        resolvedDirs.push(await fs.realpath(path.resolve(d)))
-      } catch {
-        resolvedDirs.push(path.resolve(d))
+      if (isRemote) {
+        resolvedDirs.push(d)
+      } else {
+        try {
+          resolvedDirs.push(await fs.realpath(path.resolve(d)))
+        } catch {
+          resolvedDirs.push(path.resolve(d))
+        }
       }
     }
 
     // Tier 2a: Direct directory or subdirectory match against registered repo roots
     for (const dir of resolvedDirs) {
       for (const repo of repos) {
-        if (dir === repo.repoPath || dir.startsWith(`${repo.repoPath}${path.sep}`)) {
+        if (
+          dir === repo.repoPath ||
+          dir.startsWith(`${repo.repoPath}${path.sep}`) ||
+          dir.startsWith(`${repo.repoPath}/`)
+        ) {
           return repo.repoId
         }
       }
@@ -3732,10 +4205,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     // Tier 2b: Match via `orca worktree list --json` repoId mapping
     if (candidateWorktreeIds.size > 0 || resolvedDirs.length > 0) {
       try {
-        const wtEnv = await runOrcaJson<{ worktrees?: Array<Record<string, unknown>> }>(
-          cliRunner,
+        const wtEnv = await runTargetOrcaJson<{ worktrees?: Array<Record<string, unknown>> }>(
           ['worktree', 'list', '--json'],
-          { timeoutMs: pollCliTimeoutMs, signal }
+          { timeoutMs: pollCliTimeoutMs, signal, environment: targetEnv }
         )
         if (wtEnv.ok && Array.isArray(wtEnv.result?.worktrees)) {
           for (const wt of wtEnv.result.worktrees) {
@@ -3801,13 +4273,18 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   const resolvePreferredAgentId = async (
     primaryProvider: string | null,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    targetEnv: string = currentSettings.targetEnvironment
   ): Promise<string> => {
     let selectedAgentId = ''
     try {
-      const installedEnv = await runOrcaJson<{
+      const installedEnv = await runTargetOrcaJson<{
         agents?: Array<{ id?: unknown; default?: unknown }>
-      }>(cliRunner, ['agent', 'installed', '--json'], { timeoutMs: pollCliTimeoutMs, signal })
+      }>(['agent', 'installed', '--json'], {
+        timeoutMs: pollCliTimeoutMs,
+        signal,
+        environment: targetEnv
+      })
       if (installedEnv.ok && Array.isArray(installedEnv.result?.agents)) {
         const validAgents = installedEnv.result.agents.filter(
           (a): a is { id: string; default?: unknown } =>
@@ -3840,6 +4317,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     prompt: string
     logLabel: string
     signal: AbortSignal
+    targetEnv: string
+    expectedEnvEpoch: number
   }): Promise<{ worktreeSelector: string | null }> => {
     const buildArgs = (worktreeSel: string | null): string[] => {
       const a: string[] = ['agent', 'launch', '--agent', params.selectedAgentId]
@@ -3854,10 +4333,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     let lastErrorMsg = ''
 
     const tryOnce = async (worktreeSel: string | null): Promise<boolean> => {
+      assertSameEnvironmentEpoch(params.expectedEnvEpoch, params.targetEnv)
       try {
-        const launchEnv = await runOrcaJson<unknown>(cliRunner, buildArgs(worktreeSel), {
+        const launchEnv = await runTargetOrcaJson<unknown>(buildArgs(worktreeSel), {
           timeoutMs: SEND_CLI_TIMEOUT_MS,
-          signal: params.signal
+          signal: params.signal,
+          environment: params.targetEnv
         })
         if (launchEnv.ok) {
           finalWorktreeSelector = worktreeSel
@@ -3870,7 +4351,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           disposed ||
           lifecycleController.signal.aborted ||
           params.signal.aborted ||
-          (err instanceof InboxRpcError && err.code === 'unavailable')
+          (err instanceof InboxRpcError && (err.code === 'unavailable' || err.code === 'conflict'))
         ) {
           throw err
         }
@@ -3902,7 +4383,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     signal?: AbortSignal
   ): Promise<GetAgentsMdContextResult> => {
     await initializeState()
-    const internalRepos = await listRegisteredLocalRepos(signal)
+    const requestEnv = currentSettings.targetEnvironment
+    const isRemote = isRemoteTargetEnvironment(requestEnv)
+    const internalRepos = await listRegisteredLocalRepos(signal, requestEnv)
     const repos: RegisteredRepoOption[] = internalRepos.map((r) => ({
       repoId: r.repoId,
       displayName: r.displayName,
@@ -3914,28 +4397,44 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     let diagnosticRules: AgentsMdGuardrailRule[] = []
 
     if (pKey) {
-      inferredRepoId = await inferTargetRepoIdForPipeline(pKey, internalRepos, signal)
-      const existingDetail = diagnosedDetailByKey.get(pKey)
-      if (existingDetail) {
-        diagnosticRules = Array.isArray(existingDetail.diagnosticRules)
-          ? [...existingDetail.diagnosticRules]
-          : deriveDiagnosticGuardrailRules(existingDetail)
-      } else {
-        const target = findTargetByPipelineKey(pKey)
-        if (target) {
-          try {
-            const freshDetail = await tokenEngine.diagnosePipeline(
-              target,
-              Array.from(pipelineTargetsByKey.values())
-            )
-            diagnosedDetailByKey.set(pKey, freshDetail)
-            diagnosticRules = Array.isArray(freshDetail.diagnosticRules)
-              ? [...freshDetail.diagnosticRules]
-              : deriveDiagnosticGuardrailRules(freshDetail)
-          } catch {
-            // keep empty diagnostic rules on transient failure
+      inferredRepoId = await inferTargetRepoIdForPipeline(pKey, internalRepos, signal, requestEnv)
+      if (!isRemote) {
+        const existingDetail = diagnosedDetailByKey.get(pKey)
+        if (existingDetail) {
+          diagnosticRules = Array.isArray(existingDetail.diagnosticRules)
+            ? [...existingDetail.diagnosticRules]
+            : deriveDiagnosticGuardrailRules(existingDetail)
+        } else {
+          const target = findTargetByPipelineKey(pKey)
+          if (target) {
+            try {
+              const freshDetail = await tokenEngine.diagnosePipeline(
+                target,
+                Array.from(pipelineTargetsByKey.values())
+              )
+              diagnosedDetailByKey.set(pKey, freshDetail)
+              diagnosticRules = Array.isArray(freshDetail.diagnosticRules)
+                ? [...freshDetail.diagnosticRules]
+                : deriveDiagnosticGuardrailRules(freshDetail)
+            } catch {
+              // keep empty diagnostic rules on transient failure
+            }
           }
         }
+      }
+    }
+
+    if (isRemote) {
+      const envName = resolveTargetEnvironmentDisplayName(
+        currentSettings.targetEnvironment,
+        availableEnvironments
+      )
+      return {
+        repos,
+        inferredRepoId,
+        diagnosticRules,
+        localDirectWriteDisabled: true,
+        localDirectWriteDisabledReason: buildRemoteAgentsMdDirectWriteDisabledMessage(envName)
       }
     }
 
@@ -3961,7 +4460,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
     const rawRepoId = typeof input?.repoId === 'string' ? input.repoId.trim() : ''
     if (rawRepoId) {
-      const internalRepos = await listRegisteredLocalRepos(signal)
+      const requestEnv = currentSettings.targetEnvironment
+      const internalRepos = await listRegisteredLocalRepos(signal, requestEnv)
       const matched = internalRepos.find((r) => r.repoId === rawRepoId)
       if (matched) {
         repoDisplayName = matched.displayName
@@ -3995,16 +4495,44 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
 
     await initializeState()
-    const internalRepos = await listRegisteredLocalRepos(signal)
-    const { repo, realRepoRoot, targetAgentsMdPath } = await resolveRegisteredRepoTarget({
-      repoId: typeof input?.repoId === 'string' ? input.repoId : '',
-      registeredRepos: internalRepos
-    })
+    const requestEnv = currentSettings.targetEnvironment
+    const requestEpoch = envEpoch
+    const isRemote = isRemoteTargetEnvironment(requestEnv)
+    const internalRepos = await listRegisteredLocalRepos(signal, requestEnv)
+    assertSameEnvironmentEpoch(requestEpoch, requestEnv)
+    let repo: RegisteredRepoOption
+    let realRepoRoot: string
+    let targetAgentsMdPath: string
+
+    if (isRemote) {
+      const requestedRepoId = typeof input?.repoId === 'string' ? input.repoId.trim() : ''
+      const matched = internalRepos.find((r) => r.repoId === requestedRepoId)
+      if (!matched) {
+        throw new InboxRpcError(
+          'invalid_params',
+          '所选远端目标仓库不在 Orca 已登记仓库列表中，请刷新后重试。'
+        )
+      }
+      repo = matched
+      realRepoRoot = matched.repoPath
+      const sep = matched.repoPath.includes('\\') && !matched.repoPath.includes('/') ? '\\' : '/'
+      targetAgentsMdPath = matched.repoPath.endsWith(sep)
+        ? `${matched.repoPath}AGENTS.md`
+        : `${matched.repoPath}${sep}AGENTS.md`
+    } else {
+      const resolved = await resolveRegisteredRepoTarget({
+        repoId: typeof input?.repoId === 'string' ? input.repoId : '',
+        registeredRepos: internalRepos
+      })
+      repo = resolved.repo
+      realRepoRoot = resolved.realRepoRoot
+      targetAgentsMdPath = resolved.targetAgentsMdPath
+    }
 
     const pKey = typeof input?.pipelineKey === 'string' ? input.pipelineKey.trim() : ''
     const target = pKey ? findTargetByPipelineKey(pKey) : null
     let primaryProvider: string | null = null
-    if (target) {
+    if (target && !isRemote) {
       try {
         const ctx = await tokenEngine.resolveLaunchContext(target)
         primaryProvider = ctx.primaryProvider
@@ -4013,7 +4541,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       }
     }
 
-    const selectedAgentId = await resolvePreferredAgentId(primaryProvider, signal)
+    assertSameEnvironmentEpoch(requestEpoch, requestEnv)
+    const selectedAgentId = await resolvePreferredAgentId(primaryProvider, signal, requestEnv)
+    assertSameEnvironmentEpoch(requestEpoch, requestEnv)
     const pipelineTitle = target
       ? target.taskKey
         ? `${target.taskKey} (${target.title})`
@@ -4031,7 +4561,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       preferredWorktreeSelector: `path:${realRepoRoot}`,
       prompt,
       logLabel: 'launchAgentsMdChat',
-      signal
+      signal,
+      targetEnv: requestEnv,
+      expectedEnvEpoch: requestEpoch
     })
 
     return {
@@ -4048,7 +4580,14 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     signal?: AbortSignal
   ): Promise<PreviewAgentsMdWriteResult> => {
     await initializeState()
-    const internalRepos = await listRegisteredLocalRepos(signal)
+    const requestEnv = currentSettings.targetEnvironment
+    const requestEpoch = envEpoch
+    if (isRemoteTargetEnvironment(requestEnv)) {
+      const envName = resolveTargetEnvironmentDisplayName(requestEnv, availableEnvironments)
+      throw new InboxRpcError('unavailable', buildRemoteAgentsMdDirectWriteDisabledMessage(envName))
+    }
+    const internalRepos = await listRegisteredLocalRepos(signal, requestEnv)
+    assertSameEnvironmentEpoch(requestEpoch, requestEnv)
     return runPreviewAgentsMdWrite({
       repoId: typeof input?.repoId === 'string' ? input.repoId : '',
       rules: input?.rules ?? [],
@@ -4062,7 +4601,14 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     signal?: AbortSignal
   ): Promise<ApplyAgentsMdWriteResult> => {
     await initializeState()
-    const internalRepos = await listRegisteredLocalRepos(signal)
+    const requestEnv = currentSettings.targetEnvironment
+    const requestEpoch = envEpoch
+    if (isRemoteTargetEnvironment(requestEnv)) {
+      const envName = resolveTargetEnvironmentDisplayName(requestEnv, availableEnvironments)
+      throw new InboxRpcError('unavailable', buildRemoteAgentsMdDirectWriteDisabledMessage(envName))
+    }
+    const internalRepos = await listRegisteredLocalRepos(signal, requestEnv)
+    assertSameEnvironmentEpoch(requestEpoch, requestEnv)
     return runApplyAgentsMdWrite({
       repoId: typeof input?.repoId === 'string' ? input.repoId : '',
       rules: input?.rules ?? [],
@@ -4144,6 +4690,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     })
   )
 
+  disposables.push(
+    orca.panels.handle('inbox.setTargetEnvironment', async (input) => {
+      return sanitizeJsonValue(await setTargetEnvironment(input))
+    })
+  )
+
   // Register global commands.
   disposables.push(
     orca.commands.register(COMMAND_OPEN_INBOX, async (_args, context) => {
@@ -4166,26 +4718,16 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       }
       void (async () => {
         try {
-          const nextSettings = await loadSettings()
-          await withStateLock(async () => {
-            if (disposed) {
-              return
+          const { environmentChanged, stale } = await syncSettingsFromHost()
+          if (stale) {
+            return
+          }
+          if (environmentChanged) {
+            if (!isCheckMode && !disposed) {
+              triggerBackgroundPoll()
             }
-            currentSnapshot = ensureSafeInboxSnapshot(
-              {
-                ...currentSnapshot,
-                pollIntervalSeconds: nextSettings.pollIntervalSeconds,
-                notificationsEnabled: nextSettings.notificationsEnabled,
-                colorTheme: nextSettings.colorTheme
-              },
-              nextSettings
-            )
-            await safeStorageSet(
-              STORAGE_KEY_CACHED,
-              truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
-            )
-            safePostSnapshot(currentSnapshot)
-          })
+            return
+          }
           scheduleNextPoll()
         } catch (err) {
           orca.log(`needs-you-inbox: settings reload failed (${shortErrorForLog(err)})`)
@@ -4219,7 +4761,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   if (isCheckMode) {
     void initializeState()
   } else {
-    void pollOnce()
+    triggerBackgroundPoll()
   }
 
   return teardown

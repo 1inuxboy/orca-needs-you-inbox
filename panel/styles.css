@@ -315,6 +315,86 @@ html.light .telemetry-bar {
   flex-shrink: 0;
 }
 
+.env-control {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid var(--ny-card-border);
+  background: var(--ny-pill-bg);
+  color: var(--ny-fg);
+  padding-left: 7px;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.env-control:hover {
+  background: var(--ny-pill-hover);
+  border-color: var(--ny-accent);
+}
+
+.env-control.is-remote {
+  border-color: var(--ny-cyan-border);
+}
+
+.env-control-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--ny-muted);
+  pointer-events: none;
+}
+
+.env-control.is-remote .env-control-icon {
+  color: var(--ny-cyan);
+}
+
+.env-select {
+  height: 26px;
+  max-width: 124px;
+  padding: 0 6px 0 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ny-fg);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.env-select:focus {
+  outline: none;
+}
+
+.env-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.callout-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+}
+
+.agents-remote-notice {
+  margin-bottom: 8px;
+}
+
+.token-health-badge.is-static {
+  cursor: default;
+}
+
+.badge-remote-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  color: var(--ny-muted);
+}
+
 .theme-toggle-btn {
   display: inline-flex;
   align-items: center;
@@ -3718,6 +3798,7 @@ body.light [data-inbox-theme="restrained"] {
   border-color: var(--ny-card-border);
 }
 
+[data-inbox-theme="restrained"] .env-control,
 [data-inbox-theme="restrained"] .theme-toggle-btn,
 [data-inbox-theme="restrained"] .interval-btn,
 [data-inbox-theme="restrained"] .icon-btn {
@@ -3726,6 +3807,7 @@ body.light [data-inbox-theme="restrained"] {
   color: var(--ny-fg);
 }
 
+[data-inbox-theme="restrained"] .env-control:hover,
 [data-inbox-theme="restrained"] .theme-toggle-btn:hover:not(:disabled),
 [data-inbox-theme="restrained"] .interval-btn:hover:not(:disabled),
 [data-inbox-theme="restrained"] .icon-btn:hover:not(:disabled) {

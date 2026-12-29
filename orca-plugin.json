@@ -104,6 +104,13 @@
           "Classic (Original)",
           "Restrained (Neutral & Calm)"
         ]
+      },
+      {
+        "key": "targetEnvironment",
+        "type": "string",
+        "title": "Target environment",
+        "description": "Orca runtime environment to observe and approve. Defaults to \"local\" (this machine), or set to a paired remote environment name or ID (e.g. \"desktop\").",
+        "default": "local"
       }
     ]
   },

@@ -9297,4 +9297,352 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('Remote environment UI: top-bar selector & switch, remote token drawer notice, AGENTS.md disabled direct write, and offline banner with switch-to-local', async () => {
+    const switchCalls: string[] = []
+    let activeSnapshot: InboxSnapshot = makeSnapshot({
+      targetEnvironment: 'desktop',
+      isRemoteEnvironment: true,
+      availableEnvironments: [
+        { id: 'env-desktop-1', name: 'desktop', hostPlatform: 'linux' }
+      ],
+      items: [
+        makeItem({
+          uid: 'u-remote-1',
+          number: 88,
+          pipelineKey: 'task:PROJ-88',
+          tokenBadge: {
+            pipelineKey: 'task:PROJ-88',
+            tone: 'unavailable',
+            llmCalls: 0,
+            totalInputTokens: 0,
+            totalOutputTokens: 0,
+            peakContextTokens: 0,
+            over200kCalls: 0,
+            cacheHitRate: null,
+            spikeCount: 0,
+            isEstimated: false,
+            alerts: [],
+            remoteUnsupported: true
+          }
+        })
+      ]
+    })
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => activeSnapshot,
+        'inbox.setTargetEnvironment': (raw) => {
+          const target = (raw as { targetEnvironment: string }).targetEnvironment
+          switchCalls.push(target)
+          activeSnapshot = makeSnapshot({
+            targetEnvironment: target,
+            isRemoteEnvironment: target !== 'local',
+            availableEnvironments: [
+              { id: 'env-desktop-1', name: 'desktop', hostPlatform: 'linux' }
+            ],
+            items: []
+          })
+          return {
+            ok: true,
+            targetEnvironment: target,
+            isRemoteEnvironment: target !== 'local',
+            snapshot: activeSnapshot
+          }
+        },
+        'inbox.getTokenDiagnosis': () => ({
+          pipelineKey: 'task:PROJ-88',
+          taskKey: 'PROJ-88',
+          title: 'Remote approval task',
+          badge: activeSnapshot.items[0]!.tokenBadge!,
+          sources: [],
+          cacheHitCount: 0,
+          totalSessionsCount: 0,
+          degradedNodes: [],
+          nodeCallsBreakdown: [],
+          cacheBreakpoints: [],
+          spikes: [],
+          nodeModels: [],
+          optimizationPrompt: '',
+          diagnosticRules: [],
+          remoteUnsupported: true,
+          remoteEnvironmentName: 'desktop',
+          remoteUnsupportedReason:
+            '当前观测远端环境 desktop，暂不支持跨机读取宿主机本地 SQLite Token 归因；请切回本机或在宿主机查看'
+        }),
+        'inbox.getAgentsMdContext': () => ({
+          repos: [{ repoId: 'repo-r1', displayName: 'remote-app', repoPath: '/srv/remote-app' }],
+          inferredRepoId: 'repo-r1',
+          diagnosticRules: [
+            {
+              id: 'r1',
+              title: 'Rule 1',
+              line: '- [防复发] test',
+              reason: 'test',
+              source: 'diagnostic_alert',
+              alertCode: 'over_200k'
+            }
+          ],
+          localDirectWriteDisabled: true,
+          localDirectWriteDisabledReason:
+            '当前观测远端环境 desktop，已禁用本地原子直写 AGENTS.md；可使用「复制规则」或「启动远端 Chat 写入」。'
+        })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // 1. Top bar selector + Remote badge (compact 28px zero-emoji env selector + static remote token badge)
+    assert.ok(html.includes('data-action="set-target-environment"'), 'Top bar must render env selector')
+    assert.ok(html.includes('>本机<'), 'Env selector must include local option')
+    assert.ok(html.includes('Remote: desktop'), 'Top bar must show Remote: <name> in remote mode')
+    assert.ok(html.includes('远端暂不支持归因'), 'Token badge should indicate remote unsupported')
+    assert.ok(html.includes('is-remote-unsupported is-static'), 'Remote token badge must be static without dropdown caret')
+
+    // 2. Open remote token drawer programmatically -> shows friendly message + switch-to-local button
+    await ctrl.toggleTokenDrawer('needs:u-remote-1', 'task:PROJ-88')
+    await flushMicrotasks()
+    assert.ok(
+      html.includes('当前观测远端环境 desktop，暂不支持跨机读取宿主机本地 SQLite Token 归因；请切回本机或在宿主机查看'),
+      'Remote token drawer must render friendly Chinese guidance'
+    )
+    assert.ok(html.includes('data-action="switch-to-local-env"'), 'Remote token drawer must provide switch-to-local button')
+
+    // 2b. Standalone local machine with no paired remote envs hides env selector completely
+    bridge.emit('inbox.updated', makeSnapshot({
+      targetEnvironment: 'local',
+      isRemoteEnvironment: false,
+      availableEnvironments: []
+    }))
+    await flushMicrotasks()
+    assert.equal(html.includes('data-action="set-target-environment"'), false, 'Standalone local mode hides env selector')
+    bridge.emit('inbox.updated', activeSnapshot)
+    await flushMicrotasks()
+
+    // 3. Open AGENTS.md modal -> direct write button disabled with notice, remote chat & copy enabled
+    await ctrl.openAgentsMdModal('task:PROJ-88')
+    await flushMicrotasks()
+    assert.ok(html.includes('已禁用本地原子直写 AGENTS.md'), 'AGENTS.md modal must explain direct write disabled in remote mode')
+    assert.ok(html.includes('启动远端 Chat 写入 AGENTS.md'), 'AGENTS.md modal must preserve remote chat launch button')
+    assert.match(
+      html,
+      /data-action="open-agents-write-preview"[\s\S]*?disabled/,
+      'Direct write button must be disabled in remote mode'
+    )
+    ctrl.closeAgentsMdModal()
+
+    // 4. Remote offline banner -> preserves cached card + shows retry & switch-to-local
+    bridge.emit('inbox.updated', {
+      ...activeSnapshot,
+      pollError: 'Remote environment desktop is offline'
+    })
+    await flushMicrotasks()
+    assert.ok(html.includes('远端环境离线或不可达（desktop）'), 'Remote offline banner must show target env name')
+    assert.ok(html.includes('Remote environment desktop is offline'), 'Remote offline banner must show reason')
+    assert.ok(html.includes('data-action="switch-to-local-env"'), 'Remote offline banner must include switch-to-local button')
+    assert.ok(html.includes('u-remote-1') || html.includes('ORCA-REQ-13'), 'Cached remote item must stay visible during offline')
+
+    // 5. Switch back to local via controller
+    await ctrl.setTargetEnvironment('local')
+    await flushMicrotasks()
+    assert.deepEqual(switchCalls, ['local'])
+    assert.equal(html.includes('Remote: desktop'), false, 'Remote badge must disappear after switching back to local')
+
+    // 6. Custom manually-configured environment not in availableEnvironments is preserved in dropdown
+    bridge.emit('inbox.updated', makeSnapshot({
+      targetEnvironment: 'custom-box',
+      isRemoteEnvironment: true,
+      availableEnvironments: []
+    }))
+    await flushMicrotasks()
+    assert.ok(html.includes('Remote: custom-box'), 'Custom targetEnvironment must remain visible in selector')
+
+    // 7. P2 #8: Remote partial bot degradation renders partial banner (NOT offline banner)
+    bridge.emit('inbox.updated', makeSnapshot({
+      targetEnvironment: 'desktop',
+      isRemoteEnvironment: true,
+      availableEnvironments: [{ id: 'env-desktop-1', name: 'desktop', hostPlatform: 'linux' }],
+      pollError: '部分 Bot 轮询失败：bot-r2 timeout',
+      pollErrorKind: 'partial',
+      items: [makeItem({ uid: 'u-remote-1', number: 88 })]
+    }))
+    await flushMicrotasks()
+    assert.ok(html.includes('远端部分 Bot 轮询降级（desktop）'), 'Partial remote failure must render partial banner')
+    assert.equal(html.includes('远端环境离线或不可达'), false, 'Partial remote failure must not claim entire host is offline')
+
+    // 8. P1 #6: Settings hot-switch via inbox.updated isolates drafts per env & drops stale async responses
+    let resolveStaleAvatar!: (val: unknown) => void
+    const bridge2 = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            targetEnvironment: 'local',
+            isRemoteEnvironment: false,
+            items: [makeItem({ uid: 'u-same', botId: 'bot-shared' })]
+          }),
+        'inbox.getBotAvatars': () =>
+          new Promise((resolve) => {
+            resolveStaleAvatar = resolve
+          })
+      }
+    })
+    let html2 = ''
+    const ctrl2 = createPanelController({
+      orcaApi: bridge2.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html2 = nextHtml
+      }
+    })
+    await ctrl2.init()
+    await flushMicrotasks()
+    ctrl2.setDraft('u-same', 'local secret draft')
+    assert.equal(ctrl2.getState().draftsByUid['u-same'], 'local secret draft')
+
+    // Hot-switch via inbox.updated to remote desktop (same uid 'u-same')
+    bridge2.emit(
+      'inbox.updated',
+      makeSnapshot({
+        targetEnvironment: 'desktop',
+        isRemoteEnvironment: true,
+        items: [makeItem({ uid: 'u-same', botId: 'bot-shared' })]
+      })
+    )
+    await flushMicrotasks()
+    // Stale local avatar resolves AFTER switching to desktop -> must be discarded!
+    resolveStaleAvatar({ avatars: { 'bot-shared': SAMPLE_PNG_DATA_URI } })
+    await flushMicrotasks()
+    assert.equal(ctrl2.getState().avatarsByBotId['bot-shared'], undefined, 'Stale local avatar must be discarded after hot env switch')
+    assert.equal(ctrl2.getState().draftsByUid['u-same'], undefined, 'Local draft must not bleed into remote env with same uid')
+
+    ctrl2.setDraft('u-same', 'remote draft')
+    assert.equal(ctrl2.getState().draftsByUid['u-same'], 'remote draft')
+
+    // Hot-switch back to local -> local draft restored!
+    bridge2.emit(
+      'inbox.updated',
+      makeSnapshot({
+        targetEnvironment: 'local',
+        isRemoteEnvironment: false,
+        items: [makeItem({ uid: 'u-same', botId: 'bot-shared' })]
+      })
+    )
+    await flushMicrotasks()
+    assert.equal(ctrl2.getState().draftsByUid['u-same'], 'local secret draft', 'Switching back to local must restore local draft')
+    assert.ok(html2.includes('local secret draft'))
+
+    // 9. R2 P1-5: Failed setTargetEnvironment preserves current env & draft bucket; stale refresh/submit/setPollInterval responses after env switch are discarded
+    let resolveStaleRefresh!: (val: unknown) => void
+    let resolveStaleInterval!: (val: unknown) => void
+    let resolveStaleSubmit!: (val: unknown) => void
+    const bridge3 = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            targetEnvironment: 'local',
+            isRemoteEnvironment: false,
+            items: [makeItem({ uid: 'u-p15', number: 15 })]
+          }),
+        'inbox.setTargetEnvironment': () => {
+          throw hostError('unavailable', 'Remote environment desktop unreachable')
+        },
+        'inbox.refresh': () =>
+          new Promise((resolve) => {
+            resolveStaleRefresh = resolve
+          }),
+        'inbox.setPollInterval': () =>
+          new Promise((resolve) => {
+            resolveStaleInterval = resolve
+          }),
+        'inbox.submitReply': () =>
+          new Promise((resolve) => {
+            resolveStaleSubmit = resolve
+          })
+      }
+    })
+    const ctrl3 = createPanelController({
+      orcaApi: bridge3.orcaApi,
+      now: () => NOW,
+      onRender: () => {}
+    })
+    await ctrl3.init()
+    await flushMicrotasks()
+
+    ctrl3.setDraft('u-p15', 'keep-this-local-draft')
+    await ctrl3.setTargetEnvironment('desktop')
+    await flushMicrotasks()
+    assert.equal(
+      ctrl3.getState().draftsByUid['u-p15'],
+      'keep-this-local-draft',
+      'Failed setTargetEnvironment must NOT switch draft bucket or drop current env draft'
+    )
+    assert.equal(ctrl3.getState().snapshot?.targetEnvironment, 'local')
+
+    // Start refresh, setPollInterval, and submitReply while on 'local', then hot-switch to 'desktop'
+    const pRefresh = ctrl3.refresh()
+    const pInterval = ctrl3.setPollInterval(30)
+    const pSubmit = ctrl3.submitSelectedOrDraft('u-p15')
+    await flushMicrotasks()
+
+    bridge3.emit(
+      'inbox.updated',
+      makeSnapshot({
+        targetEnvironment: 'desktop',
+        isRemoteEnvironment: true,
+        pollIntervalSeconds: 15,
+        items: [makeItem({ uid: 'u-desktop-only', number: 99 })]
+      })
+    )
+    await flushMicrotasks()
+
+    // Resolve all 3 stale local responses AFTER switching to desktop -> none may overwrite desktop snapshot!
+    resolveStaleRefresh(
+      makeSnapshot({
+        targetEnvironment: 'local',
+        isRemoteEnvironment: false,
+        items: [makeItem({ uid: 'u-p15', number: 15 })]
+      })
+    )
+    resolveStaleInterval({
+      ok: true,
+      pollIntervalSeconds: 30,
+      snapshot: makeSnapshot({
+        targetEnvironment: 'local',
+        isRemoteEnvironment: false,
+        pollIntervalSeconds: 30,
+        items: [makeItem({ uid: 'u-p15', number: 15 })]
+      })
+    })
+    resolveStaleSubmit({
+      ok: true,
+      snapshot: makeSnapshot({
+        targetEnvironment: 'local',
+        isRemoteEnvironment: false,
+        items: []
+      })
+    })
+    await Promise.all([pRefresh, pInterval, pSubmit])
+    await flushMicrotasks()
+
+    assert.equal(
+      ctrl3.getState().snapshot?.targetEnvironment,
+      'desktop',
+      'Stale local refresh/setPollInterval/submitReply responses must never overwrite active desktop snapshot'
+    )
+    assert.equal(ctrl3.getState().snapshot?.items[0]?.uid, 'u-desktop-only')
+    assert.equal(ctrl3.getState().snapshot?.pollIntervalSeconds, 15)
+
+    ctrl3.dispose()
+    ctrl2.dispose()
+    ctrl.dispose()
+  })
 })

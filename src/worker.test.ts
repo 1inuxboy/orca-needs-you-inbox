@@ -9648,7 +9648,8 @@ if (process.env.ELECTRON_RUN_AS_NODE !== undefined) {
   process.exit(1);
 }
 const sampleItem = ${sampleItemJson};
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const args = rawArgs[0] === '--environment' ? rawArgs.slice(2) : rawArgs;
 if (args[0] === 'bot' && args[1] === 'list') {
   process.stdout.write(JSON.stringify({ ok: true, result: { bots: [{ id: 'bot-win', name: 'win-bot', paused: false }] } }));
 } else if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
@@ -17973,3 +17974,996 @@ if (args[0] === 'bot' && args[1] === 'list') {
       workerModule.setWorkerTestDeps(undefined)
     }
   })
+
+describe('Remote paired environment (--environment) support', () => {
+  test('CLI injection: injects --environment for remote targets, preserves local zero-change, exempts scope=local, and prevents duplicate injection', async () => {
+    assert.deepEqual(
+      cliModule.injectEnvironmentArgs(['bot', 'list', '--json'], { environment: 'local' }),
+      ['bot', 'list', '--json']
+    )
+    assert.deepEqual(
+      cliModule.injectEnvironmentArgs(['bot', 'list', '--json'], { environment: '  LOCAL  ' }),
+      ['bot', 'list', '--json']
+    )
+    assert.deepEqual(
+      cliModule.injectEnvironmentArgs(['bot', 'list', '--json'], { environment: '' }),
+      ['bot', 'list', '--json']
+    )
+    assert.deepEqual(
+      cliModule.injectEnvironmentArgs(['bot', 'list', '--json'], { environment: 'desktop' }),
+      ['--environment', 'desktop', 'bot', 'list', '--json']
+    )
+    assert.deepEqual(
+      cliModule.injectEnvironmentArgs(['environment', 'list', '--json'], {
+        environment: 'desktop',
+        scope: 'local'
+      }),
+      ['environment', 'list', '--json']
+    )
+    assert.deepEqual(
+      cliModule.injectEnvironmentArgs(['--environment', 'desktop', 'bot', 'list', '--json'], {
+        environment: 'desktop'
+      }),
+      ['--environment', 'desktop', 'bot', 'list', '--json']
+    )
+    assert.deepEqual(
+      cliModule.injectEnvironmentArgs(['bot', 'list', '--environment=desktop', '--json'], {
+        environment: 'desktop'
+      }),
+      ['bot', 'list', '--environment=desktop', '--json']
+    )
+
+    // Verify runOrcaJson routes through injectEnvironmentArgs
+    const seenArgs: string[][] = []
+    const mockRunner: CliRunner = {
+      async exec(args) {
+        seenArgs.push([...args])
+        return { stdout: okJson({ ok: true }), stderr: '' }
+      }
+    }
+    await runOrcaJson(mockRunner, ['bot', 'list', '--json'], {
+      timeoutMs: 1000,
+      environment: 'desktop',
+      scope: 'target'
+    })
+    await runOrcaJson(mockRunner, ['environment', 'list', '--json'], {
+      timeoutMs: 1000,
+      environment: 'desktop',
+      scope: 'local'
+    })
+    await runOrcaJson(mockRunner, ['bot', 'list', '--json'], {
+      timeoutMs: 1000,
+      environment: 'local',
+      scope: 'target'
+    })
+    assert.deepEqual(seenArgs, [
+      ['--environment', 'desktop', 'bot', 'list', '--json'],
+      ['environment', 'list', '--json'],
+      ['bot', 'list', '--json']
+    ])
+
+    // Verify buildCliChildEnv strips ORCA_ENVIRONMENT, ORCA_PAIRING_CODE, and ELECTRON_RUN_AS_NODE
+    const sanitizedEnv = cliModule.buildCliChildEnv({
+      PATH: '/usr/bin',
+      ELECTRON_RUN_AS_NODE: '1',
+      ORCA_ENVIRONMENT: 'desktop',
+      orca_pairing_code: 'orca://pair?token=synthetic'
+    })
+    assert.equal('ELECTRON_RUN_AS_NODE' in sanitizedEnv, false)
+    assert.equal('ORCA_ENVIRONMENT' in sanitizedEnv, false)
+    assert.equal('orca_pairing_code' in sanitizedEnv, false)
+    assert.equal(sanitizedEnv.PATH, '/usr/bin')
+
+    // Verify createNodeCliRunner dynamic getEnvironment + explicit --environment local + env var stripping
+    const spawnedCalls: Array<{ args: string[]; env: Record<string, string | undefined> }> = []
+    const fakeExecFile = ((
+      _bin: string,
+      args: readonly string[],
+      opts: { env?: Record<string, string | undefined> },
+      cb: Function
+    ) => {
+      spawnedCalls.push({ args: [...args], env: opts.env ?? {} })
+      cb(null, okJson({ ok: true }), '')
+    }) as unknown as typeof import('node:child_process').execFile
+    let dynamicEnv = 'desktop'
+    const nodeRunner = createNodeCliRunner({
+      command: 'orca',
+      env: {
+        PATH: '/usr/bin',
+        ORCA_ENVIRONMENT: 'leaked-remote',
+        ORCA_PAIRING_CODE: 'orca://pair?leaked=1'
+      },
+      execFileFn: fakeExecFile,
+      getEnvironment: () => dynamicEnv
+    })
+    await nodeRunner.exec(['bot', 'list', '--json'], { timeoutMs: 1000 })
+    await nodeRunner.exec(['plugin', 'list', '--json'], { timeoutMs: 1000, scope: 'local' })
+    await nodeRunner.exec(['environment', 'list', '--json'], { timeoutMs: 1000, scope: 'local' })
+    dynamicEnv = 'local'
+    await nodeRunner.exec(['bot', 'list', '--json'], { timeoutMs: 1000 })
+    assert.deepEqual(
+      spawnedCalls.map((c) => c.args),
+      [
+        ['--environment', 'desktop', 'bot', 'list', '--json'],
+        ['--environment', 'local', 'plugin', 'list', '--json'],
+        ['environment', 'list', '--json'],
+        ['--environment', 'local', 'bot', 'list', '--json']
+      ]
+    )
+    for (const c of spawnedCalls) {
+      assert.equal('ORCA_ENVIRONMENT' in c.env, false, 'ORCA_ENVIRONMENT must be stripped from child env')
+      assert.equal('ORCA_PAIRING_CODE' in c.env, false, 'ORCA_PAIRING_CODE must be stripped from child env')
+    }
+  })
+
+  test('Domain helpers: parseSettings targetEnvironment, storage namespace isolation, and status bar remote labeling', () => {
+    assert.equal(parseSettings(undefined).targetEnvironment, 'local')
+    assert.equal(parseSettings({ targetEnvironment: '  desktop  ' }).targetEnvironment, 'desktop')
+    assert.equal(parseSettings({ targetEnvironment: 'LOCAL' }).targetEnvironment, 'local')
+
+    const localSnap = ensureSafeInboxSnapshot(
+      { items: [], activePipelines: [], completedPipelines: [], lastSyncedAt: 1000, pollError: null },
+      { targetEnvironment: 'local' }
+    )
+    assert.equal(localSnap.targetEnvironment, 'local')
+    assert.equal(localSnap.isRemoteEnvironment, false)
+    assert.equal(computeStatusBarState(localSnap).text, 'Needs You: 0')
+
+    const remoteSnap = ensureSafeInboxSnapshot(
+      {
+        items: [],
+        activePipelines: [],
+        completedPipelines: [],
+        lastSyncedAt: 1000,
+        pollError: null,
+        availableEnvironments: [{ id: 'env-desktop-1', name: 'desktop', hostPlatform: 'linux' }]
+      },
+      { targetEnvironment: 'env-desktop-1' }
+    )
+    assert.equal(remoteSnap.isRemoteEnvironment, true)
+    const remoteBar = computeStatusBarState(remoteSnap)
+    assert.ok(remoteBar.text.includes('desktop'), `Remote status bar text should include env name: ${remoteBar.text}`)
+    assert.ok(remoteBar.tooltip.includes('Remote: desktop'), `Remote status bar tooltip should include Remote prefix: ${remoteBar.tooltip}`)
+  })
+
+  test('Worker: auto-discovers environments (with silent failure fallback), isolates storage/notifications, prevents race overwrite on switch, enforces 3 remote degradations, and preserves cache on remote offline', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nyi-remote-env-'))
+    const botsDir = path.join(tmpDir, 'bots')
+    const botSubDir = path.join(botsDir, 'dev-bot')
+    await fs.mkdir(botSubDir, { recursive: true })
+    await fs.writeFile(path.join(botSubDir, 'bot.json'), JSON.stringify({ id: 'bot-dev', name: 'dev-bot' }))
+    await fs.writeFile(path.join(botSubDir, 'avatar.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+
+    let envListShouldFail = false
+    let remoteOffline = false
+    let delayLocalBotListMs = 0
+    const recordedCalls: string[][] = []
+
+    const { runner } = createFakeRunner(async (args) => {
+      recordedCalls.push([...args])
+      if (args[0] === 'environment' && args[1] === 'list') {
+        if (envListShouldFail) {
+          return JSON.stringify({ ok: false, error: { code: 'unknown_command', message: 'unsupported' } })
+        }
+        return okJson({
+          environments: [{ id: 'env-desktop-1', name: 'desktop', hostPlatform: 'linux' }]
+        })
+      }
+
+      const isRemoteCall = args[0] === '--environment' && args[1] === 'desktop'
+      const cmdArgs = isRemoteCall ? args.slice(2) : args
+
+      if (cmdArgs[0] === 'plugin' && cmdArgs[1] === 'list') {
+        assert.equal(isRemoteCall, false, 'plugin list must stay scope=local')
+        return okJson({ plugins: [{ pluginKey: 'zhucl1006.needs-you-inbox', panels: [{ id: 'needs-you-inbox' }] }] })
+      }
+      if (cmdArgs[0] === 'plugin' && cmdArgs[1] === 'open') {
+        assert.equal(isRemoteCall, false, 'plugin open must stay scope=local')
+        return okJson({ ok: true })
+      }
+
+      if (isRemoteCall && remoteOffline) {
+        throw new InboxRpcError('unavailable', 'Remote environment desktop is offline or unreachable')
+      }
+
+      if (cmdArgs[0] === 'bot' && cmdArgs[1] === 'list') {
+        if (!isRemoteCall && delayLocalBotListMs > 0) {
+          await new Promise((r) => setTimeout(r, delayLocalBotListMs))
+        }
+        return okJson({
+          bots: [
+            {
+              id: isRemoteCall ? 'bot-remote' : 'bot-local',
+              name: isRemoteCall ? 'remote-dev-bot' : 'local-dev-bot',
+              paused: false
+            }
+          ]
+        })
+      }
+      if (cmdArgs[0] === 'bot' && cmdArgs[1] === 'item' && cmdArgs[2] === 'list') {
+        return okJson({
+          items: [
+            makeRawItem({
+              uid: isRemoteCall ? 'u-remote-1' : 'u-local-1',
+              number: isRemoteCall ? 88 : 11,
+              title: isRemoteCall ? '[PROJ-88] Remote approval task' : '[PROJ-11] Local approval task',
+              updatedAt: 2000
+            })
+          ],
+          nextCursor: null
+        })
+      }
+      if (cmdArgs[0] === 'bot' && cmdArgs[1] === 'item' && cmdArgs[2] === 'show') {
+        const num = Number(cmdArgs[3])
+        return okJson({
+          item: makeRawItem({
+            uid: num === 88 ? 'u-remote-1' : 'u-local-1',
+            number: num,
+            title: num === 88 ? '[PROJ-88] Remote approval task' : '[PROJ-11] Local approval task'
+          }),
+          events: []
+        })
+      }
+      if (cmdArgs[0] === 'orchestration' && cmdArgs[1] === 'inbox') {
+        return okJson({ messages: [] })
+      }
+      if (cmdArgs[0] === 'worktree' && cmdArgs[1] === 'ps') {
+        return okJson({ worktrees: [] })
+      }
+      if (cmdArgs[0] === 'bot' && cmdArgs[1] === 'chats') {
+        return okJson({ chats: [] })
+      }
+      if (cmdArgs[0] === 'repo' && cmdArgs[1] === 'list') {
+        return okJson({
+          repos: [
+            {
+              id: isRemoteCall ? 'repo-remote-1' : 'repo-local-1',
+              displayName: isRemoteCall ? 'remote-app' : 'local-app',
+              path: isRemoteCall ? '/srv/workspaces/remote-app' : tmpDir
+            }
+          ]
+        })
+      }
+      if (cmdArgs[0] === 'agent' && cmdArgs[1] === 'installed') {
+        return okJson({ agents: [{ id: 'codex', default: true }] })
+      }
+      if (cmdArgs[0] === 'agent' && cmdArgs[1] === 'launch') {
+        return okJson({ launched: true })
+      }
+      return okJson({})
+    })
+
+    const copiedTexts: string[] = []
+    workerModule.setWorkerTestDeps({
+      cliRunner: runner,
+      botsRootDir: botsDir,
+      clipboardWriter: async (txt) => {
+        copiedTexts.push(txt)
+      }
+    })
+
+    const host = mockHost({
+      settings: {
+        pollIntervalSeconds: 60,
+        notificationsEnabled: true,
+        targetEnvironment: 'local'
+      }
+    })
+
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      await flushAsync()
+      const localState = (await worker.request('inbox.getState')) as InboxSnapshot
+      assert.equal(localState.targetEnvironment, 'local')
+      assert.equal(localState.isRemoteEnvironment, false)
+      assert.equal(localState.availableEnvironments?.length, 1)
+      assert.equal(localState.availableEnvironments?.[0]?.name, 'desktop')
+      assert.equal(localState.items[0]?.uid, 'u-local-1')
+
+      // Switch to remote 'desktop' while a slow local poll is in-flight to verify epoch race protection
+      delayLocalBotListMs = 80
+      const staleLocalRefresh = worker.request('inbox.refresh')
+      const switchRes = (await worker.request('inbox.setTargetEnvironment', {
+        targetEnvironment: 'desktop'
+      })) as { ok: true; targetEnvironment: string; isRemoteEnvironment: boolean; snapshot: InboxSnapshot }
+      await staleLocalRefresh
+      await new Promise((r) => setTimeout(r, 100))
+
+      assert.equal(switchRes.ok, true)
+      assert.equal(switchRes.targetEnvironment, 'desktop')
+      assert.equal(switchRes.isRemoteEnvironment, true)
+      assert.equal(switchRes.snapshot.items[0]?.uid, 'u-remote-1')
+
+      const afterRaceState = (await worker.request('inbox.getState')) as InboxSnapshot
+      assert.equal(afterRaceState.targetEnvironment, 'desktop')
+      assert.equal(
+        afterRaceState.items[0]?.uid,
+        'u-remote-1',
+        'In-flight stale local poll must not overwrite newly switched remote environment state'
+      )
+
+      // Verify storage namespace isolation (local key vs remote namespaced key)
+      const storageState = host.data().storage
+      assert.ok(STORAGE_KEY_CACHED in storageState, 'local cache key must remain untouched')
+      assert.ok(
+        `${STORAGE_KEY_CACHED}::env:desktop` in storageState,
+        'remote cache must be stored under isolated env namespace'
+      )
+      assert.ok(
+        `${STORAGE_KEY_NOTIFIED}::env:desktop` in storageState,
+        'remote notification dedupe keys must be isolated from local'
+      )
+
+      // Verify command plugin open stays scope=local even when targetEnvironment is remote
+      await worker.command(COMMAND_OPEN_INBOX)
+
+      // Degradation 1: Bot avatars must NOT read local botsRootDir in remote mode
+      const remoteAvatars = (await worker.request('inbox.getBotAvatars', {
+        botIds: ['bot-dev']
+      })) as { avatars: Record<string, string> }
+      assert.deepEqual(remoteAvatars.avatars, {})
+
+      // Degradation 2: Token diagnostics must return remoteUnsupported without touching local SQLite
+      assert.equal(afterRaceState.items[0]?.tokenBadge?.remoteUnsupported, true)
+      const diag = (await worker.request('inbox.getTokenDiagnosis', {
+        pipelineKey: afterRaceState.items[0]!.pipelineKey ?? `needs:${afterRaceState.items[0]!.uid}`
+      })) as { remoteUnsupported?: boolean; remoteUnsupportedReason?: string }
+      assert.equal(diag.remoteUnsupported, true)
+      assert.ok(
+        diag.remoteUnsupportedReason?.includes('desktop') &&
+          diag.remoteUnsupportedReason?.includes('暂不支持跨机读取宿主机本地 SQLite Token 归因')
+      )
+
+      // Degradation 3: AGENTS.md local direct write hard-rejected; copy & remote chat launch succeed
+      const agentsCtx = (await worker.request('inbox.getAgentsMdContext', {})) as {
+        repos: Array<{ repoId: string; repoPath: string }>
+        localDirectWriteDisabled?: boolean
+      }
+      assert.equal(agentsCtx.localDirectWriteDisabled, true)
+      assert.equal(agentsCtx.repos[0]?.repoId, 'repo-remote-1')
+
+      let previewErrCode = ''
+      try {
+        await worker.request('inbox.previewAgentsMdWrite', {
+          repoId: 'repo-remote-1',
+          rules: [{ id: 'r1', title: 't', line: '- [防复发] test', reason: 'r', source: 'diagnostic_alert', alertCode: 'over_200k' }]
+        })
+      } catch (err) {
+        previewErrCode = (err as { code?: string }).code ?? ''
+      }
+      assert.equal(previewErrCode, 'unavailable', 'previewAgentsMdWrite must hard-reject in remote mode')
+
+      let applyErrCode = ''
+      try {
+        await worker.request('inbox.applyAgentsMdWrite', {
+          repoId: 'repo-remote-1',
+          rules: [{ id: 'r1', title: 't', line: '- [防复发] test', reason: 'r', source: 'diagnostic_alert', alertCode: 'over_200k' }],
+          expectedBaseSha256: null,
+          acknowledgeDirty: false
+        })
+      } catch (err) {
+        applyErrCode = (err as { code?: string }).code ?? ''
+      }
+      assert.equal(applyErrCode, 'unavailable', 'applyAgentsMdWrite must hard-reject in remote mode')
+
+      const copyRes = (await worker.request('inbox.copyAgentsMdRules', {
+        repoId: 'repo-remote-1',
+        rules: [{ id: 'r1', title: 't', line: '- [防复发] test', reason: 'r', source: 'diagnostic_alert', alertCode: 'over_200k' }]
+      })) as { ok: true }
+      assert.equal(copyRes.ok, true)
+      assert.equal(copiedTexts.length, 1)
+
+      const launchRes = (await worker.request('inbox.launchAgentsMdChat', {
+        repoId: 'repo-remote-1',
+        rules: [{ id: 'r1', title: 't', line: '- [防复发] test', reason: 'r', source: 'diagnostic_alert', alertCode: 'over_200k' }]
+      })) as { ok: true; repoPath: string }
+      assert.equal(launchRes.ok, true)
+      assert.equal(launchRes.repoPath, '/srv/workspaces/remote-app')
+      assert.equal(
+        recordedCalls.some((c) => c[0] === '--environment' && c[1] === 'desktop' && c[2] === 'agent' && c[3] === 'launch'),
+        true,
+        'launchAgentsMdChat in remote mode must route agent launch with --environment desktop'
+      )
+
+      // Remote offline fallback: preserve last cached snapshot of remote env + surface pollError
+      remoteOffline = true
+      const offlineSnap = (await worker.request('inbox.refresh')) as InboxSnapshot
+      assert.equal(offlineSnap.isRemoteEnvironment, true)
+      assert.ok(offlineSnap.pollError && offlineSnap.pollError.includes('offline'))
+      assert.equal(
+        offlineSnap.items[0]?.uid,
+        'u-remote-1',
+        'Remote offline failure must preserve last successful cached snapshot for that environment'
+      )
+
+      // Silent fallback when environment list fails on older Orca
+      envListShouldFail = true
+      remoteOffline = false
+      const backToLocal = (await worker.request('inbox.setTargetEnvironment', {
+        targetEnvironment: 'local'
+      })) as { ok: true; snapshot: InboxSnapshot }
+      assert.equal(backToLocal.ok, true)
+      assert.equal(backToLocal.snapshot.targetEnvironment, 'local')
+      assert.equal(backToLocal.snapshot.pollError, null)
+    } finally {
+      await worker.deactivate()
+      workerModule.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
+      await fs.rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('R1 regressions (P1 #2-#5 & P2 #7-#8): cross-env submitReply isolation, settings-before-event race, multi-step RPC switch abort, and partial vs offline pollErrorKind', async () => {
+    let delaySendMs = 0
+    let delayInstalledMs = 0
+    let desktopOffline = false
+    let failSecondRemoteBot = false
+    const launchedArgs: string[][] = []
+
+    const { runner } = createFakeRunner(async (args) => {
+      if (args[0] === 'environment' && args[1] === 'list') {
+        return okJson({
+          environments: [{ id: 'env-desktop-1', name: 'desktop', hostPlatform: 'linux' }]
+        })
+      }
+      const isRemote =
+        args[0] === '--environment' && (args[1] === 'desktop' || args[1] === 'offline-box')
+      const cmd = isRemote ? args.slice(2) : args
+
+      if (isRemote && desktopOffline) {
+        throw new InboxRpcError('unavailable', 'desktop is offline')
+      }
+
+      if (cmd[0] === 'bot' && cmd[1] === 'list') {
+        return okJson({
+          bots: isRemote
+            ? [
+                { id: 'bot-r1', name: 'remote-bot-1', paused: false },
+                { id: 'bot-r2', name: 'remote-bot-2', paused: false }
+              ]
+            : [{ id: 'bot-l1', name: 'local-bot-1', paused: false }]
+        })
+      }
+      if (cmd[0] === 'bot' && cmd[1] === 'item' && cmd[2] === 'list') {
+        const botId = cmd[cmd.indexOf('--bot') + 1]
+        if (isRemote && failSecondRemoteBot && botId === 'bot-r2') {
+          throw new InboxRpcError('action_failed', 'bot-r2 temporary timeout')
+        }
+        if (botId === 'bot-r2') {
+          return okJson({ items: [], nextCursor: null })
+        }
+        // Intentionally share the SAME uid across local and desktop to prove strict isolation!
+        return okJson({
+          items: [
+            makeRawItem({
+              uid: 'u-shared',
+              number: 42,
+              title: isRemote ? '[PROJ-42] Remote shared item' : '[PROJ-42] Local shared item',
+              updatedAt: 5000
+            })
+          ],
+          nextCursor: null
+        })
+      }
+      if (cmd[0] === 'bot' && cmd[1] === 'item' && cmd[2] === 'show') {
+        return okJson({
+          item: makeRawItem({
+            uid: 'u-shared',
+            number: 42,
+            version: 1,
+            title: isRemote ? '[PROJ-42] Remote shared item' : '[PROJ-42] Local shared item'
+          }),
+          events: []
+        })
+      }
+      if (cmd[0] === 'agent' && cmd[1] === 'send') {
+        if (delaySendMs > 0) {
+          await new Promise((r) => setTimeout(r, delaySendMs))
+        }
+        return okJson({ ok: true })
+      }
+      if (cmd[0] === 'repo' && cmd[1] === 'list') {
+        return okJson({
+          repos: [{ id: 'repo-r1', displayName: 'remote-repo', path: '/srv/remote-repo' }]
+        })
+      }
+      if (cmd[0] === 'agent' && cmd[1] === 'installed') {
+        if (delayInstalledMs > 0) {
+          await new Promise((r) => setTimeout(r, delayInstalledMs))
+        }
+        return okJson({ agents: [{ id: 'codex', default: true }] })
+      }
+      if (cmd[0] === 'agent' && cmd[1] === 'launch') {
+        launchedArgs.push([...args])
+        return okJson({ launched: true })
+      }
+      if (cmd[0] === 'orchestration' && cmd[1] === 'inbox') return okJson({ messages: [] })
+      if (cmd[0] === 'worktree' && cmd[1] === 'ps') return okJson({ worktrees: [] })
+      if (cmd[0] === 'bot' && cmd[1] === 'chats') return okJson({ chats: [] })
+      return okJson({})
+    })
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner })
+    const host = mockHost({
+      settings: {
+        pollIntervalSeconds: 60,
+        notificationsEnabled: false,
+        targetEnvironment: 'local'
+      }
+    })
+    let forcedSettingsTargetEnv: string | null = null
+    const origDefault = workerModule.default
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          const origGet = orca.settings.get.bind(orca.settings)
+          const wrappedOrca: OrcaWorkerApi = {
+            ...orca,
+            settings: {
+              ...orca.settings,
+              async get() {
+                const raw = await origGet()
+                if (forcedSettingsTargetEnv !== null) {
+                  return { ...raw, targetEnvironment: forcedSettingsTargetEnv }
+                }
+                return raw
+              }
+            }
+          }
+          return origDefault(wrappedOrca)
+        },
+        deactivate: workerModule.deactivate
+      },
+      { host }
+    )
+    try {
+      await flushAsync()
+      const initLocal = (await worker.request('inbox.getState')) as InboxSnapshot
+      assert.equal(initLocal.items[0]?.uid, 'u-shared')
+
+      // P1 #2: Start submitReply on local (delayed), switch to desktop mid-flight
+      delaySendMs = 60
+      const submitPromise = worker.request('inbox.submitReply', {
+        uid: 'u-shared',
+        itemNumber: 42,
+        botId: 'bot-l1',
+        chatId: initLocal.items[0]!.chatId,
+        expectedVersion: initLocal.items[0]!.version,
+        expectedAskEventId: initLocal.items[0]!.askEventId,
+        submissionId: 'sub-cross-env-1',
+        answers: [],
+        customText: 'Approve local only'
+      })
+      await new Promise((r) => setTimeout(r, 15))
+      await worker.request('inbox.setTargetEnvironment', { targetEnvironment: 'desktop' })
+      await submitPromise
+      delaySendMs = 0
+
+      // Verify local Pending-Ack was saved in local storage, while desktop snapshot & replied storage stay clean!
+      const storageState = host.data().storage
+      assert.ok(
+        storageState[STORAGE_KEY_REPLIED] && 'u-shared' in (storageState[STORAGE_KEY_REPLIED] as Record<string, unknown>),
+        'Original local environment must keep its 120s replied buffer'
+      )
+      const desktopReplied = storageState[`${STORAGE_KEY_REPLIED}::env:desktop`] as Record<string, unknown> | undefined
+      assert.equal(
+        Boolean(desktopReplied && 'u-shared' in desktopReplied),
+        false,
+        'New remote environment must not be polluted by in-flight local reply'
+      )
+      const desktopSnap = (await worker.request('inbox.getState')) as InboxSnapshot
+      assert.equal(
+        desktopSnap.items[0]?.uid,
+        'u-shared',
+        'Active desktop snapshot item with same uid must not be removed by local reply'
+      )
+
+      // P2 #8: Partial remote Bot failure sets pollErrorKind='partial' (not 'offline')
+      failSecondRemoteBot = true
+      const partialSnap = (await worker.request('inbox.refresh')) as InboxSnapshot
+      assert.ok(partialSnap.pollError && partialSnap.pollError.includes('部分 Bot 轮询失败'))
+      assert.equal(partialSnap.pollErrorKind, 'partial')
+      failSecondRemoteBot = false
+
+      // P1 #5: Multi-step RPC (launchAgentsMdChat) aborts cleanly when environment switches mid-flight
+      delayInstalledMs = 60
+      const launchPromise = worker.request('inbox.launchAgentsMdChat', {
+        repoId: 'repo-r1',
+        rules: [
+          {
+            id: 'r1',
+            title: 'Rule',
+            line: '- [防复发] test',
+            reason: 'test',
+            source: 'diagnostic_alert',
+            alertCode: 'over_200k'
+          }
+        ]
+      })
+      await new Promise((r) => setTimeout(r, 15))
+      await worker.request('inbox.setTargetEnvironment', { targetEnvironment: 'local' })
+      let launchErrCode = ''
+      try {
+        await launchPromise
+      } catch (err) {
+        launchErrCode = (err as { code?: string }).code ?? ''
+      }
+      delayInstalledMs = 0
+      assert.equal(launchErrCode, 'conflict', 'launchAgentsMdChat must abort with conflict when env switches mid-flight')
+      assert.equal(launchedArgs.length, 0, 'agent launch must never execute on the newly switched environment')
+
+      // P1 #3: Host settings mutated to brand-new offline remote env BEFORE onDidChange -> poll syncs cleanly without leaking local items into its cache
+      desktopOffline = true
+      forcedSettingsTargetEnv = 'offline-box'
+      const offlineAfterSettingSnap = (await worker.request('inbox.refresh')) as InboxSnapshot
+      forcedSettingsTargetEnv = null
+      assert.equal(offlineAfterSettingSnap.targetEnvironment, 'offline-box')
+      assert.equal(offlineAfterSettingSnap.pollErrorKind, 'offline')
+      assert.equal(
+        offlineAfterSettingSnap.items.length,
+        0,
+        'Local items must NEVER bleed into offline remote snapshot when settings change before onDidChange'
+      )
+    } finally {
+      await worker.deactivate()
+      workerModule.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
+    }
+  })
+
+  test('R2 regressions (P1-2, P1-3 & New P1): stale settings.get never reverts env, poll self-switch preserves timer & prevents concurrency, and settings.get rejection produces error snapshot with zero unhandledRejection', async () => {
+    // 1. P1-2: Out-of-order slow settings.get returning old env 'local' after manual switch to 'desktop'
+    let holdSettingsGet = false
+    let releaseStaleSettingsGet: (() => void) | null = null
+    let settingsTargetEnv = 'local'
+    let remoteBotListCount = 0
+    let activeRemotePolls = 0
+    let maxConcurrentRemotePolls = 0
+    let rejectSettingsWithPermission = false
+
+    const { runner } = createFakeRunner(async (args) => {
+      if (args[0] === 'environment' && args[1] === 'list') {
+        return okJson({
+          environments: [{ id: 'env-desktop-1', name: 'desktop', hostPlatform: 'linux' }]
+        })
+      }
+      const isRemote = args[0] === '--environment' && args[1] === 'desktop'
+      const cmd = isRemote ? args.slice(2) : args
+
+      if (cmd[0] === 'bot' && cmd[1] === 'list') {
+        if (isRemote) {
+          remoteBotListCount += 1
+          activeRemotePolls += 1
+          if (activeRemotePolls > maxConcurrentRemotePolls) {
+            maxConcurrentRemotePolls = activeRemotePolls
+          }
+          await new Promise((r) => setTimeout(r, 15))
+          activeRemotePolls -= 1
+        }
+        return okJson({
+          bots: [{ id: isRemote ? 'bot-r1' : 'bot-l1', name: isRemote ? 'remote-bot' : 'local-bot', paused: false }]
+        })
+      }
+      if (cmd[0] === 'bot' && cmd[1] === 'item' && cmd[2] === 'list') {
+        return okJson({
+          items: [
+            makeRawItem({
+              uid: isRemote ? 'u-r2-remote' : 'u-r2-local',
+              number: isRemote ? 99 : 19,
+              title: isRemote ? '[PROJ-99] Remote item' : '[PROJ-19] Local item'
+            })
+          ],
+          nextCursor: null
+        })
+      }
+      if (cmd[0] === 'bot' && cmd[1] === 'item' && cmd[2] === 'show') {
+        const num = Number(cmd[3])
+        return okJson({
+          item: makeRawItem({
+            uid: num === 99 ? 'u-r2-remote' : 'u-r2-local',
+            number: num,
+            title: num === 99 ? '[PROJ-99] Remote item' : '[PROJ-19] Local item'
+          }),
+          events: []
+        })
+      }
+      if (cmd[0] === 'orchestration' && cmd[1] === 'inbox') return okJson({ messages: [] })
+      if (cmd[0] === 'worktree' && cmd[1] === 'ps') return okJson({ worktrees: [] })
+      if (cmd[0] === 'bot' && cmd[1] === 'chats') return okJson({ chats: [] })
+      return okJson({})
+    })
+
+    const origSetTimeout = globalThis.setTimeout
+    const fastTimerPatch = ((fn: (...a: unknown[]) => void, delay?: number, ...rest: unknown[]) => {
+      const scaled = delay === 5000 ? 30 : delay
+      return origSetTimeout(fn, scaled, ...rest)
+    }) as unknown as typeof setTimeout
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    const procEmitter = process as unknown as {
+      on(event: string, listener: (reason: unknown) => void): void
+      off(event: string, listener: (reason: unknown) => void): void
+    }
+    procEmitter.on('unhandledRejection', onUnhandled)
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner })
+    const host = mockHost({
+      settings: {
+        pollIntervalSeconds: 5,
+        notificationsEnabled: false,
+        targetEnvironment: 'local'
+      }
+    })
+    const origDefault = workerModule.default
+
+    globalThis.setTimeout = fastTimerPatch
+    const worker = await mountWorker(
+      {
+        default(orca: OrcaWorkerApi) {
+          const origGet = orca.settings.get.bind(orca.settings)
+          const origSet = orca.settings.set.bind(orca.settings)
+          const wrappedOrca: OrcaWorkerApi = {
+            ...orca,
+            settings: {
+              ...orca.settings,
+              async get() {
+                if (rejectSettingsWithPermission) {
+                  const err = new Error('Permission denied for settings:own') as Error & { code: string }
+                  err.code = 'capability_denied'
+                  throw err
+                }
+                if (holdSettingsGet) {
+                  holdSettingsGet = false
+                  const staleSnapshot = {
+                    pollIntervalSeconds: 5,
+                    notificationsEnabled: false,
+                    targetEnvironment: 'local'
+                  }
+                  await new Promise<void>((resolve) => {
+                    releaseStaleSettingsGet = resolve
+                  })
+                  return staleSnapshot
+                }
+                const raw = await origGet()
+                return { ...raw, targetEnvironment: settingsTargetEnv }
+              },
+              async set(key, value) {
+                if (key === 'targetEnvironment' && typeof value === 'string') {
+                  settingsTargetEnv = value
+                }
+                return origSet(key, value)
+              }
+            }
+          }
+          return origDefault(wrappedOrca)
+        },
+        deactivate: workerModule.deactivate
+      },
+      { host }
+    )
+
+    try {
+      await flushAsync()
+
+      // P1-2: Start a refresh whose settings.get() hangs and will return stale 'local'
+      holdSettingsGet = true
+      const staleRefreshPromise = worker.request('inbox.refresh')
+      await new Promise((r) => origSetTimeout(r, 15))
+      // While stale settings.get() is in-flight, user explicitly switches to 'desktop'
+      await worker.request('inbox.setTargetEnvironment', { targetEnvironment: 'desktop' })
+      // Now release stale settings.get() returning 'local'
+      const releaseFn = releaseStaleSettingsGet as (() => void) | null
+      releaseFn?.()
+      await staleRefreshPromise
+      await new Promise((r) => origSetTimeout(r, 25))
+
+      const afterStaleRead = (await worker.request('inbox.getState')) as InboxSnapshot
+      assert.equal(
+        afterStaleRead.targetEnvironment,
+        'desktop',
+        'Out-of-order stale settings.get returning local must NOT revert active environment from desktop'
+      )
+      assert.equal(afterStaleRead.items[0]?.uid, 'u-r2-remote')
+
+      // P1-3: Switch back to local, then mutate settingsTargetEnv to 'desktop' WITHOUT firing onDidChange.
+      // Verify poll self-switches cleanly, prevents concurrent same-epoch polls, AND keeps timer polling alive!
+      await worker.request('inbox.setTargetEnvironment', { targetEnvironment: 'local' })
+      remoteBotListCount = 0
+      maxConcurrentRemotePolls = 0
+      settingsTargetEnv = 'desktop'
+
+      // Trigger two overlapping refreshes right as poll self-switches to desktop
+      const [r1, r2] = await Promise.all([
+        worker.request('inbox.refresh') as Promise<InboxSnapshot>,
+        worker.request('inbox.refresh') as Promise<InboxSnapshot>
+      ])
+      assert.equal(r1.targetEnvironment, 'desktop')
+      assert.equal(r2.targetEnvironment, 'desktop')
+      assert.equal(maxConcurrentRemotePolls, 1, 'Self-switch must preserve inFlightPoll handle so concurrent refreshes dedupe')
+
+      const countAfterFirstSwitchPoll = remoteBotListCount
+      // Wait for at least 2 scheduled timer ticks (30ms each) to verify timer was NOT killed
+      await new Promise((r) => origSetTimeout(r, 110))
+      assert.ok(
+        remoteBotListCount > countAfterFirstSwitchPoll,
+        `Scheduled polling must continue after poll self-switch (before=${countAfterFirstSwitchPoll}, after=${remoteBotListCount})`
+      )
+      assert.equal(maxConcurrentRemotePolls, 1, 'Scheduled polls after self-switch must never overlap concurrently')
+
+      // New P1 (#4): settings.get() rejects with capability_denied -> no unhandledRejection, updates error snapshot & statusBar
+      rejectSettingsWithPermission = true
+      // Let any previously started scheduled timer poll finish so this refresh triggers settings.get()
+      await new Promise((r) => origSetTimeout(r, 25))
+      const errSnap = (await worker.request('inbox.refresh')) as InboxSnapshot
+      await new Promise((r) => origSetTimeout(r, 40))
+      assert.equal(unhandled.length, 0, 'settings.get rejection must never cause an unhandledRejection')
+      assert.ok(errSnap.pollError && errSnap.pollError.length > 0, 'settings.get rejection must surface in pollError')
+      const statusCalls = host.callsOf('statusBar.update') as Array<{ tone?: string }>
+      assert.equal(
+        statusCalls[statusCalls.length - 1]?.tone,
+        'danger',
+        'statusBar must reflect danger tone on settings.get rejection'
+      )
+    } finally {
+      globalThis.setTimeout = origSetTimeout
+      procEmitter.off('unhandledRejection', onUnhandled)
+      await worker.deactivate()
+      workerModule.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
+    }
+  })
+
+  test('Remote shadow bot filtering (bot.server), per-environment completed-unread isolation, and remote openChat focused:false notice', async () => {
+    const T0 = 1_777_100_000_000
+    let currentNow = T0
+    const queriedBots: string[] = []
+    let remotePhase = 1
+
+    const { runner } = createFakeRunner((args) => {
+      if (args[0] === 'environment' && args[1] === 'list') {
+        return okJson({
+          environments: [{ id: 'env-desktop', name: 'desktop', hostPlatform: 'win32' }]
+        })
+      }
+      const isRemote = args[0] === '--environment' && args[1] === 'desktop'
+      const cmd = args[0] === '--environment' ? args.slice(2) : args
+
+      if (cmd[0] === 'bot' && cmd[1] === 'list') {
+        if (!isRemote) {
+          return okJson({
+            bots: [
+              { id: 'bot-local-1', name: 'local-dev', paused: false },
+              {
+                id: 'shadow-uuid-desktop-1',
+                name: 'desktop-shadow-bot',
+                paused: false,
+                server: { name: 'desktop', on: 'desktop' }
+              }
+            ]
+          })
+        }
+        return okJson({
+          bots: [{ id: 'bot-desktop-1', name: 'desktop-dev', paused: false }]
+        })
+      }
+      if (cmd[0] === 'bot' && cmd[1] === 'item' && cmd[2] === 'list') {
+        const botId = cmd[cmd.indexOf('--bot') + 1]
+        queriedBots.push(botId)
+        if (botId === 'shadow-uuid-desktop-1') {
+          throw new Error('No bot named shadow-uuid-desktop-1')
+        }
+        const status = cmd.includes('--status') ? cmd[cmd.indexOf('--status') + 1] : ''
+        const isDoneQuery = !status || status === 'all' || status.includes('done') || status.includes('closed')
+        if (isDoneQuery && botId === 'bot-local-1') {
+          return okJson({
+            items: [
+              {
+                uid: 'local-done-1',
+                number: 101,
+                title: '[PROJ-101] Local done item',
+                status: 'done',
+                updatedAt: T0 - 10_000,
+                closedAt: T0 - 10_000,
+                closeNote: 'Local done',
+                chat: { id: 'chat-local-101', kind: 'topic', title: 'PROJ-101' }
+              }
+            ]
+          })
+        }
+        if (isDoneQuery && botId === 'bot-desktop-1') {
+          const items = [
+            {
+              uid: 'desktop-done-1',
+              number: 201,
+              title: '[PROJ-201] Desktop old done',
+              status: 'done',
+              updatedAt: T0 - 5_000,
+              closedAt: T0 - 5_000,
+              closeNote: 'Desktop old',
+              chat: { id: 'chat-desk-201', kind: 'topic', title: 'PROJ-201' }
+            }
+          ]
+          if (remotePhase >= 2) {
+            items.push({
+              uid: 'desktop-done-2',
+              number: 202,
+              title: '[PROJ-202] Desktop newly done',
+              status: 'done',
+              updatedAt: T0 + 50_000,
+              closedAt: T0 + 50_000,
+              closeNote: 'Desktop new',
+              chat: { id: 'chat-desk-202', kind: 'topic', title: 'PROJ-202' }
+            })
+          }
+          return okJson({ items })
+        }
+        return okJson({ items: [] })
+      }
+      if (cmd[0] === 'bot' && cmd[1] === 'chats' && cmd[2] === 'open') {
+        return okJson({ focused: false })
+      }
+      if (cmd[0] === 'bot' && cmd[1] === 'inbox') return okJson({ messages: [] })
+      if (cmd[0] === 'worktree' && cmd[1] === 'ps') return okJson({ worktrees: [] })
+      if (cmd[0] === 'bot' && cmd[1] === 'chats') return okJson({ chats: [] })
+      return okJson({})
+    })
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => currentNow })
+    const host = mockHost({
+      settings: { pollIntervalSeconds: 60, notificationsEnabled: false, targetEnvironment: 'local' }
+    })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      // 1. Local poll filters out shadow-uuid-desktop-1 (zero No bot named errors)
+      const localSnap = await worker.request('inbox.refresh')
+      assert.equal(localSnap.pollError, null)
+      assert.equal(queriedBots.includes('shadow-uuid-desktop-1'), false, 'shadow bot with server field must be filtered out')
+      assert.equal(localSnap.unreadCompletedCount, 0)
+      assert.ok(host.data().storage['inbox.completedReadWatermarks.v1'])
+
+      // 2. Switch to remote 'desktop' -> independent cold-start watermark bucket under ::env:desktop
+      currentNow = T0 + 20_000
+      const deskSnap1 = (await (
+        worker as unknown as {
+          request: (name: string, input?: unknown) => Promise<{ snapshot: InboxSnapshot }>
+        }
+      ).request('inbox.setTargetEnvironment', { targetEnvironment: 'desktop' })).snapshot
+      assert.equal(deskSnap1.unreadCompletedCount, 0)
+      assert.ok(host.data().storage['inbox.completedReadWatermarks.v1::env:desktop'])
+
+      // 3. New desktop completion marks unread on desktop only, without leaking to local
+      remotePhase = 2
+      currentNow = T0 + 60_000
+      const deskSnap2 = await worker.request('inbox.refresh')
+      assert.equal(deskSnap2.unreadCompletedCount, 1)
+
+      // 4. Remote openChat with focused:false returns friendly cross-machine notice
+      const openRes = await (
+        worker as unknown as {
+          request: (
+            name: string,
+            input?: unknown
+          ) => Promise<{ ok: boolean; focused?: boolean; notice?: string }>
+        }
+      ).request('inbox.openChat', { botId: 'bot-desktop-1', chatId: 'chat-desk-202' })
+      assert.equal(openRes.ok, true)
+      assert.equal(openRes.focused, false)
+      assert.ok(openRes.notice && openRes.notice.includes('远端'))
+
+      // 5. Switch back to local -> local unreadCompletedCount remains 0
+      const localSnap2 = (await (
+        worker as unknown as {
+          request: (name: string, input?: unknown) => Promise<{ snapshot: InboxSnapshot }>
+        }
+      ).request('inbox.setTargetEnvironment', { targetEnvironment: 'local' })).snapshot
+      assert.equal(localSnap2.unreadCompletedCount, 0)
+    } finally {
+      await worker.deactivate()
+      workerModule.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
+    }
+  })
+})

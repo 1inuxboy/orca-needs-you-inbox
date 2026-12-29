@@ -33,6 +33,13 @@ export const DEFAULT_NOTIFICATIONS_ENABLED = true
 export const DEFAULT_COLOR_THEME = 'classic' as const
 export const VALID_COLOR_THEMES = ['classic', 'restrained'] as const
 export type ColorTheme = (typeof VALID_COLOR_THEMES)[number]
+export const DEFAULT_TARGET_ENVIRONMENT = 'local'
+
+export type OrcaEnvironmentOption = {
+  id: string
+  name: string
+  hostPlatform?: string | null
+}
 
 export type InboxOption = {
   label: string
@@ -156,6 +163,7 @@ export type PipelineTokenBadgeSummary = {
   nodeSummaries?: TokenRelayNodeSummary[]
   reusedSessionCount?: number
   reusedPrimaryTaskKeys?: string[]
+  remoteUnsupported?: boolean
 }
 
 export type TokenCacheBreakCategory = 'ttl_expired' | 'hot_prefix_break'
@@ -285,6 +293,9 @@ export type PipelineTokenDiagnosisDetail = {
   relayNodeSummaries?: TokenRelayNodeSummary[]
   optimizationPrompt: string
   diagnosticRules?: AgentsMdGuardrailRule[]
+  remoteUnsupported?: boolean
+  remoteEnvironmentName?: string | null
+  remoteUnsupportedReason?: string | null
 }
 
 export type AgentsMdRuleSource = 'diagnostic_alert'
@@ -313,6 +324,8 @@ export type GetAgentsMdContextResult = {
   repos: RegisteredRepoOption[]
   inferredRepoId: string | null
   diagnosticRules: AgentsMdGuardrailRule[]
+  localDirectWriteDisabled?: boolean
+  localDirectWriteDisabledReason?: string | null
 }
 
 export type CopyAgentsMdRulesInput = {
@@ -475,6 +488,8 @@ export type InboxItem = {
   tokenBadge?: PipelineTokenBadgeSummary | null
 }
 
+export type InboxPollErrorKind = 'offline' | 'partial'
+
 export type InboxSnapshot = {
   items: InboxItem[]
   activePipelines: ActivePipelineItem[]
@@ -483,10 +498,14 @@ export type InboxSnapshot = {
   unreadCompletedCount?: number
   lastSyncedAt: number | null
   pollError: string | null
+  pollErrorKind?: InboxPollErrorKind | null
   partialWarnings: string[]
   pollIntervalSeconds: number
   notificationsEnabled: boolean
   colorTheme?: ColorTheme
+  targetEnvironment?: string
+  availableEnvironments?: OrcaEnvironmentOption[]
+  isRemoteEnvironment?: boolean
 }
 
 export type SnapshotRequestInput = {
@@ -524,6 +543,8 @@ export type OpenChatInput = {
 
 export type OpenChatResult = {
   ok: true
+  focused?: boolean
+  notice?: string
 }
 
 export type FocusWorkerInput = {
@@ -581,6 +602,17 @@ export type MarkCompletedReadResult = {
   ok: true
   markedCount: number
   unreadCompletedCount: number
+  snapshot: InboxSnapshot
+}
+
+export type SetTargetEnvironmentInput = {
+  targetEnvironment: string
+}
+
+export type SetTargetEnvironmentResult = {
+  ok: true
+  targetEnvironment: string
+  isRemoteEnvironment: boolean
   snapshot: InboxSnapshot
 }
 
@@ -655,6 +687,10 @@ declare module 'orca' {
     'inbox.markCompletedRead': {
       input: MarkCompletedReadInput | undefined
       output: MarkCompletedReadResult
+    }
+    'inbox.setTargetEnvironment': {
+      input: SetTargetEnvironmentInput
+      output: SetTargetEnvironmentResult
     }
     'inbox.getTokenDiagnosis': { input: GetTokenDiagnosisInput; output: PipelineTokenDiagnosisDetail }
     'inbox.copyDiagnosticPrompt': {

@@ -104,6 +104,12 @@ describe('REQ-31 marketplace manifest & README metadata consistency', () => {
       const stat = await fs.stat(path.join(REPO_ROOT, relPath))
       assert.ok(stat.isFile() && stat.size > 0, `Asset or entry file must exist and be non-empty: ${relPath}`)
     }
+
+    const settings = (contributes?.settings as Array<Record<string, unknown>>) ?? []
+    const targetEnvSetting = settings.find((s) => s.key === 'targetEnvironment')
+    assert.ok(targetEnvSetting, 'orca-plugin.json must declare targetEnvironment setting')
+    assert.equal(targetEnvSetting.type, 'string')
+    assert.equal(targetEnvSetting.default, 'local')
   })
 
   test('AC-01 & AC-03: README.md and docs/README.md cover all v0.7.11 capabilities, omit retired features, and have zero dead links or leaked local paths', async () => {

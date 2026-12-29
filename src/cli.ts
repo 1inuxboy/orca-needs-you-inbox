@@ -3,9 +3,57 @@ import { statSync } from 'node:fs'
 import * as path from 'node:path'
 import { InboxRpcError } from './protocol.ts'
 
+export type CliScope = 'target' | 'local'
+
 export type CliExecOptions = {
   timeoutMs: number
   signal?: AbortSignal
+  environment?: string
+  scope?: CliScope
+}
+
+export function normalizeCliEnvironment(raw?: string | null): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined
+  }
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.toLowerCase() === 'local') {
+    return undefined
+  }
+  return trimmed
+}
+
+export function hasEnvironmentFlag(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === '--environment' || arg.startsWith('--environment=')) {
+      return true
+    }
+  }
+  return false
+}
+
+export function injectEnvironmentArgs(
+  args: readonly string[],
+  options?: { environment?: string | null; scope?: CliScope; explicitLocal?: boolean }
+): string[] {
+  if (hasEnvironmentFlag(args)) {
+    return [...args]
+  }
+  const isEnvironmentSubcommand = args[0] === 'environment'
+  if (options?.scope === 'local') {
+    if (options.explicitLocal && !isEnvironmentSubcommand) {
+      return ['--environment', 'local', ...args]
+    }
+    return [...args]
+  }
+  const targetEnv = normalizeCliEnvironment(options?.environment)
+  if (!targetEnv) {
+    if (options?.explicitLocal && !isEnvironmentSubcommand) {
+      return ['--environment', 'local', ...args]
+    }
+    return [...args]
+  }
+  return ['--environment', targetEnv, ...args]
 }
 
 export type CliExecResult = {
@@ -51,6 +99,8 @@ export type ResolveOrcaBinaryOptions = {
 
 export type NodeCliRunnerOptions = ResolveOrcaBinaryOptions & {
   execFileFn?: typeof execFile
+  environment?: string
+  getEnvironment?: () => string | undefined
 }
 
 function isExistingFile(candidate: string): boolean {
@@ -290,7 +340,15 @@ export function buildCliChildEnv(
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = {}
   for (const [key, value] of Object.entries(baseEnv)) {
-    if (value === undefined || key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') {
+    if (value === undefined) {
+      continue
+    }
+    const upper = key.toUpperCase()
+    if (
+      upper === 'ELECTRON_RUN_AS_NODE' ||
+      upper === 'ORCA_ENVIRONMENT' ||
+      upper === 'ORCA_PAIRING_CODE'
+    ) {
       continue
     }
     env[key] = value
@@ -303,11 +361,27 @@ export function createNodeCliRunner(runnerOptions: NodeCliRunnerOptions = {}): C
   const execFileImpl = runnerOptions.execFileFn ?? execFile
   return {
     exec(args, options) {
+      const hasExplicitRouting =
+        options.scope !== undefined ||
+        options.environment !== undefined ||
+        runnerOptions.getEnvironment !== undefined ||
+        runnerOptions.environment !== undefined
+      const effectiveEnv =
+        options.environment !== undefined
+          ? options.environment
+          : runnerOptions.getEnvironment
+            ? runnerOptions.getEnvironment()
+            : runnerOptions.environment
+      const finalArgs = injectEnvironmentArgs(args, {
+        environment: effectiveEnv,
+        scope: options.scope,
+        explicitLocal: hasExplicitRouting
+      })
       const childEnv = buildCliChildEnv(runnerOptions.env ?? process.env)
       return new Promise((resolve, reject) => {
         execFileImpl(
           binary,
-          [...args],
+          finalArgs,
           {
             timeout: options.timeoutMs,
             signal: options.signal,
@@ -372,7 +446,11 @@ export async function runOrcaJson<T>(
   args: readonly string[],
   options: CliExecOptions
 ): Promise<CliEnvelope<T>> {
-  const { stdout, stderr } = await runner.exec(args, options)
+  const finalArgs = injectEnvironmentArgs(args, {
+    environment: options.environment,
+    scope: options.scope
+  })
+  const { stdout, stderr } = await runner.exec(finalArgs, options)
   const trimmed = stdout.trim()
   if (!trimmed) {
     throw new InboxRpcError('action_failed', stderr.trim() || 'orca CLI 未返回有效 JSON。')

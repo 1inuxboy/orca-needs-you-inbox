@@ -330,6 +330,14 @@ export function bootstrapPanel() {
 
     if (
       target instanceof HTMLSelectElement &&
+      target.dataset.action === 'set-target-environment'
+    ) {
+      void ctrl.setTargetEnvironment(target.value)
+      return
+    }
+
+    if (
+      target instanceof HTMLSelectElement &&
       target.dataset.action === 'select-agents-repo'
     ) {
       const scopeKey = target.dataset.scopeKey ?? ''
@@ -450,6 +458,12 @@ export function bootstrapPanel() {
     if (action === 'toggle-bot-pills') {
       ev.preventDefault()
       ctrl.toggleBotPillsExpanded()
+      return
+    }
+
+    if (action === 'switch-to-local-env') {
+      ev.preventDefault()
+      void ctrl.setTargetEnvironment('local')
       return
     }
 

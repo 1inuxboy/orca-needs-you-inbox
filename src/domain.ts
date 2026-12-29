@@ -3,6 +3,7 @@ import {
   DEFAULT_COLOR_THEME,
   DEFAULT_NOTIFICATIONS_ENABLED,
   DEFAULT_POLL_INTERVAL_SECONDS,
+  DEFAULT_TARGET_ENVIRONMENT,
   InboxRpcError,
   MAX_BRANCH_CHARS,
   MAX_CACHED_CONTEXT_CHARS,
@@ -32,6 +33,7 @@ import {
   type InboxQuestion,
   type InboxSnapshot,
   type NotifiedKeysMap,
+  type OrcaEnvironmentOption,
   type PipelineTriggerKind,
   type RelayNode,
   type RelayNodeItemStatus,
@@ -176,7 +178,10 @@ export function ensureSafeInboxSnapshot(
       partialWarnings: [],
       pollIntervalSeconds: settings.pollIntervalSeconds,
       notificationsEnabled: settings.notificationsEnabled,
-      colorTheme: settings.colorTheme
+      colorTheme: settings.colorTheme,
+      targetEnvironment: settings.targetEnvironment,
+      availableEnvironments: [],
+      isRemoteEnvironment: isRemoteTargetEnvironment(settings.targetEnvironment)
     }
   }
 
@@ -262,6 +267,19 @@ export function ensureSafeInboxSnapshot(
     (acc, pipe) => acc + (pipe.isUnreadCompleted === true ? 1 : 0),
     0
   )
+  const targetEnvironment =
+    typeof obj.targetEnvironment === 'string' && obj.targetEnvironment.trim()
+      ? normalizeTargetEnvironment(obj.targetEnvironment)
+      : settings.targetEnvironment
+  const availableEnvironments = normalizeAvailableEnvironments(obj.availableEnvironments)
+
+  const pollError = typeof obj.pollError === 'string' ? obj.pollError : null
+  const pollErrorKind =
+    pollError === null
+      ? null
+      : obj.pollErrorKind === 'offline' || obj.pollErrorKind === 'partial'
+        ? obj.pollErrorKind
+        : null
 
   const assembled: InboxSnapshot = {
     items,
@@ -270,7 +288,8 @@ export function ensureSafeInboxSnapshot(
     completedPipelines,
     unreadCompletedCount,
     lastSyncedAt: toFiniteNumberOrNull(obj.lastSyncedAt),
-    pollError: typeof obj.pollError === 'string' ? obj.pollError : null,
+    pollError,
+    pollErrorKind,
     partialWarnings: Array.isArray(obj.partialWarnings)
       ? obj.partialWarnings.filter((w): w is string => typeof w === 'string')
       : [],
@@ -281,7 +300,10 @@ export function ensureSafeInboxSnapshot(
       typeof obj.notificationsEnabled === 'boolean'
         ? obj.notificationsEnabled
         : settings.notificationsEnabled,
-    colorTheme: isValidColorTheme(obj.colorTheme) ? obj.colorTheme : settings.colorTheme
+    colorTheme: isValidColorTheme(obj.colorTheme) ? obj.colorTheme : settings.colorTheme,
+    targetEnvironment,
+    availableEnvironments,
+    isRemoteEnvironment: isRemoteTargetEnvironment(targetEnvironment)
   }
 
   return sanitizeJsonValue(assembled)
@@ -291,6 +313,30 @@ export type RawBotSummary = {
   id: string
   name: string
   paused?: boolean
+  server?: { name?: string | null; on?: string | null } | string | null
+}
+
+/**
+ * Returns true when a `bot list` entry represents a paired remote server's shadow bot
+ * (e.g. `{ server: { name: "desktop", on: "desktop" } }`) which must not be polled as a local bot.
+ */
+export function isRemoteShadowBot(bot: RawBotSummary | null | undefined): boolean {
+  if (!bot || typeof bot !== 'object') {
+    return false
+  }
+  const srv = bot.server
+  if (!srv) {
+    return false
+  }
+  if (typeof srv === 'string') {
+    return srv.trim().length > 0
+  }
+  if (typeof srv === 'object' && !Array.isArray(srv)) {
+    const name = typeof srv.name === 'string' ? srv.name.trim() : ''
+    const on = typeof srv.on === 'string' ? srv.on.trim() : ''
+    return name.length > 0 || on.length > 0
+  }
+  return false
 }
 
 export type RawQuestionReply = {
@@ -531,6 +577,103 @@ export type PluginSettingsValues = {
   pollIntervalSeconds: number
   notificationsEnabled: boolean
   colorTheme: ColorTheme
+  targetEnvironment: string
+}
+
+export function normalizeTargetEnvironment(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    return DEFAULT_TARGET_ENVIRONMENT
+  }
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.toLowerCase() === DEFAULT_TARGET_ENVIRONMENT) {
+    return DEFAULT_TARGET_ENVIRONMENT
+  }
+  return trimmed
+}
+
+export function isRemoteTargetEnvironment(targetEnvironment: string | null | undefined): boolean {
+  return normalizeTargetEnvironment(targetEnvironment) !== DEFAULT_TARGET_ENVIRONMENT
+}
+
+export function buildEnvStorageKey(
+  baseKey: string,
+  targetEnvironment: string | null | undefined
+): string {
+  const normalized = normalizeTargetEnvironment(targetEnvironment)
+  if (normalized === DEFAULT_TARGET_ENVIRONMENT) {
+    return baseKey
+  }
+  return `${baseKey}::env:${encodeURIComponent(normalized.toLowerCase())}`
+}
+
+export function normalizeAvailableEnvironments(raw: unknown): OrcaEnvironmentOption[] {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const seen = new Set<string>()
+  const out: OrcaEnvironmentOption[] = []
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      continue
+    }
+    const rec = entry as Record<string, unknown>
+    const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+    const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+    const key = id || name
+    if (!key || seen.has(key)) {
+      continue
+    }
+    seen.add(key)
+    const hostPlatform =
+      typeof rec.hostPlatform === 'string' && rec.hostPlatform.trim()
+        ? rec.hostPlatform.trim()
+        : null
+    const option: OrcaEnvironmentOption = {
+      id: id || name,
+      name: name || id
+    }
+    if (hostPlatform !== null) {
+      option.hostPlatform = hostPlatform
+    }
+    out.push(option)
+  }
+  return out
+}
+
+export function resolveTargetEnvironmentDisplayName(
+  targetEnvironment: string | null | undefined,
+  availableEnvironments?: readonly OrcaEnvironmentOption[] | null
+): string {
+  const normalized = normalizeTargetEnvironment(targetEnvironment)
+  if (normalized === DEFAULT_TARGET_ENVIRONMENT) {
+    return DEFAULT_TARGET_ENVIRONMENT
+  }
+  if (Array.isArray(availableEnvironments) && availableEnvironments.length > 0) {
+    const exact = availableEnvironments.find(
+      (env) => env.id === normalized || env.name === normalized
+    )
+    if (exact?.name) {
+      return exact.name
+    }
+    const lower = normalized.toLowerCase()
+    const ci = availableEnvironments.find(
+      (env) => env.id.toLowerCase() === lower || env.name.toLowerCase() === lower
+    )
+    if (ci?.name) {
+      return ci.name
+    }
+  }
+  return normalized
+}
+
+export function buildRemoteTokenUnsupportedMessage(envDisplayName: string): string {
+  const safeName = envDisplayName.trim() || 'remote'
+  return `当前观测远端环境 ${safeName}，暂不支持跨机读取宿主机本地 SQLite Token 归因；请切回本机或在宿主机查看`
+}
+
+export function buildRemoteAgentsMdDirectWriteDisabledMessage(envDisplayName: string): string {
+  const safeName = envDisplayName.trim() || 'remote'
+  return `当前观测远端环境 ${safeName}，已禁用本地原子直写 AGENTS.md；可使用「复制规则」或「启动远端 Chat 写入」。`
 }
 
 export const STALE_REPLY_WARNING_TEXT =
@@ -565,7 +708,9 @@ export function parseSettings(raw: Record<string, unknown> | null | undefined): 
     ? rawTheme
     : DEFAULT_COLOR_THEME
 
-  return { pollIntervalSeconds, notificationsEnabled, colorTheme }
+  const targetEnvironment = normalizeTargetEnvironment(raw?.targetEnvironment)
+
+  return { pollIntervalSeconds, notificationsEnabled, colorTheme, targetEnvironment }
 }
 
 export function normalizeChatId(rawChatId: string): string {
@@ -1381,49 +1526,58 @@ export function computeStatusBarState(snapshot: InboxSnapshot): StatusBarState {
   const count = snapshot.items.length
   const activeCount = snapshot.activePipelines?.length ?? 0
   const waitingCount = snapshot.waitingPipelines?.length ?? 0
+  const isRemote = isRemoteTargetEnvironment(snapshot.targetEnvironment)
+  const remoteLabel = isRemote
+    ? resolveTargetEnvironmentDisplayName(
+        snapshot.targetEnvironment,
+        snapshot.availableEnvironments
+      )
+    : null
+  const textPrefix = remoteLabel ? `[${remoteLabel}] ` : ''
+  const tooltipPrefix = remoteLabel ? `[Remote: ${remoteLabel}] ` : ''
   if (snapshot.pollError !== null) {
     return {
       id: STATUS_BAR_ITEM_ID,
-      text: count > 0 ? `Needs You: ${count} (!)` : 'Needs You: !',
+      text: `${textPrefix}${count > 0 ? `Needs You: ${count} (!)` : 'Needs You: !'}`,
       icon: 'warning',
       tone: 'danger',
-      tooltip: `Poll failed: ${shortPollReason(snapshot.pollError)}. Click to open & retry.`
+      tooltip: `${tooltipPrefix}Poll failed: ${shortPollReason(snapshot.pollError)}. Click to open & retry.`
     }
   }
   if (count === 0) {
     if (activeCount > 0 && waitingCount > 0) {
       return {
         id: STATUS_BAR_ITEM_ID,
-        text: `Needs You: 0 · ${activeCount} 运行中 · ${waitingCount} 等待中`,
+        text: `${textPrefix}Needs You: 0 · ${activeCount} 运行中 · ${waitingCount} 等待中`,
         icon: 'bell',
         tone: 'neutral',
-        tooltip: `Needs You: 0 · 正在执行 ${activeCount} · 等待中 ${waitingCount}`
+        tooltip: `${tooltipPrefix}Needs You: 0 · 正在执行 ${activeCount} · 等待中 ${waitingCount}`
       }
     }
     if (activeCount > 0) {
       return {
         id: STATUS_BAR_ITEM_ID,
-        text: `Needs You: 0 · ${activeCount} 运行中`,
+        text: `${textPrefix}Needs You: 0 · ${activeCount} 运行中`,
         icon: 'bell',
         tone: 'neutral',
-        tooltip: `Needs You: 0 · 正在执行 ${activeCount} 条跨 Bot 链路`
+        tooltip: `${tooltipPrefix}Needs You: 0 · 正在执行 ${activeCount} 条跨 Bot 链路`
       }
     }
     if (waitingCount > 0) {
       return {
         id: STATUS_BAR_ITEM_ID,
-        text: `Needs You: 0 · ${waitingCount} 等待中`,
+        text: `${textPrefix}Needs You: 0 · ${waitingCount} 等待中`,
         icon: 'bell',
         tone: 'neutral',
-        tooltip: `Needs You: 0 · 正在执行 0 · 等待中 ${waitingCount}`
+        tooltip: `${tooltipPrefix}Needs You: 0 · 正在执行 0 · 等待中 ${waitingCount}`
       }
     }
     return {
       id: STATUS_BAR_ITEM_ID,
-      text: 'Needs You: 0',
+      text: `${textPrefix}Needs You: 0`,
       icon: 'bell',
       tone: 'neutral',
-      tooltip: '全员待命，暂无待拍板与在途任务'
+      tooltip: `${tooltipPrefix}全员待命，暂无待拍板与在途任务`
     }
   }
   const botNames = Array.from(new Set(snapshot.items.map((item) => item.botName)))
@@ -1431,10 +1585,10 @@ export function computeStatusBarState(snapshot: InboxSnapshot): StatusBarState {
   const waitingSuffix = waitingCount > 0 ? ` · 等待中 ${waitingCount}` : ''
   return {
     id: STATUS_BAR_ITEM_ID,
-    text: `Needs You: ${count}`,
+    text: `${textPrefix}Needs You: ${count}`,
     icon: 'bell',
     tone: count >= 5 ? 'danger' : 'warning',
-    tooltip: `Pending (${count}): ${botNames.join(', ')}${activeSuffix}${waitingSuffix}`
+    tooltip: `${tooltipPrefix}Pending (${count}): ${botNames.join(', ')}${activeSuffix}${waitingSuffix}`
   }
 }
 
