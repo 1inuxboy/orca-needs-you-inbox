@@ -3487,6 +3487,8 @@ body.light .filter-search-sticky {
   max-width: min(100%, 280px);
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
 /* ==========================================================================
    Restrained Neutral-Gray Theme ([data-inbox-theme="restrained"])
    95% neutral grayscale + sparse semantic accents, 3-step surface hierarchy,
@@ -3642,6 +3644,77 @@ body.light [data-inbox-theme="restrained"] {
   border-color: var(--ny-amber-border);
 }
 
+[data-inbox-theme="restrained"] .inbox-card.card-waiting {
+  border-color: var(--ny-card-border);
+}
+
+/* 100% opaque sticky search bar pinned under restrained telemetry header */
+[data-inbox-theme="restrained"] .filter-search-sticky {
+  background: var(--ny-sticky-bg);
+  background-color: var(--ny-sticky-bg);
+  border-bottom: 1px solid var(--ny-card-border);
+  box-shadow: var(--ny-sticky-shadow);
+}
+
+[data-inbox-theme="restrained"] .filter-search-input {
+  background: var(--ny-input-bg);
+  border-color: var(--ny-card-border);
+  color: var(--ny-fg);
+}
+
+[data-inbox-theme="restrained"] .filter-search-input:focus {
+  border-color: var(--ny-accent);
+}
+
+/* Restrained wrapped & collapsible Bot filter pills */
+[data-inbox-theme="restrained"] .filter-bot-pill {
+  background: var(--ny-surface-2);
+  border-color: var(--ny-card-border);
+  color: var(--ny-muted);
+}
+
+[data-inbox-theme="restrained"] .filter-bot-pill:hover {
+  background: var(--ny-pill-hover);
+  color: var(--ny-fg);
+}
+
+[data-inbox-theme="restrained"] .filter-bot-pill.is-active {
+  background: var(--ny-accent);
+  border-color: var(--ny-accent);
+  color: var(--ny-accent-fg);
+}
+
+[data-inbox-theme="restrained"] .filter-bot-pill.is-active .filter-pill-count {
+  background: var(--ny-unknown-bg);
+  color: var(--ny-accent-fg);
+}
+
+[data-inbox-theme="restrained"] .filter-bot-toggle {
+  border-color: var(--ny-card-border);
+  background: transparent;
+  color: var(--ny-muted);
+}
+
+[data-inbox-theme="restrained"] .filter-bot-toggle:hover,
+[data-inbox-theme="restrained"] .filter-reset-link:hover {
+  background: var(--ny-pill-hover);
+  border-color: var(--ny-accent);
+  color: var(--ny-fg);
+}
+
+/* Restrained child worker history collapse toggle */
+[data-inbox-theme="restrained"] .worker-pods-toggle-btn {
+  background: var(--ny-surface-2);
+  border-color: var(--ny-card-border);
+  color: var(--ny-muted);
+}
+
+[data-inbox-theme="restrained"] .worker-pods-toggle-btn:hover {
+  background: var(--ny-pill-hover);
+  border-color: var(--ny-accent);
+  color: var(--ny-fg);
+}
+
 /* Sparse semantic accents: quiet neutral pills & task badges */
 [data-inbox-theme="restrained"] .telemetry-pill {
   font-variant-numeric: tabular-nums;
@@ -3660,9 +3733,11 @@ body.light [data-inbox-theme="restrained"] {
   border-color: var(--ny-card-border);
 }
 
+[data-inbox-theme="restrained"] .telemetry-pill.tone-waiting,
 [data-inbox-theme="restrained"] .telemetry-pill.tone-green {
   color: var(--ny-muted);
   background: var(--ny-surface-2);
+  border-color: var(--ny-card-border);
 }
 
 [data-inbox-theme="restrained"] .task-badge {
@@ -3678,10 +3753,15 @@ body.light [data-inbox-theme="restrained"] {
 }
 
 [data-inbox-theme="restrained"] .task-badge.tone-blue,
+[data-inbox-theme="restrained"] .task-badge.tone-waiting,
 [data-inbox-theme="restrained"] .task-badge.tone-green {
   color: var(--ny-muted);
   background: var(--ny-surface-2);
   border-color: var(--ny-card-border);
+}
+
+[data-inbox-theme="restrained"] .card-status-meta.tone-waiting {
+  color: var(--ny-muted);
 }
 
 /* Restrained Bot avatars & relay nodes */
