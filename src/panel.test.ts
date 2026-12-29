@@ -8707,13 +8707,17 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       /data-action="toggle-bot-pills"[^>]*aria-expanded="false"[^>]*>展开全部 \(\+2\) ▾<\/button>/
     )
 
-    // CSS assertions: wrapped pills without horizontal scroll, sticky search bar with z-index and opaque bg
+    // CSS assertions: equal-width responsive grid without horizontal scroll, sticky search bar with z-index and opaque bg
     const stylesPath = path.resolve(process.cwd(), 'panel', 'styles.css')
     const stylesCss = await fs.readFile(stylesPath, 'utf8')
     const pillsBlockMatch = stylesCss.match(/\.filter-bot-pills\s*\{([^}]*)\}/s)
     assert.ok(pillsBlockMatch, 'expected .filter-bot-pills CSS block')
-    assert.match(pillsBlockMatch[1], /flex-wrap:\s*wrap;/)
+    assert.match(pillsBlockMatch[1], /display:\s*grid;/)
+    assert.match(pillsBlockMatch[1], /grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(110px,\s*1fr\)\);/)
     assert.equal(/overflow-x:\s*auto/.test(pillsBlockMatch[1]), false)
+
+    // Toggle button lives in minimalist footer row (.filter-status-row), outside the bot grid
+    assert.match(html, /class="filter-status-row"[\s\S]*class="filter-status-actions"[\s\S]*data-action="toggle-bot-pills"/)
 
     const stickyBlockMatch = stylesCss.match(/\.filter-search-sticky\s*\{([^}]*)\}/s)
     assert.ok(stickyBlockMatch, 'expected .filter-search-sticky CSS block')

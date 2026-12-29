@@ -3405,58 +3405,29 @@ body.light .filter-search-sticky {
 }
 
 .filter-bot-pills {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  padding: 1px 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+  gap: 6px;
   width: 100%;
   max-width: 100%;
   min-width: 0;
 }
 
-.filter-bot-toggle {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
-  border: 1px dashed var(--ny-card-border);
-  background: transparent;
-  color: var(--ny-muted);
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-.filter-bot-toggle:hover {
-  background: var(--ny-pill-hover);
-  border-color: var(--ny-accent);
-  color: var(--ny-fg);
-}
-
-.filter-bot-toggle:focus-visible {
-  outline: 1.5px solid var(--ny-accent);
-  outline-offset: 1px;
-}
-
 .filter-bot-pill {
-  flex: 0 0 auto;
-  display: inline-flex;
+  appearance: none;
+  -webkit-appearance: none;
+  display: flex;
   align-items: center;
-  gap: 5px;
-  max-width: 180px;
-  height: 24px;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  height: 26px;
   padding: 0 8px;
   border-radius: 6px;
   border: 1px solid var(--ny-card-border);
-  background: var(--ny-pill-bg);
+  background: var(--ny-card-bg);
+  background-color: var(--ny-card-bg);
   color: var(--ny-muted);
   font: inherit;
   font-size: 11.5px;
@@ -3464,11 +3435,12 @@ body.light .filter-search-sticky {
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .filter-bot-pill:hover {
   background: var(--ny-pill-hover);
+  background-color: var(--ny-pill-hover);
   color: var(--ny-fg);
 }
 
@@ -3479,34 +3451,40 @@ body.light .filter-search-sticky {
 
 .filter-bot-pill.is-active {
   background: var(--ny-tag-active-bg);
+  background-color: var(--ny-tag-active-bg);
   border-color: var(--ny-blue-border);
   color: var(--ny-tag-active-fg);
   font-weight: 600;
 }
 
 .filter-bot-pill.is-zero:not(.is-active) {
-  opacity: 0.7;
+  background: var(--ny-card-bg);
+  background-color: var(--ny-card-bg);
+  color: var(--ny-muted);
 }
 
 .filter-pill-label {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: left;
 }
 
 .filter-pill-count {
   flex-shrink: 0;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--ny-code-bg);
+  padding: 0;
+  background: transparent;
   color: inherit;
-  font-size: 10.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
-  line-height: 1.2;
+  line-height: 1;
+  opacity: 0.65;
 }
 
 .filter-bot-pill.is-active .filter-pill-count {
-  background: var(--ny-tag-active-count-bg);
+  background: transparent;
+  opacity: 0.8;
 }
 
 .filter-status-row {
@@ -3514,7 +3492,9 @@ body.light .filter-search-sticky {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-top: 2px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--ny-card-border);
   font-size: 11px;
   color: var(--ny-muted);
 }
@@ -3526,27 +3506,45 @@ body.light .filter-search-sticky {
   white-space: nowrap;
 }
 
-.filter-reset-link {
+.filter-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   flex-shrink: 0;
-  padding: 2px 7px;
-  border-radius: 5px;
-  border: 1px solid var(--ny-card-border);
-  background: var(--ny-pill-bg);
-  color: var(--ny-fg);
+  margin-left: auto;
+}
+
+.filter-reset-link,
+.filter-bot-toggle {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ny-muted);
   font: inherit;
-  font-size: 11px;
-  font-weight: 550;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
-.filter-reset-link:hover {
+.filter-reset-link:hover,
+.filter-bot-toggle:hover {
   background: var(--ny-pill-hover);
-  border-color: var(--ny-blue-border);
+  color: var(--ny-fg);
 }
 
-.filter-reset-link:focus-visible {
-  outline: 1.5px solid var(--ny-blue);
+.filter-reset-link:focus-visible,
+.filter-bot-toggle:focus-visible {
+  outline: 1.5px solid var(--ny-accent);
   outline-offset: 1px;
 }
 
@@ -3767,32 +3765,38 @@ body.light [data-inbox-theme="restrained"] {
   border-color: var(--ny-accent);
 }
 
-/* Restrained wrapped & collapsible Bot filter tags */
-[data-inbox-theme="restrained"] .filter-bot-pill {
-  background: transparent;
+/* Restrained equal-width Bot filter tag grid & minimalist footer actions */
+[data-inbox-theme="restrained"] .filter-bot-pill,
+[data-inbox-theme="restrained"] .filter-bot-pill.is-zero:not(.is-active) {
+  background: var(--ny-card-bg);
+  background-color: var(--ny-card-bg);
   border-color: var(--ny-card-border);
   color: var(--ny-muted);
 }
 
 [data-inbox-theme="restrained"] .filter-bot-pill:hover {
   background: var(--ny-pill-hover);
+  background-color: var(--ny-pill-hover);
   color: var(--ny-fg);
 }
 
 [data-inbox-theme="restrained"] .filter-bot-pill.is-active {
   background: var(--ny-tag-active-bg);
+  background-color: var(--ny-tag-active-bg);
   border-color: var(--ny-tag-active-bg);
   color: var(--ny-tag-active-fg);
   font-weight: 600;
 }
 
 [data-inbox-theme="restrained"] .filter-bot-pill.is-active .filter-pill-count {
-  background: var(--ny-tag-active-count-bg);
+  background: transparent;
   color: var(--ny-tag-active-fg);
+  opacity: 0.8;
 }
 
-[data-inbox-theme="restrained"] .filter-bot-toggle {
-  border-color: var(--ny-card-border);
+[data-inbox-theme="restrained"] .filter-bot-toggle,
+[data-inbox-theme="restrained"] .filter-reset-link {
+  border: none;
   background: transparent;
   color: var(--ny-muted);
 }
@@ -3800,7 +3804,6 @@ body.light [data-inbox-theme="restrained"] {
 [data-inbox-theme="restrained"] .filter-bot-toggle:hover,
 [data-inbox-theme="restrained"] .filter-reset-link:hover {
   background: var(--ny-pill-hover);
-  border-color: var(--ny-accent);
   color: var(--ny-fg);
 }
 

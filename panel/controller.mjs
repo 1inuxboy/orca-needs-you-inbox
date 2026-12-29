@@ -2096,27 +2096,34 @@ export function createPanelController(options) {
                   data-action="filter-bot"
                   data-bot-id="${escapeHtml(bot.botId)}"
                   aria-pressed="${isSelected ? 'true' : 'false'}"
-                  title="${escapeHtml(isSelected ? `再次点击取消筛选 ${bot.displayName}` : `仅看 ${bot.displayName} 的任务`)}"
+                  title="${escapeHtml(isSelected ? `${bot.displayName}（再次点击取消筛选）` : `${bot.displayName}（点击仅看该 Bot 任务）`)}"
                 ><span class="filter-pill-label">${escapeHtml(bot.displayName)}</span><span class="filter-pill-count">${bot.count}</span></button>`
               })
               .join('')}
-            ${toggleBtnHtml}
           </div>
         `
         : ''
 
-    const statusRowHtml = hasActiveFilter
-      ? `
-        <div class="filter-status-row" role="status" aria-live="polite">
-          <span class="filter-status-summary">匹配 ${filteredTotal} / 共 ${allTotal}</span>
-          <button
+    const resetBtnHtml = hasActiveFilter
+      ? `<button
             type="button"
             class="filter-reset-link"
             data-action="reset-filters"
-          >重置筛选</button>
+          >重置筛选</button>`
+      : ''
+
+    const statusRowHtml =
+      hasActiveFilter || toggleBtnHtml
+        ? `
+        <div class="filter-status-row">
+          <span class="filter-status-summary"${hasActiveFilter ? ' role="status" aria-live="polite"' : ''}>${hasActiveFilter ? `匹配 ${filteredTotal} / 共 ${allTotal}` : ''}</span>
+          <div class="filter-status-actions">
+            ${resetBtnHtml}
+            ${toggleBtnHtml}
+          </div>
         </div>
       `
-      : ''
+        : ''
 
     return `
       <section class="filter-bar" aria-label="按 Bot 筛选">
