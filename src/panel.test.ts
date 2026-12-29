@@ -8724,4 +8724,244 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('Four-Zone + Bot Filter + Worker Collapse integration: bot counts, keyword search, jumpToZone, and collapsible child workers all work across Waiting zone', async () => {
+    const NOW = 1_776_950_000_000
+    const scrolledZones: Array<{ zone: string; empty?: boolean }> = []
+    let html = ''
+
+    const makeSettledPods = (prefix: string) => [
+      {
+        podId: `${prefix}-w1`,
+        agentName: 'codex',
+        branch: `${prefix}/b1`,
+        taskSummary: `${prefix}_SETTLED_1`,
+        status: 'completed' as const,
+        startedAt: NOW - 40_000,
+        settledAt: NOW - 35_000,
+        worktreeId: null,
+        terminalHandle: null,
+        workspaceKind: 'worktree' as const,
+        hostId: 'local'
+      },
+      {
+        podId: `${prefix}-w2`,
+        agentName: 'codex',
+        branch: `${prefix}/b2`,
+        taskSummary: `${prefix}_SETTLED_2`,
+        status: 'completed' as const,
+        startedAt: NOW - 30_000,
+        settledAt: NOW - 25_000,
+        worktreeId: null,
+        terminalHandle: null,
+        workspaceKind: 'worktree' as const,
+        hostId: 'local'
+      },
+      {
+        podId: `${prefix}-w3`,
+        agentName: 'codex',
+        branch: `${prefix}/b3`,
+        taskSummary: `${prefix}_SETTLED_OLD_3`,
+        status: 'completed' as const,
+        startedAt: NOW - 60_000,
+        settledAt: NOW - 55_000,
+        worktreeId: null,
+        terminalHandle: null,
+        workspaceKind: 'worktree' as const,
+        hostId: 'local'
+      }
+    ]
+
+    const waitingDev: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-701',
+      taskKey: 'PROJ-701',
+      title: '[PROJ-701] 等待接口联调排期',
+      itemNumber: 701,
+      status: 'waiting',
+      waitingNote: '等待上游回调窗口开启',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-wait-701',
+      updatedAt: NOW - 10_000,
+      workerPods: [],
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'waiting',
+          round: 1,
+          chatId: 'chat-wait-701',
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: '等待回调',
+          assignmentSummary: '联调排期',
+          waitingNote: '等待上游回调窗口开启',
+          links: [],
+          workerPods: makeSettledPods('WAIT')
+        }
+      ]
+    }
+
+    const waitingQa: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-702',
+      taskKey: 'PROJ-702',
+      title: '[PROJ-702] 等待灰度验收环境',
+      itemNumber: 702,
+      status: 'waiting',
+      waitingNote: '等待 QA 灰度环境就绪',
+      currentBotId: 'bot-qa',
+      currentBotName: 'qa-bot',
+      currentChatId: 'chat-wait-702',
+      updatedAt: NOW - 20_000,
+      workerPods: [],
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'bot-qa:1',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'waiting',
+          round: 1,
+          chatId: 'chat-wait-702',
+          chatAvailable: true,
+          handedOffAt: NOW - 20_000,
+          handoffSummary: '等待环境',
+          assignmentSummary: '灰度验收',
+          waitingNote: '等待 QA 灰度环境就绪',
+          links: []
+        }
+      ]
+    }
+
+    const activeDev: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-703',
+      taskKey: 'PROJ-703',
+      title: '[PROJ-703] 正在实现核心逻辑',
+      itemNumber: 703,
+      status: 'working',
+      waitingNote: null,
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-act-703',
+      updatedAt: NOW - 5_000,
+      workerPods: [],
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'working',
+          round: 1,
+          chatId: 'chat-act-703',
+          chatAvailable: true,
+          handedOffAt: NOW - 5_000,
+          handoffSummary: '编码中',
+          assignmentSummary: '核心逻辑',
+          links: [],
+          workerPods: makeSettledPods('ACT')
+        }
+      ]
+    }
+
+    const doneDev: CompletedPipelineItem = {
+      pipelineKey: 'task:PROJ-704',
+      taskKey: 'PROJ-704',
+      title: '[PROJ-704] 已完成发布校验',
+      itemNumber: 704,
+      status: 'done',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-done-704',
+      completedAt: NOW - 15_000,
+      updatedAt: NOW - 15_000,
+      closeNote: '发布校验通过',
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-done-704',
+          chatAvailable: true,
+          handedOffAt: NOW - 15_000,
+          handoffSummary: '已完成',
+          assignmentSummary: '发布校验',
+          links: [],
+          workerPods: makeSettledPods('DONE')
+        }
+      ]
+    }
+
+    const snap = makeSnapshot({
+      items: [],
+      activePipelines: [activeDev],
+      waitingPipelines: [waitingDev, waitingQa],
+      completedPipelines: [doneDev],
+      lastSyncedAt: NOW
+    })
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => snap,
+        'inbox.refresh': () => snap,
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      },
+      onScrollToZone: (zone, info) => {
+        scrolledZones.push({ zone, empty: info?.empty })
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // 1. All-total pill counts all 4 zones (0 + 1 + 2 + 1 = 4); dev-bot has 3 (active + waiting + done), qa-bot has 1 (waiting)
+    assert.match(html, /data-bot-id=""[\s\S]*?<span class="filter-pill-count">4<\/span>/)
+    assert.match(html, /data-bot-id="bot-dev"[\s\S]*?<span class="filter-pill-count">3<\/span>/)
+    assert.match(html, /data-bot-id="bot-qa"[\s\S]*?<span class="filter-pill-count">1<\/span>/)
+
+    // 2. Worker collapse works independently in waiting zone with waiting:<pipelineKey>:<nodeId> scopeKey
+    assert.ok(html.includes('WAIT_SETTLED_1') && html.includes('WAIT_SETTLED_2'))
+    assert.equal(html.includes('WAIT_SETTLED_OLD_3'), false, 'older settled worker in waiting zone should collapse')
+    const waitScopeKey = 'waiting:task:PROJ-701:bot-dev:1'
+    assert.ok(html.includes(`data-worker-scope-key="${waitScopeKey}"`))
+    ctrl.toggleWorkerPods(waitScopeKey)
+    assert.ok(html.includes('WAIT_SETTLED_OLD_3'), 'expanding waiting zone worker pods should reveal older settled worker')
+    assert.equal(html.includes('ACT_SETTLED_OLD_3'), false, 'active zone worker pods should remain independently collapsed')
+
+    // 3. Filtering by bot-qa keeps only waitingQa in Waiting zone and shows 匹配 1 / 共 2
+    ctrl.setBotFilter('bot-qa')
+    assert.ok(html.includes('⏳ 等待中 (匹配 1 / 共 2)'))
+    assert.ok(html.includes('PROJ-702'))
+    assert.equal(html.includes('PROJ-701'), false)
+    assert.equal(html.includes('PROJ-703'), false)
+
+    // 4. Keyword search matches waitingNote in Waiting zone
+    ctrl.resetFilters()
+    ctrl.setSearchQuery('上游回调窗口')
+    assert.ok(html.includes('⏳ 等待中 (匹配 1 / 共 2)'))
+    assert.ok(html.includes('PROJ-701'))
+    assert.equal(html.includes('PROJ-702'), false)
+
+    // 5. jumpToZone('waiting') respects active filter when 0 waiting cards match
+    ctrl.setSearchQuery('发布校验通过')
+    ctrl.jumpToZone('waiting')
+    assert.ok(html.includes('当前筛选条件下暂无「等待中」匹配事项'))
+    assert.deepEqual(scrolledZones[scrolledZones.length - 1], { zone: 'waiting', empty: true })
+
+    ctrl.dispose()
+  })
 })
