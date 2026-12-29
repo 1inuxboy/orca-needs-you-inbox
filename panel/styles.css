@@ -3052,16 +3052,6 @@ body.light .agents-modal-footer {
   gap: 4px;
 }
 
-.pod-coord-fallback-btn {
-  border-color: var(--ny-card-border, #475569);
-  color: var(--ny-fg, #e8ecf2);
-}
-
-.pod-coord-fallback-btn:hover:not(:disabled) {
-  border-color: var(--ny-blue-border, #3b82f6);
-  color: var(--ny-blue, #3b82f6);
-}
-
 .pod-degraded-reason {
   display: inline-flex;
   align-items: center;

@@ -7403,11 +7403,11 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     // Save an owner draft to verify 100% draft preservation across focus & coordinator fallback actions
     ctrl.setDraft('uid-req64-draft', '保留这段审批草稿不丢失')
 
-    // 1. Running pods render real `focus-worker` buttons; settled/cleaned pods NEVER render fake `focus-worker` buttons
+    // 1. Running pods render real `focus-worker` (`聚焦`) buttons; settled/cleaned pods NEVER render fake `focus-worker` or redundant `↗ 协调会话` buttons
     assert.match(
       html,
-      /data-action="focus-worker"[^>]*data-pod-id="pod-running-struct"/s,
-      'Running structworker pod must render focus-worker button'
+      /data-action="focus-worker"[^>]*data-pod-id="pod-running-struct"[^>]*>聚焦<\/button>/s,
+      'Running structworker pod must render focus-worker (聚焦) button'
     )
     assert.equal(
       /data-action="focus-worker"[^>]*data-pod-id="pod-cleaned-with-coord"/s.test(html),
@@ -7419,15 +7419,20 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       false,
       'Settled pod must NOT render fake focus-worker button'
     )
-    assert.match(
-      html,
-      /data-action="open-worker-coordinator"[^>]*data-pod-id="pod-cleaned-with-coord"[^>]*>↗ 协调会话<\/button>/s,
-      'Cleaned-worktree pod with coordinator session must degrade to ↗ 协调会话 button'
+    assert.equal(
+      /data-action="open-worker-coordinator"[^>]*data-pod-id="pod-cleaned-with-coord"/s.test(html),
+      false,
+      'Cleaned-worktree pod must NOT render redundant ↗ 协调会话 fallback button'
     )
-    assert.match(
-      html,
-      /data-action="open-worker-coordinator"[^>]*data-pod-id="pod-settled-with-coord"[^>]*>↗ 协调会话<\/button>/s,
-      'Settled pod with coordinator session must degrade to ↗ 协调会话 button'
+    assert.equal(
+      /data-action="open-worker-coordinator"[^>]*data-pod-id="pod-settled-with-coord"/s.test(html),
+      false,
+      'Settled pod must NOT render redundant ↗ 协调会话 fallback button'
+    )
+    assert.equal(
+      html.includes('↗ 协调会话'),
+      false,
+      'Closed/settled historical sub-Worker rows must never render redundant ↗ 协调会话 button'
     )
 
     // 2. AC-1: Running structworker focus -> terminal switch direct hit vs worktree fallback status messages
@@ -10030,6 +10035,18 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       html.includes('DONE_OLDEST_40M'),
       false,
       '3rd oldest settled worker (>2 settled) must remain collapsed by default'
+    )
+
+    // Regression: focusable running sub-Worker still renders `聚焦`, while closed historical sub-Workers omit `协调会话`
+    assert.match(
+      html,
+      /data-action="focus-worker"[^>]*data-pod-id="pod-running-now"[^>]*>聚焦<\/button>/s,
+      'Focusable running sub-Worker must keep rendering 聚焦 button'
+    )
+    assert.equal(
+      html.includes('协调会话') || html.includes('open-worker-coordinator'),
+      false,
+      'Closed historical sub-Workers must not render redundant 协调会话 fallback button'
     )
 
     ctrl.dispose()

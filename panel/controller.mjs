@@ -2629,28 +2629,8 @@ export function createPanelController(options) {
       let actionControlHtml = ''
       if (shouldDegradeFocus) {
         if (hasCoordinatorChat) {
-          const degradeTitle =
-            isSettled && isWorktreeCleaned
-              ? '该 Worker 已结束且 Worktree 已清理，点击打开所属协调会话'
-              : isWorktreeCleaned
-                ? '该 Worker 的 Worktree 已清理，点击打开所属协调会话'
-                : '该 Worker 已结束（终端已释放），点击打开所属协调会话'
-          const coordDisabledAttr = isFocusing ? 'disabled aria-disabled="true"' : ''
-          const coordStateCls = isFocusing ? ' is-loading' : ''
-          const coordBtnContent = isFocusing
-            ? '<span class="pod-focus-spinner spin-ring" aria-hidden="true"></span><span>打开中…</span>'
-            : '↗ 协调会话'
-          actionControlHtml = `<button
-                type="button"
-                class="btn btn-xs btn-outline pod-focus-btn pod-coord-fallback-btn${coordStateCls}"
-                data-action="open-worker-coordinator"
-                data-pod-id="${escapeHtml(pod.podId ?? '')}"
-                data-agent-name="${escapeHtml(pod.agentName ?? '')}"
-                data-bot-id="${escapeHtml(coordBotId)}"
-                data-chat-id="${escapeHtml(coordChatId)}"
-                title="${escapeHtml(degradeTitle)}"
-                ${coordDisabledAttr}
-              >${coordBtnContent}</button>`
+          // Parent Bot card already provides `↗ 打开该会话`; omit redundant `↗ 协调会话` button on closed/settled sub-Worker rows.
+          actionControlHtml = ''
         } else {
           const prefixLabel = isWorktreeCleaned ? 'Worktree 已清理' : '已结束'
           const reasonSuffix =
