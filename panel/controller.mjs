@@ -1933,12 +1933,25 @@ export function createPanelController(options) {
   }
 
   /**
-   * Renders the sticky keyword search bar that stays pinned directly under the telemetry header.
+   * Renders the sticky keyword search + compact toolbar row pinned directly under the 4-column telemetry bar.
+   * @param {{
+   *   pollIntervalSeconds: number
+   *   disableControls: boolean
+   *   colorTheme?: 'classic' | 'restrained'
+   * }} [options]
    * @returns {string}
    */
-  function renderStickySearchBarHtml() {
+  function renderStickySearchBarHtml(options) {
+    const pollIntervalSeconds = options?.pollIntervalSeconds ?? snapshot?.pollIntervalSeconds ?? 15
+    const disableControls = Boolean(options?.disableControls)
+    const activeTheme = normalizeColorTheme(options?.colorTheme ?? getActiveColorTheme())
+    const isRestrained = activeTheme === 'restrained'
+    const currentSec = POLL_INTERVAL_OPTIONS.includes(pollIntervalSeconds)
+      ? pollIntervalSeconds
+      : 15
+
     const clearBtnHtml =
-      searchQuery.length > 0
+      searchQuery.length > 0 && !disableControls
         ? `<button
             type="button"
             class="filter-search-clear"
@@ -1948,10 +1961,30 @@ export function createPanelController(options) {
           >×</button>`
         : ''
 
+    const menuHtml =
+      isIntervalMenuOpen && !disableControls
+        ? `
+          <div class="interval-menu" role="listbox" aria-label="选择自动刷新间隔">
+            ${POLL_INTERVAL_OPTIONS.map((sec) => {
+              const isSelected = sec === currentSec
+              const label = sec === 15 ? '15s (默认)' : `${sec}s`
+              return `<button
+                type="button"
+                role="option"
+                class="interval-option ${isSelected ? 'is-selected' : ''}"
+                aria-selected="${isSelected ? 'true' : 'false'}"
+                data-action="set-poll-interval"
+                data-seconds="${sec}"
+              ><span>${label}</span><span class="interval-check" aria-hidden="true">${isSelected ? '✓' : ''}</span></button>`
+            }).join('')}
+          </div>
+        `
+        : ''
+
     return `
-      <div class="filter-search-sticky" role="search" aria-label="任务关键词搜索">
+      <div class="filter-search-sticky" role="search" aria-label="任务关键词搜索与快捷工具">
         <div class="filter-search-wrap">
-          <span class="filter-search-icon" aria-hidden="true">🔍</span>
+          <svg class="filter-search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.35-4.35"></path></svg>
           <input
             type="search"
             class="filter-search-input"
@@ -1961,8 +1994,42 @@ export function createPanelController(options) {
             aria-label="搜索任务"
             autocomplete="off"
             spellcheck="false"
+            ${disableControls ? 'disabled' : ''}
           />
           ${clearBtnHtml}
+        </div>
+        <div class="telemetry-actions">
+          <button
+            type="button"
+            class="theme-toggle-btn ${isRestrained ? 'is-restrained' : 'is-classic'}"
+            data-action="toggle-color-theme"
+            data-color-theme="${activeTheme}"
+            aria-pressed="${isRestrained ? 'true' : 'false'}"
+            aria-label="${isRestrained ? '当前配色主题：克制专业 · 点击切换为「原版多彩」' : '当前配色主题：原版多彩 · 点击切换为「克制专业」'}"
+            title="${isRestrained ? '当前配色主题：克制专业 · 点击切换为「原版多彩」' : '当前配色主题：原版多彩 · 点击切换为「克制专业」'}"
+            ${disableControls ? 'disabled' : ''}
+          ><svg class="theme-toggle-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r="0.75" fill="currentColor"></circle><circle cx="17.5" cy="10.5" r="0.75" fill="currentColor"></circle><circle cx="8.5" cy="7.5" r="0.75" fill="currentColor"></circle><circle cx="6.5" cy="12.5" r="0.75" fill="currentColor"></circle><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.65-.75 1.65-1.69 0-.43-.18-.84-.44-1.13-.29-.29-.44-.65-.44-1.13a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.56-2.5 5.56-5.55C21.97 6.01 17.46 2 12 2Z"></path></svg><span class="theme-toggle-label">${isRestrained ? '克制' : '原版'}</span></button>
+          <div class="interval-control">
+            <button
+              type="button"
+              class="interval-btn ${isIntervalMenuOpen ? 'is-open' : ''}"
+              data-action="toggle-interval-menu"
+              aria-haspopup="listbox"
+              aria-expanded="${isIntervalMenuOpen ? 'true' : 'false'}"
+              aria-label="自动刷新间隔 ${currentSec} 秒"
+              title="调整后台自动刷新间隔（当前 ${currentSec}s）"
+              ${disableControls ? 'disabled' : ''}
+            ><svg class="interval-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg><span class="interval-value">${currentSec}s</span><svg class="interval-caret" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button>
+            ${menuHtml}
+          </div>
+          <button
+            type="button"
+            class="icon-btn ${isRefreshing ? 'is-spinning' : ''}"
+            data-action="refresh"
+            title="立即刷新收件箱"
+            aria-label="手动刷新"
+            ${disableControls || isRefreshing ? 'disabled' : ''}
+          ><svg class="refresh-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><path d="M21 3v6h-6"></path></svg></button>
         </div>
       </div>
     `
@@ -2071,9 +2138,9 @@ export function createPanelController(options) {
    * @param {number} activeCount
    * @param {number} waitingCount
    * @param {number} completedCount
-   * @param {number} pollIntervalSeconds
-   * @param {boolean} disableControls
-   * @param {'classic' | 'restrained'} [colorTheme]
+   * @param {number} _pollIntervalSeconds
+   * @param {boolean} _disableControls
+   * @param {'classic' | 'restrained'} [_colorTheme]
    * @returns {string}
    */
   function renderTelemetryBar(
@@ -2081,35 +2148,10 @@ export function createPanelController(options) {
     activeCount,
     waitingCount,
     completedCount,
-    pollIntervalSeconds,
-    disableControls,
-    colorTheme = DEFAULT_COLOR_THEME
+    _pollIntervalSeconds,
+    _disableControls,
+    _colorTheme = DEFAULT_COLOR_THEME
   ) {
-    const activeTheme = normalizeColorTheme(colorTheme)
-    const isRestrained = activeTheme === 'restrained'
-    const currentSec = POLL_INTERVAL_OPTIONS.includes(pollIntervalSeconds)
-      ? pollIntervalSeconds
-      : 15
-    const menuHtml =
-      isIntervalMenuOpen && !disableControls
-        ? `
-          <div class="interval-menu" role="listbox" aria-label="选择自动刷新间隔">
-            ${POLL_INTERVAL_OPTIONS.map((sec) => {
-              const isSelected = sec === currentSec
-              const label = sec === 15 ? '15s (默认)' : `${sec}s`
-              return `<button
-                type="button"
-                role="option"
-                class="interval-option ${isSelected ? 'is-selected' : ''}"
-                aria-selected="${isSelected ? 'true' : 'false'}"
-                data-action="set-poll-interval"
-                data-seconds="${sec}"
-              ><span>${label}</span><span class="interval-check" aria-hidden="true">${isSelected ? '✓' : ''}</span></button>`
-            }).join('')}
-          </div>
-        `
-        : ''
-
     return `
       <header class="telemetry-bar">
         <div class="telemetry-counts" role="navigation" aria-label="分区状态直达导航">
@@ -2119,64 +2161,28 @@ export function createPanelController(options) {
             data-action="jump-zone"
             data-zone="needs"
             title="定位到待你拍板分组"
-          >🟠 ${pendingCount} 待拍板</button>
-          <span class="telemetry-dot" aria-hidden="true">·</span>
+          ><span class="telemetry-dot dot-needs" aria-hidden="true"></span><span class="telemetry-num">${pendingCount}</span><span class="telemetry-label">待拍板</span></button>
           <button
             type="button"
             class="telemetry-pill ${activeCount > 0 ? 'tone-blue' : 'tone-muted'}"
             data-action="jump-zone"
             data-zone="active"
             title="展开并定位到正在执行分组"
-          >🔵 ${activeCount} 正在执行</button>
-          <span class="telemetry-dot" aria-hidden="true">·</span>
+          ><span class="telemetry-dot dot-active" aria-hidden="true"></span><span class="telemetry-num">${activeCount}</span><span class="telemetry-label">正在执行</span></button>
           <button
             type="button"
             class="telemetry-pill ${waitingCount > 0 ? 'tone-waiting' : 'tone-muted'}"
             data-action="jump-zone"
             data-zone="waiting"
             title="展开并定位到等待中分组"
-          >⏳ ${waitingCount} 等待中</button>
-          <span class="telemetry-dot" aria-hidden="true">·</span>
+          ><span class="telemetry-dot dot-waiting" aria-hidden="true"></span><span class="telemetry-num">${waitingCount}</span><span class="telemetry-label">等待中</span></button>
           <button
             type="button"
             class="telemetry-pill ${completedCount > 0 ? 'tone-green' : 'tone-muted'}"
             data-action="jump-zone"
             data-zone="completed"
             title="展开并定位到已完成分组"
-          >🟢 ${completedCount} 已完成</button>
-        </div>
-        <div class="telemetry-actions">
-          <button
-            type="button"
-            class="theme-toggle-btn ${isRestrained ? 'is-restrained' : 'is-classic'}"
-            data-action="toggle-color-theme"
-            data-color-theme="${activeTheme}"
-            aria-pressed="${isRestrained ? 'true' : 'false'}"
-            aria-label="${isRestrained ? '当前配色主题：克制专业 · 点击切换为「原版多彩」' : '当前配色主题：原版多彩 · 点击切换为「克制专业」'}"
-            title="${isRestrained ? '当前配色主题：克制专业 · 点击切换为「原版多彩」' : '当前配色主题：原版多彩 · 点击切换为「克制专业」'}"
-            ${disableControls ? 'disabled' : ''}
-          ><svg class="theme-toggle-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r="0.75" fill="currentColor"></circle><circle cx="17.5" cy="10.5" r="0.75" fill="currentColor"></circle><circle cx="8.5" cy="7.5" r="0.75" fill="currentColor"></circle><circle cx="6.5" cy="12.5" r="0.75" fill="currentColor"></circle><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.65-.75 1.65-1.69 0-.43-.18-.84-.44-1.13-.29-.29-.44-.65-.44-1.13a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.56-2.5 5.56-5.55C21.97 6.01 17.46 2 12 2Z"></path></svg><span class="theme-toggle-label">${isRestrained ? '主题·克制' : '主题·原版'}</span></button>
-          <div class="interval-control">
-            <button
-              type="button"
-              class="interval-btn ${isIntervalMenuOpen ? 'is-open' : ''}"
-              data-action="toggle-interval-menu"
-              aria-haspopup="listbox"
-              aria-expanded="${isIntervalMenuOpen ? 'true' : 'false'}"
-              aria-label="自动刷新间隔 ${currentSec} 秒"
-              title="调整后台自动刷新间隔（当前 ${currentSec}s）"
-              ${disableControls ? 'disabled' : ''}
-            >⏱ ${currentSec}s <span class="interval-caret" aria-hidden="true">▾</span></button>
-            ${menuHtml}
-          </div>
-          <button
-            type="button"
-            class="icon-btn ${isRefreshing ? 'is-spinning' : ''}"
-            data-action="refresh"
-            title="立即刷新收件箱"
-            aria-label="手动刷新"
-            ${disableControls || isRefreshing ? 'disabled' : ''}
-          >↻</button>
+          ><span class="telemetry-dot dot-completed" aria-hidden="true"></span><span class="telemetry-num">${completedCount}</span><span class="telemetry-label">已完成</span></button>
         </div>
       </header>
     `
@@ -4868,6 +4874,7 @@ export function createPanelController(options) {
       return `
         <div class="panel-container" data-inbox-theme="${activeTheme}">
           ${renderTelemetryBar(0, 0, 0, 0, currentSec, true, activeTheme)}
+          ${renderStickySearchBarHtml({ pollIntervalSeconds: currentSec, disableControls: true, colorTheme: activeTheme })}
           <div class="skeleton-card"><div class="sk-line sk-w60"></div><div class="sk-line sk-w90"></div><div class="sk-line sk-w75"></div></div>
           <div class="skeleton-card"><div class="sk-line sk-w50"></div><div class="sk-line sk-w85"></div></div>
         </div>
@@ -4879,6 +4886,7 @@ export function createPanelController(options) {
       return `
         <div class="panel-container" data-inbox-theme="${activeTheme}">
           ${renderTelemetryBar(0, 0, 0, 0, currentSec, false, activeTheme)}
+          ${renderStickySearchBarHtml({ pollIntervalSeconds: currentSec, disableControls: false, colorTheme: activeTheme })}
           <div class="callout tone-danger">
             <div class="callout-title">权限未就绪或环境受限</div>
             <div class="callout-body">请在 Settings → Plugins 中确认已启用 Needs You Inbox 并授权所需权限，同时确保本机 orca CLI 可用。${detail ? `（${escapeHtml(detail)}）` : ''}</div>
@@ -4900,6 +4908,7 @@ export function createPanelController(options) {
       return `
         <div class="panel-container" data-inbox-theme="${activeTheme}">
           ${renderTelemetryBar(0, 0, 0, 0, currentSec, false, activeTheme)}
+          ${renderStickySearchBarHtml({ pollIntervalSeconds: currentSec, disableControls: false, colorTheme: activeTheme })}
           <div class="callout tone-danger">
             <div class="callout-title">权限未就绪或环境受限</div>
             <div class="callout-body">请在 Settings → Plugins 中确认已启用 Needs You Inbox 并授权所需权限，同时确保本机 orca CLI 可用。${detail ? `（${escapeHtml(detail)}）` : ''}</div>
@@ -4913,6 +4922,7 @@ export function createPanelController(options) {
       return `
         <div class="panel-container" data-inbox-theme="${activeTheme}">
           ${renderTelemetryBar(0, 0, 0, 0, currentSec, false, activeTheme)}
+          ${renderStickySearchBarHtml({ pollIntervalSeconds: currentSec, disableControls: false, colorTheme: activeTheme })}
           <div class="callout tone-danger">
             <div class="callout-title">收件箱加载失败</div>
             <div class="callout-body">${escapeHtml(loadError.message)}</div>
@@ -5008,7 +5018,11 @@ export function createPanelController(options) {
       visibleWaitingPipelines.length +
       visibleCompletedPipelines.length
 
-    const stickySearchBarHtml = renderStickySearchBarHtml()
+    const stickySearchBarHtml = renderStickySearchBarHtml({
+      pollIntervalSeconds: snap.pollIntervalSeconds,
+      disableControls: false,
+      colorTheme: activeTheme
+    })
     const filterBarHtml = renderFilterBarHtml({
       botOptions,
       allTotal,

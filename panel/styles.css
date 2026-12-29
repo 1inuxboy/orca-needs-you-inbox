@@ -54,10 +54,13 @@
   --ny-accent: #3b82f6;
   --ny-accent-fg: #ffffff;
   --ny-surface-2: rgba(255, 255, 255, 0.05);
-  --ny-dot-success: #10b981;
-  --ny-dot-warning: #f59e0b;
-  --ny-dot-danger: #ef4444;
-  --ny-dot-info: #3b82f6;
+  --ny-dot-success: #34d399;
+  --ny-dot-warning: #fbbf24;
+  --ny-dot-danger: #f87171;
+  --ny-dot-info: #60a5fa;
+  --ny-tag-active-bg: rgba(59, 130, 246, 0.16);
+  --ny-tag-active-fg: #60a5fa;
+  --ny-tag-active-count-bg: rgba(96, 165, 250, 0.2);
   --ny-unknown-bg: rgba(156, 163, 175, 0.16);
   --ny-card-inset: none;
 }
@@ -119,10 +122,13 @@ body.light {
   --ny-accent: #2563eb;
   --ny-accent-fg: #ffffff;
   --ny-surface-2: #f1f5f9;
-  --ny-dot-success: #10b981;
+  --ny-dot-success: #059669;
   --ny-dot-warning: #d97706;
   --ny-dot-danger: #dc2626;
-  --ny-dot-info: #3b82f6;
+  --ny-dot-info: #2563eb;
+  --ny-tag-active-bg: rgba(37, 99, 235, 0.1);
+  --ny-tag-active-fg: #2563eb;
+  --ny-tag-active-count-bg: rgba(37, 99, 235, 0.16);
   --ny-unknown-bg: rgba(156, 163, 175, 0.16);
   --ny-card-inset: none;
 }
@@ -155,67 +161,106 @@ body {
   max-width: 100%;
 }
 
-/* Sticky top single-line telemetry bar */
+/* Sticky top symmetric 4-column segmented status bar (Row 1) */
 .telemetry-bar {
   position: sticky;
   top: 0;
   z-index: 30;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  display: block;
   margin: 0 -12px;
-  padding: 8px 12px;
-  background: color-mix(in srgb, var(--ny-bg) 95%, #ffffff 5%);
+  padding: 8px 12px 4px;
   background-color: var(--ny-sticky-bg);
-  border-bottom: 1px solid var(--ny-card-border);
-  box-shadow: var(--ny-sticky-shadow);
 }
 
 html.light .telemetry-bar {
-  background: color-mix(in srgb, var(--ny-bg) 97%, #0f172a 3%);
   background-color: var(--ny-sticky-bg);
 }
 
 .telemetry-counts {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 3px;
-  font-size: 11.5px;
-  font-weight: 600;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 2px;
+  width: 100%;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--ny-inspector-bg);
+  border: 1px solid var(--ny-card-border);
+  font-size: 11px;
+  font-weight: 550;
   min-width: 0;
 }
 
 .telemetry-dot {
-  color: var(--ny-subtle);
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: none;
+  flex-shrink: 0;
   user-select: none;
 }
 
+.telemetry-dot.dot-needs {
+  background: var(--ny-dot-danger);
+}
+
+.telemetry-dot.dot-active {
+  background: var(--ny-dot-info);
+}
+
+.telemetry-dot.dot-waiting {
+  background: var(--ny-dot-warning);
+}
+
+.telemetry-dot.dot-completed {
+  background: var(--ny-dot-success);
+}
+
 .telemetry-pill {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 3px;
-  padding: 2px 7px;
-  border-radius: 999px;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 4px;
+  border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
+  color: var(--ny-fg);
   font: inherit;
   font-size: 11px;
-  font-weight: 650;
-  line-height: 1.3;
+  font-weight: 550;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 120ms ease, border-color 120ms ease, transform 80ms ease;
+  transition: background 120ms ease, border-color 120ms ease, box-shadow 120ms ease, color 120ms ease;
+}
+
+.telemetry-num {
+  font-weight: 700;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.telemetry-label {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .telemetry-pill:hover {
-  background: var(--ny-pill-hover);
+  background: var(--ny-card-bg);
   border-color: var(--ny-card-border);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
 .telemetry-pill:focus-visible {
-  outline: 1.5px solid var(--ny-blue);
+  outline: 1.5px solid var(--ny-accent);
   outline-offset: 1px;
 }
 
@@ -259,10 +304,14 @@ html.light .telemetry-bar {
   color: var(--ny-muted);
 }
 
+.telemetry-pill.tone-muted .telemetry-dot {
+  opacity: 0.45;
+}
+
 .telemetry-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
@@ -270,15 +319,15 @@ html.light .telemetry-bar {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 7px;
+  height: 28px;
+  padding: 0 8px;
   border-radius: 6px;
   border: 1px solid var(--ny-card-border);
   background: var(--ny-pill-bg);
   color: var(--ny-fg);
   font: inherit;
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 550;
   cursor: pointer;
   white-space: nowrap;
   transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
@@ -304,8 +353,8 @@ html.light .telemetry-bar {
 }
 
 .theme-toggle-icon {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
   flex-shrink: 0;
   color: var(--ny-muted);
   transition: color 120ms ease;
@@ -322,29 +371,41 @@ html.light .telemetry-bar {
 .interval-btn {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  height: 24px;
-  padding: 0 7px;
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
   border-radius: 6px;
   border: 1px solid var(--ny-card-border);
   background: var(--ny-pill-bg);
   color: var(--ny-fg);
   font: inherit;
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
   white-space: nowrap;
   transition: background 120ms ease, border-color 120ms ease;
 }
 
+.interval-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--ny-muted);
+}
+
+.interval-value {
+  line-height: 1;
+}
+
 .interval-btn:hover:not(:disabled),
 .interval-btn.is-open {
   background: var(--ny-pill-hover);
-  border-color: var(--ny-blue-border);
+  border-color: var(--ny-accent);
 }
 
 .interval-btn:focus-visible {
-  outline: 1.5px solid var(--ny-blue);
+  outline: 1.5px solid var(--ny-accent);
   outline-offset: 1px;
 }
 
@@ -354,7 +415,9 @@ html.light .telemetry-bar {
 }
 
 .interval-caret {
-  font-size: 10px;
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
   color: var(--ny-muted);
 }
 
@@ -411,21 +474,27 @@ html.light .telemetry-bar {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
+  border: 1px solid var(--ny-card-border);
+  background: var(--ny-pill-bg);
   color: var(--ny-muted);
-  font-size: 14px;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background 120ms ease, color 120ms ease;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.refresh-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
 }
 
 .icon-btn:hover:not(:disabled) {
   background: var(--ny-pill-hover);
+  border-color: var(--ny-accent);
   color: var(--ny-fg);
 }
 
@@ -3221,14 +3290,16 @@ body.light .focus-toast {
   display: none;
 }
 
-/* Sticky keyword search bar pinned directly under telemetry header */
+/* Sticky keyword search + compact toolbar row pinned directly under telemetry header (Row 2) */
 .filter-search-sticky {
   position: sticky;
   top: var(--ny-telemetry-height, 41px);
   z-index: 28;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   margin: -12px -12px 0;
-  padding: 6px 12px 8px;
-  background: color-mix(in srgb, var(--ny-bg) 95%, #ffffff 5%);
+  padding: 4px 12px 8px;
   background-color: var(--ny-sticky-bg);
   border-bottom: 1px solid var(--ny-card-border);
   box-shadow: var(--ny-sticky-shadow);
@@ -3237,11 +3308,10 @@ body.light .focus-toast {
 html.light .filter-search-sticky,
 html[data-theme="light"] .filter-search-sticky,
 body.light .filter-search-sticky {
-  background: color-mix(in srgb, var(--ny-bg) 97%, #0f172a 3%);
   background-color: var(--ny-sticky-bg);
 }
 
-/* Compact Bot filter pills container (scrolls naturally under sticky search bar) */
+/* Compact Bot filter tags container (scrolls naturally under sticky search bar) */
 .filter-bar {
   display: flex;
   flex-direction: column;
@@ -3259,15 +3329,15 @@ body.light .filter-search-sticky {
   position: relative;
   display: flex;
   align-items: center;
-  width: 100%;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
 .filter-search-icon {
   position: absolute;
   left: 8px;
-  font-size: 11px;
-  line-height: 1;
+  width: 13px;
+  height: 13px;
   color: var(--ny-subtle);
   pointer-events: none;
   user-select: none;
@@ -3349,16 +3419,16 @@ body.light .filter-search-sticky {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   height: 24px;
   padding: 0 8px;
-  border-radius: 999px;
+  border-radius: 6px;
   border: 1px dashed var(--ny-card-border);
   background: transparent;
   color: var(--ny-muted);
   font: inherit;
-  font-size: 11px;
-  font-weight: 550;
+  font-size: 11.5px;
+  font-weight: 500;
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
@@ -3367,12 +3437,12 @@ body.light .filter-search-sticky {
 
 .filter-bot-toggle:hover {
   background: var(--ny-pill-hover);
-  border-color: var(--ny-blue-border);
+  border-color: var(--ny-accent);
   color: var(--ny-fg);
 }
 
 .filter-bot-toggle:focus-visible {
-  outline: 1.5px solid var(--ny-blue);
+  outline: 1.5px solid var(--ny-accent);
   outline-offset: 1px;
 }
 
@@ -3380,17 +3450,17 @@ body.light .filter-search-sticky {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   max-width: 180px;
   height: 24px;
   padding: 0 8px;
-  border-radius: 999px;
+  border-radius: 6px;
   border: 1px solid var(--ny-card-border);
   background: var(--ny-pill-bg);
   color: var(--ny-muted);
   font: inherit;
-  font-size: 11px;
-  font-weight: 550;
+  font-size: 11.5px;
+  font-weight: 500;
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
@@ -3403,15 +3473,15 @@ body.light .filter-search-sticky {
 }
 
 .filter-bot-pill:focus-visible {
-  outline: 1.5px solid var(--ny-blue);
+  outline: 1.5px solid var(--ny-accent);
   outline-offset: 1px;
 }
 
 .filter-bot-pill.is-active {
-  background: var(--ny-blue-bg);
+  background: var(--ny-tag-active-bg);
   border-color: var(--ny-blue-border);
-  color: var(--ny-blue);
-  font-weight: 650;
+  color: var(--ny-tag-active-fg);
+  font-weight: 600;
 }
 
 .filter-bot-pill.is-zero:not(.is-active) {
@@ -3427,16 +3497,16 @@ body.light .filter-search-sticky {
 .filter-pill-count {
   flex-shrink: 0;
   padding: 1px 5px;
-  border-radius: 999px;
+  border-radius: 4px;
   background: var(--ny-code-bg);
   color: inherit;
-  font-size: 10px;
+  font-size: 10.5px;
   font-variant-numeric: tabular-nums;
   line-height: 1.2;
 }
 
 .filter-bot-pill.is-active .filter-pill-count {
-  background: color-mix(in srgb, var(--ny-blue) 18%, transparent);
+  background: var(--ny-tag-active-count-bg);
 }
 
 .filter-status-row {
@@ -3522,6 +3592,9 @@ html[data-inbox-theme="restrained"],
 
   --ny-accent: #9bbcff;
   --ny-accent-fg: #102346;
+  --ny-tag-active-bg: #e2e8f0;
+  --ny-tag-active-fg: #0f172a;
+  --ny-tag-active-count-bg: rgba(15, 23, 42, 0.12);
 
   --ny-green: #5bdbb7;
   --ny-green-bg: rgba(16, 185, 129, 0.12);
@@ -3587,6 +3660,9 @@ body.light [data-inbox-theme="restrained"] {
 
   --ny-accent: #2456c4;
   --ny-accent-fg: #ffffff;
+  --ny-tag-active-bg: #0f172a;
+  --ny-tag-active-fg: #ffffff;
+  --ny-tag-active-count-bg: rgba(255, 255, 255, 0.18);
 
   --ny-green: #087859;
   --ny-green-bg: rgba(16, 185, 129, 0.12);
@@ -3635,16 +3711,26 @@ body.light [data-inbox-theme="restrained"] {
 [data-inbox-theme="restrained"] .telemetry-bar {
   background: var(--ny-sticky-bg);
   background-color: var(--ny-sticky-bg);
-  border-bottom: 1px solid var(--ny-card-border);
+  border-bottom: none;
+  box-shadow: none;
 }
 
-[data-inbox-theme="restrained"] .theme-toggle-btn {
+[data-inbox-theme="restrained"] .telemetry-counts {
+  background: var(--ny-surface-2);
+  border-color: var(--ny-card-border);
+}
+
+[data-inbox-theme="restrained"] .theme-toggle-btn,
+[data-inbox-theme="restrained"] .interval-btn,
+[data-inbox-theme="restrained"] .icon-btn {
   background: var(--ny-surface-2);
   border-color: var(--ny-card-border);
   color: var(--ny-fg);
 }
 
-[data-inbox-theme="restrained"] .theme-toggle-btn:hover:not(:disabled) {
+[data-inbox-theme="restrained"] .theme-toggle-btn:hover:not(:disabled),
+[data-inbox-theme="restrained"] .interval-btn:hover:not(:disabled),
+[data-inbox-theme="restrained"] .icon-btn:hover:not(:disabled) {
   background: var(--ny-pill-hover);
   border-color: var(--ny-muted);
 }
@@ -3681,9 +3767,9 @@ body.light [data-inbox-theme="restrained"] {
   border-color: var(--ny-accent);
 }
 
-/* Restrained wrapped & collapsible Bot filter pills */
+/* Restrained wrapped & collapsible Bot filter tags */
 [data-inbox-theme="restrained"] .filter-bot-pill {
-  background: var(--ny-surface-2);
+  background: transparent;
   border-color: var(--ny-card-border);
   color: var(--ny-muted);
 }
@@ -3694,14 +3780,15 @@ body.light [data-inbox-theme="restrained"] {
 }
 
 [data-inbox-theme="restrained"] .filter-bot-pill.is-active {
-  background: var(--ny-accent);
-  border-color: var(--ny-accent);
-  color: var(--ny-accent-fg);
+  background: var(--ny-tag-active-bg);
+  border-color: var(--ny-tag-active-bg);
+  color: var(--ny-tag-active-fg);
+  font-weight: 600;
 }
 
 [data-inbox-theme="restrained"] .filter-bot-pill.is-active .filter-pill-count {
-  background: var(--ny-unknown-bg);
-  color: var(--ny-accent-fg);
+  background: var(--ny-tag-active-count-bg);
+  color: var(--ny-tag-active-fg);
 }
 
 [data-inbox-theme="restrained"] .filter-bot-toggle {
@@ -3730,29 +3817,29 @@ body.light [data-inbox-theme="restrained"] {
   color: var(--ny-fg);
 }
 
-/* Sparse semantic accents: quiet neutral pills & task badges */
+/* Sparse semantic accents: quiet neutral segments & task badges */
 [data-inbox-theme="restrained"] .telemetry-pill {
   font-variant-numeric: tabular-nums;
   background: transparent;
-  color: var(--ny-muted);
-}
-
-[data-inbox-theme="restrained"] .telemetry-pill.tone-amber {
-  color: var(--ny-amber);
-  background: var(--ny-amber-bg);
-}
-
-[data-inbox-theme="restrained"] .telemetry-pill.tone-blue {
   color: var(--ny-fg);
-  background: var(--ny-surface-2);
+}
+
+[data-inbox-theme="restrained"] .telemetry-pill:hover {
+  background: var(--ny-card-bg);
   border-color: var(--ny-card-border);
 }
 
+[data-inbox-theme="restrained"] .telemetry-pill.tone-amber,
+[data-inbox-theme="restrained"] .telemetry-pill.tone-blue,
 [data-inbox-theme="restrained"] .telemetry-pill.tone-waiting,
 [data-inbox-theme="restrained"] .telemetry-pill.tone-green {
+  color: var(--ny-fg);
+  background: transparent;
+  border-color: transparent;
+}
+
+[data-inbox-theme="restrained"] .telemetry-pill.tone-muted {
   color: var(--ny-muted);
-  background: var(--ny-surface-2);
-  border-color: var(--ny-card-border);
 }
 
 [data-inbox-theme="restrained"] .task-badge {

@@ -414,10 +414,10 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await ctrl.init()
     await flushMicrotasks()
 
-    // AC-01: Single-line 3-zone telemetry counters & all 3 zone sections rendered on one page (no Tabs, no "展开每棒记录")
-    assert.match(renderedHtml, /1 待拍板/)
-    assert.match(renderedHtml, /2 正在执行/)
-    assert.match(renderedHtml, /1 已完成/)
+    // AC-01: Symmetric 4-column telemetry counters & all zone sections rendered on one page (no Tabs, no "展开每棒记录")
+    assert.match(renderedHtml, /<span class="telemetry-num">1<\/span><span class="telemetry-label">待拍板<\/span>/)
+    assert.match(renderedHtml, /<span class="telemetry-num">2<\/span><span class="telemetry-label">正在执行<\/span>/)
+    assert.match(renderedHtml, /<span class="telemetry-num">1<\/span><span class="telemetry-label">已完成<\/span>/)
     assert.match(renderedHtml, /🟠 待你拍板/)
     assert.match(renderedHtml, /🔵 正在执行/)
     assert.match(renderedHtml, /🟢 已完成/)
@@ -947,9 +947,9 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('is-working'), 'legacy visualState=active must map to is-working class')
     assert.ok(html.includes('spin-ring'), 'legacy visualState=active must render spin-ring')
 
-    // AC-03: Three interactive `<button>` capsules in sticky telemetry bar
-    assert.ok(html.includes('data-action="jump-zone"'), 'status capsules must be interactive jump-zone buttons')
-    assert.ok(html.includes('⏱ 15s'), 'top bar must display current 15s poll interval')
+    // AC-03: Symmetric 4-column interactive `<button>` segments in sticky telemetry bar (zero emoji)
+    assert.ok(html.includes('data-action="jump-zone"'), 'status segments must be interactive jump-zone buttons')
+    assert.ok(html.includes('<span class="interval-value">15s</span>'), 'top bar must display current 15s poll interval')
 
     // Select upstream node `origin:0` on active card, then collapse `completed` zone
     ctrl.selectNode('active:task:WEB-REQ-18', 'origin:0')
@@ -1032,11 +1032,11 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await extCtrl.setPollInterval(5)
     assert.deepEqual(intervalUpdates, [5])
     assert.equal(extCtrl.getState().isIntervalMenuOpen, false)
-    assert.ok(html.includes('⏱ 5s'), 'top bar updates to 5s immediately')
+    assert.ok(html.includes('<span class="interval-value">5s</span>'), 'top bar updates to 5s immediately')
 
     // External change from Orca Settings -> Worker posts inbox.updated with 60s -> top bar updates to 60s
     bridge.emit('inbox.updated', { ...currentSnap, pollIntervalSeconds: 60 })
-    assert.ok(html.includes('⏱ 60s'), 'top bar syncs when settings change externally')
+    assert.ok(html.includes('<span class="interval-value">60s</span>'), 'top bar syncs when settings change externally')
 
     ctrl.dispose()
   })
@@ -7923,11 +7923,11 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await ctrl.init()
     await flushMicrotasks()
 
-    // Topbar renders all 4 zone capsules with exact counts
-    assert.match(html, /🟠 0 待拍板/)
-    assert.match(html, /🔵 1 正在执行/)
-    assert.match(html, /⏳ 1 等待中/)
-    assert.match(html, /🟢 0 已完成/)
+    // Topbar renders all 4 zone segments with exact counts (6px solid dot + tabular num + label, zero emoji)
+    assert.match(html, /dot-needs"[^>]*><\/span><span class="telemetry-num">0<\/span><span class="telemetry-label">待拍板<\/span>/)
+    assert.match(html, /dot-active"[^>]*><\/span><span class="telemetry-num">1<\/span><span class="telemetry-label">正在执行<\/span>/)
+    assert.match(html, /dot-waiting"[^>]*><\/span><span class="telemetry-num">1<\/span><span class="telemetry-label">等待中<\/span>/)
+    assert.match(html, /dot-completed"[^>]*><\/span><span class="telemetry-num">0<\/span><span class="telemetry-label">已完成<\/span>/)
     assert.ok(html.includes('data-zone="waiting"'), 'waiting capsule must carry data-zone="waiting"')
     assert.ok(html.includes('id="zone-waiting"'), 'waiting zone section must render with id="zone-waiting"')
     assert.ok(html.includes('⏳ 等待中 (1)'), 'waiting zone heading must show count')
@@ -7978,8 +7978,8 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       lastSyncedAt: NOW + 15_000
     })
     await flushMicrotasks()
-    assert.match(html, /🔵 1 正在执行/, 'panel must deduplicate waitingPipe out of activePipelines on legacy broadcast')
-    assert.match(html, /⏳ 1 等待中/, 'panel must keep waitingPipe in waiting zone on legacy broadcast')
+    assert.match(html, /dot-active"[^>]*><\/span><span class="telemetry-num">1<\/span><span class="telemetry-label">正在执行<\/span>/, 'panel must deduplicate waitingPipe out of activePipelines on legacy broadcast')
+    assert.match(html, /dot-waiting"[^>]*><\/span><span class="telemetry-num">1<\/span><span class="telemetry-label">等待中<\/span>/, 'panel must keep waitingPipe in waiting zone on legacy broadcast')
     assert.equal(
       (html.match(/等待上游 PR 合并后继续/g) ?? []).length,
       1,
@@ -8142,9 +8142,9 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.equal(html.includes('data-card-key="active:active-gpu-1"'), true)
     assert.equal(html.includes('data-card-key="completed:done-oss-1"'), false)
     // Telemetry bar keeps real global counts (2 / 1 / 1)
-    assert.match(html, /🟠 2 待拍板/)
-    assert.match(html, /🔵 1 正在执行/)
-    assert.match(html, /🟢 1 已完成/)
+    assert.match(html, /dot-needs"[^>]*><\/span><span class="telemetry-num">2<\/span><span class="telemetry-label">待拍板<\/span>/)
+    assert.match(html, /dot-active"[^>]*><\/span><span class="telemetry-num">1<\/span><span class="telemetry-label">正在执行<\/span>/)
+    assert.match(html, /dot-completed"[^>]*><\/span><span class="telemetry-num">1<\/span><span class="telemetry-label">已完成<\/span>/)
 
     // Switch directly to oss-bot
     ctrl.setBotFilter('bot-oss')
@@ -9027,11 +9027,11 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await ctrl.init()
     await flushMicrotasks()
 
-    // Default classic theme rendered on panel root + top-bar palette toggle button present
+    // Default classic theme rendered on panel root + top-bar palette toggle button present (13px SVG + compact label)
     assert.match(html, /class="panel-container" data-inbox-theme="classic"/)
     assert.match(html, /data-action="toggle-color-theme"/)
-    assert.match(html, /<svg class="theme-toggle-icon" width="14" height="14"/)
-    assert.match(html, />主题·原版</)
+    assert.match(html, /<svg class="theme-toggle-icon" width="13" height="13"/)
+    assert.match(html, /<span class="theme-toggle-label">原版<\/span>/)
     assert.match(html, /title="当前配色主题：原版多彩 · 点击切换为「克制专业」"/)
     assert.equal(ctrl.getColorTheme(), 'classic')
 
@@ -9047,8 +9047,8 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.deepEqual(setThemeCalls, [{ colorTheme: 'restrained' }])
     assert.equal(ctrl.getColorTheme(), 'restrained')
     assert.match(html, /class="panel-container" data-inbox-theme="restrained"/)
-    assert.match(html, /<svg class="theme-toggle-icon" width="14" height="14"/)
-    assert.match(html, />主题·克制</)
+    assert.match(html, /<svg class="theme-toggle-icon" width="13" height="13"/)
+    assert.match(html, /<span class="theme-toggle-label">克制<\/span>/)
     assert.match(html, /title="当前配色主题：克制专业 · 点击切换为「原版多彩」"/)
     assert.equal(ctrl.getState().draftsByUid['uid-theme-1'], '保留这段草稿文字')
     assert.deepEqual(ctrl.getState().collapsedZones, collapsedBefore)
@@ -9063,13 +9063,22 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await flushMicrotasks()
     assert.equal(ctrl.getColorTheme(), 'classic')
     assert.match(html, /class="panel-container" data-inbox-theme="classic"/)
-    assert.match(html, />主题·原版</)
+    assert.match(html, /<span class="theme-toggle-label">原版<\/span>/)
     assert.equal(ctrl.getState().draftsByUid['uid-theme-1'], '保留这段草稿文字')
+
+    // Symmetric 2-row header contains zero emoji glyphs and uses linear SVG icons
+    const headerSlice = html.slice(0, html.indexOf('<section class="filter-bar"'))
+    assert.equal(/[🟠🔵⏳🟢🔍⏱]/.test(headerSlice), false, 'header + sticky search row must contain zero emoji')
+    assert.match(headerSlice, /<svg class="filter-search-icon" width="13" height="13"/)
+    assert.match(headerSlice, /<svg class="interval-icon" width="13" height="13"/)
+    assert.match(headerSlice, /<svg class="refresh-icon" width="13" height="13"/)
 
     ctrl.dispose()
 
-    // CSS guardrails: restrained light & dark palettes + REQ-28 var(--ny-*) definitions
+    // CSS guardrails: symmetric 4-col grid, 6px refined bot tags, restrained light & dark palettes + REQ-28 var(--ny-*) definitions
     const cssText = await fs.readFile(path.resolve(process.cwd(), 'panel/styles.css'), 'utf8')
+    assert.match(cssText, /\.telemetry-counts\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/s)
+    assert.match(cssText, /\.filter-bot-pill\s*\{[^}]*border-radius:\s*6px;/s)
     assert.match(cssText, /\[data-inbox-theme="restrained"\]/)
     assert.match(cssText, /html\.light\[data-inbox-theme="restrained"\]/)
     assert.match(cssText, /--ny-bg:\s*#0f1115;/)
