@@ -8,7 +8,9 @@ export const STORAGE_KEY_REPLIED = 'inbox.repliedSnapshots.v1'
 export const STORAGE_KEY_CACHED = 'inbox.cachedSnapshot.v1'
 export const STORAGE_KEY_COLLAPSED_ZONES = 'inbox.collapsedZones.v1'
 export const STORAGE_KEY_TOKEN_CACHE = 'inbox.tokenSummaryCache.v1'
+export const STORAGE_KEY_COMPLETED_READ = 'inbox.completedReadWatermarks.v1'
 export const MAX_TOKEN_CACHE_SESSIONS = 300
+export const MAX_COMPLETED_READ_WATERMARKS = 200
 
 export const PENDING_ACK_TTL_MS = 120_000
 export const MAX_NOTIFIED_KEYS = 500
@@ -444,6 +446,7 @@ export type CompletedPipelineItem = {
   externalLinks: InboxExternalLink[]
   completedAt: number
   updatedAt: number
+  isUnreadCompleted?: boolean
   triggerKind?: PipelineTriggerKind
   tokenBadge?: PipelineTokenBadgeSummary | null
 }
@@ -477,6 +480,7 @@ export type InboxSnapshot = {
   activePipelines: ActivePipelineItem[]
   waitingPipelines?: WaitingPipelineItem[]
   completedPipelines?: CompletedPipelineItem[]
+  unreadCompletedCount?: number
   lastSyncedAt: number | null
   pollError: string | null
   partialWarnings: string[]
@@ -563,6 +567,23 @@ export type SetColorThemeResult = {
   snapshot: InboxSnapshot
 }
 
+export type CompletedReadWatermarks = {
+  initializedAt: number
+  seenByPipeline: Record<string, number>
+}
+
+export type MarkCompletedReadInput = {
+  pipelineKeys?: string[]
+  all?: boolean
+}
+
+export type MarkCompletedReadResult = {
+  ok: true
+  markedCount: number
+  unreadCompletedCount: number
+  snapshot: InboxSnapshot
+}
+
 export type GetTokenDiagnosisInput = {
   pipelineKey: string
 }
@@ -631,6 +652,10 @@ declare module 'orca' {
     'inbox.getBotAvatars': { input: GetBotAvatarsInput | undefined; output: GetBotAvatarsResult }
     'inbox.setPollInterval': { input: SetPollIntervalInput; output: SetPollIntervalResult }
     'inbox.setColorTheme': { input: SetColorThemeInput; output: SetColorThemeResult }
+    'inbox.markCompletedRead': {
+      input: MarkCompletedReadInput | undefined
+      output: MarkCompletedReadResult
+    }
     'inbox.getTokenDiagnosis': { input: GetTokenDiagnosisInput; output: PipelineTokenDiagnosisDetail }
     'inbox.copyDiagnosticPrompt': {
       input: CopyDiagnosticPromptInput

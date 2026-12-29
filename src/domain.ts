@@ -8,6 +8,7 @@ import {
   MAX_CACHED_CONTEXT_CHARS,
   MAX_CACHED_PIPELINES,
   MAX_COMPLETED_PIPELINES,
+  MAX_COMPLETED_READ_WATERMARKS,
   MAX_DISPLAY_NAME_CHARS,
   MAX_HANDOFF_SUMMARY_CHARS,
   MAX_NODE_MARKDOWN_CHARS,
@@ -23,6 +24,7 @@ import {
   type ColorTheme,
   type CompletedPipelineItem,
   type CompletedPipelineStatus,
+  type CompletedReadWatermarks,
   type InboxExternalLink,
   type InboxExternalLinkKind,
   type InboxItem,
@@ -247,6 +249,7 @@ export function ensureSafeInboxSnapshot(
         ...(pipeRec as unknown as CompletedPipelineItem),
         completedAt,
         updatedAt: toFiniteNumberOrNull(pipeRec.updatedAt) ?? completedAt,
+        isUnreadCompleted: pipeRec.isUnreadCompleted === true,
         relayChain: normalizeRelayChainArray(pipeRec.relayChain) ?? [],
         externalLinks: Array.isArray(pipeRec.externalLinks)
           ? (pipeRec.externalLinks as InboxExternalLink[])
@@ -255,11 +258,17 @@ export function ensureSafeInboxSnapshot(
     }
   }
 
+  const unreadCompletedCount = completedPipelines.reduce(
+    (acc, pipe) => acc + (pipe.isUnreadCompleted === true ? 1 : 0),
+    0
+  )
+
   const assembled: InboxSnapshot = {
     items,
     activePipelines,
     waitingPipelines,
     completedPipelines,
+    unreadCompletedCount,
     lastSyncedAt: toFiniteNumberOrNull(obj.lastSyncedAt),
     pollError: typeof obj.pollError === 'string' ? obj.pollError : null,
     partialWarnings: Array.isArray(obj.partialWarnings)
@@ -453,7 +462,9 @@ export type RawWorktreeEntry = {
   worktreeCleaned?: unknown
   hostId?: unknown
   bot?: unknown
+  botId?: unknown
   botHome?: unknown
+  unread?: unknown
   isMainWorktree?: unknown
   branch?: unknown
   displayName?: unknown
@@ -10619,3 +10630,297 @@ export function annotateSharedSessionsAcrossPipelines(params: {
 }
 
 export const aggregateThreeZoneState = aggregateDualZoneState
+
+export function parseCompletedReadWatermarks(raw: unknown): CompletedReadWatermarks | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+  const rec = raw as Record<string, unknown>
+  const initializedAt = toFiniteNumberOrNull(rec.initializedAt)
+  if (initializedAt === null || initializedAt <= 0) {
+    return null
+  }
+  const seenByPipeline: Record<string, number> = {}
+  if (rec.seenByPipeline && typeof rec.seenByPipeline === 'object' && !Array.isArray(rec.seenByPipeline)) {
+    for (const [key, val] of Object.entries(rec.seenByPipeline as Record<string, unknown>)) {
+      const cleanKey = key.trim()
+      const ts = toFiniteNumberOrNull(val)
+      if (cleanKey && ts !== null && ts >= 0) {
+        seenByPipeline[cleanKey] = ts
+      }
+    }
+  }
+  return { initializedAt, seenByPipeline }
+}
+
+function resolveWorktreeBotId(
+  wt: RawWorktreeEntry,
+  botIdByLower: ReadonlyMap<string, string>,
+  botIdByNameLower: ReadonlyMap<string, string>
+): string | null {
+  const candidates: unknown[] = [wt.botId]
+  if (typeof wt.bot === 'string') {
+    candidates.push(wt.bot)
+  } else if (wt.bot && typeof wt.bot === 'object' && !Array.isArray(wt.bot)) {
+    const botObj = wt.bot as Record<string, unknown>
+    candidates.push(botObj.id, botObj.botId, botObj.name)
+  }
+  if (wt.botHome && typeof wt.botHome === 'object' && !Array.isArray(wt.botHome)) {
+    const homeObj = wt.botHome as Record<string, unknown>
+    candidates.push(homeObj.botId, homeObj.id, homeObj.name)
+  }
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    const lower = trimmed.toLowerCase()
+    const exact = botIdByLower.get(lower)
+    if (exact) return exact
+    const byName = botIdByNameLower.get(lower)
+    if (byName) return byName
+  }
+  for (const raw of candidates) {
+    if (typeof raw === 'string' && raw.trim()) {
+      return raw.trim()
+    }
+  }
+  return null
+}
+
+export function extractBotUnreadSignals(
+  rawWorktrees: readonly RawWorktreeEntry[],
+  bots: readonly RawBotSummary[]
+): Map<string, boolean> {
+  const botIdByLower = new Map<string, string>()
+  const botIdByNameLower = new Map<string, string>()
+  for (const bot of bots) {
+    if (bot.id) {
+      botIdByLower.set(bot.id.toLowerCase(), bot.id)
+    }
+    if (bot.name) {
+      botIdByNameLower.set(bot.name.toLowerCase(), bot.id)
+    }
+  }
+
+  const result = new Map<string, boolean>()
+  for (const wt of rawWorktrees) {
+    if (!wt || typeof wt !== 'object' || wt.isArchived === true) {
+      continue
+    }
+    if (typeof wt.unread !== 'boolean') {
+      continue
+    }
+    const botId = resolveWorktreeBotId(wt, botIdByLower, botIdByNameLower)
+    if (!botId) {
+      continue
+    }
+    const prev = result.get(botId)
+    if (wt.unread === true) {
+      result.set(botId, true)
+    } else if (prev !== true) {
+      result.set(botId, false)
+    }
+  }
+  return result
+}
+
+function getCompletedPipelineWatermarkStamp(pipe: CompletedPipelineItem): number {
+  const c = typeof pipe.completedAt === 'number' && Number.isFinite(pipe.completedAt) ? pipe.completedAt : 0
+  const u = typeof pipe.updatedAt === 'number' && Number.isFinite(pipe.updatedAt) ? pipe.updatedAt : 0
+  return Math.max(c, u)
+}
+
+function pruneCompletedReadWatermarks(
+  seenByPipeline: Record<string, number>,
+  keepKeys: ReadonlySet<string>
+): Record<string, number> {
+  const entries = Object.entries(seenByPipeline)
+  if (entries.length <= MAX_COMPLETED_READ_WATERMARKS) {
+    return seenByPipeline
+  }
+  const kept: Record<string, number> = {}
+  const others: Array<[string, number]> = []
+  for (const [k, v] of entries) {
+    if (keepKeys.has(k)) {
+      kept[k] = v
+    } else {
+      others.push([k, v])
+    }
+  }
+  others.sort((a, b) => b[1] - a[1])
+  const remainingSlots = Math.max(0, MAX_COMPLETED_READ_WATERMARKS - Object.keys(kept).length)
+  for (const [k, v] of others.slice(0, remainingSlots)) {
+    kept[k] = v
+  }
+  return kept
+}
+
+function sortCompletedPipelinesWithUnreadFirst(
+  pipelines: readonly CompletedPipelineItem[]
+): CompletedPipelineItem[] {
+  return [...pipelines].sort((a, b) => {
+    const unreadDiff = (a.isUnreadCompleted ? 0 : 1) - (b.isUnreadCompleted ? 0 : 1)
+    if (unreadDiff !== 0) return unreadDiff
+    if (b.completedAt !== a.completedAt) return b.completedAt - a.completedAt
+    return b.updatedAt - a.updatedAt
+  })
+}
+
+export function reconcileCompletedReadState(params: {
+  completedPipelines: readonly CompletedPipelineItem[]
+  storedWatermarks: CompletedReadWatermarks | null
+  botUnreadNow: ReadonlyMap<string, boolean>
+  prevBotUnread: ReadonlyMap<string, boolean>
+  nowMs: number
+}): {
+  watermarks: CompletedReadWatermarks
+  pipelines: CompletedPipelineItem[]
+  unreadCompletedCount: number
+  watermarksChanged: boolean
+} {
+  const { completedPipelines, storedWatermarks, botUnreadNow, prevBotUnread, nowMs } = params
+  let watermarksChanged = false
+  let initializedAt: number
+  const seenByPipeline: Record<string, number> = {}
+
+  if (storedWatermarks === null) {
+    // Cold start: mark all currently existing completed cards as read so first enable never floods red dots.
+    initializedAt = nowMs
+    watermarksChanged = true
+    for (const pipe of completedPipelines) {
+      seenByPipeline[pipe.pipelineKey] = getCompletedPipelineWatermarkStamp(pipe)
+    }
+  } else {
+    initializedAt = storedWatermarks.initializedAt
+    Object.assign(seenByPipeline, storedWatermarks.seenByPipeline)
+
+    // Auto-clear unread when Orca main window bot worktree transitions unread: true -> false
+    const clearedBotIds = new Set<string>()
+    for (const [botId, isUnreadNow] of botUnreadNow.entries()) {
+      if (isUnreadNow === false && prevBotUnread.get(botId) === true) {
+        clearedBotIds.add(botId)
+      }
+    }
+    if (clearedBotIds.size > 0) {
+      for (const pipe of completedPipelines) {
+        if (pipe.currentBotId && clearedBotIds.has(pipe.currentBotId)) {
+          const stamp = getCompletedPipelineWatermarkStamp(pipe)
+          const prevSeen = seenByPipeline[pipe.pipelineKey] ?? -1
+          if (stamp > prevSeen) {
+            seenByPipeline[pipe.pipelineKey] = stamp
+            watermarksChanged = true
+          }
+        }
+      }
+    }
+  }
+
+  const annotated: CompletedPipelineItem[] = completedPipelines.map((pipe) => {
+    const stamp = getCompletedPipelineWatermarkStamp(pipe)
+    const seenAt = seenByPipeline[pipe.pipelineKey]
+    let isUnreadCompleted = false
+    if (seenAt === undefined) {
+      if (stamp > initializedAt) {
+        isUnreadCompleted = true
+      } else {
+        // Historical card completed at or before initialization: record as seen to avoid false unread
+        seenByPipeline[pipe.pipelineKey] = stamp
+        watermarksChanged = true
+      }
+    } else if (stamp > seenAt) {
+      isUnreadCompleted = true
+    }
+    return {
+      ...pipe,
+      isUnreadCompleted
+    }
+  })
+
+  const keepKeys = new Set(completedPipelines.map((p) => p.pipelineKey))
+  const prunedSeen = pruneCompletedReadWatermarks(seenByPipeline, keepKeys)
+  if (Object.keys(prunedSeen).length !== Object.keys(seenByPipeline).length) {
+    watermarksChanged = true
+  }
+
+  const sorted = sortCompletedPipelinesWithUnreadFirst(annotated)
+  const unreadCompletedCount = sorted.reduce((acc, p) => acc + (p.isUnreadCompleted ? 1 : 0), 0)
+
+  return {
+    watermarks: { initializedAt, seenByPipeline: prunedSeen },
+    pipelines: sorted,
+    unreadCompletedCount,
+    watermarksChanged
+  }
+}
+
+export function applyMarkCompletedRead(params: {
+  completedPipelines: readonly CompletedPipelineItem[]
+  watermarks: CompletedReadWatermarks | null
+  pipelineKeys?: readonly string[]
+  all?: boolean
+  nowMs: number
+}): {
+  watermarks: CompletedReadWatermarks
+  pipelines: CompletedPipelineItem[]
+  markedCount: number
+  unreadCompletedCount: number
+} {
+  const { completedPipelines, watermarks, pipelineKeys, all, nowMs } = params
+  const initializedAt = watermarks?.initializedAt ?? nowMs
+  const seenByPipeline: Record<string, number> = { ...(watermarks?.seenByPipeline ?? {}) }
+  const targetKeys = new Set(
+    (pipelineKeys ?? [])
+      .filter((k): k is string => typeof k === 'string')
+      .map((k) => k.trim())
+      .filter(Boolean)
+  )
+
+  let markedCount = 0
+  for (const pipe of completedPipelines) {
+    if (!all && !targetKeys.has(pipe.pipelineKey)) {
+      continue
+    }
+    const stamp = getCompletedPipelineWatermarkStamp(pipe)
+    const prevSeen = seenByPipeline[pipe.pipelineKey]
+    const wasUnread = pipe.isUnreadCompleted === true || (prevSeen === undefined ? stamp > initializedAt : stamp > prevSeen)
+    if (prevSeen === undefined || stamp > prevSeen) {
+      seenByPipeline[pipe.pipelineKey] = stamp
+    }
+    if (wasUnread) {
+      markedCount += 1
+    }
+  }
+
+  // Also record explicit keys even if not currently in snapshot list (defensive idempotency)
+  if (!all) {
+    for (const key of targetKeys) {
+      if (seenByPipeline[key] === undefined) {
+        seenByPipeline[key] = nowMs
+      }
+    }
+  }
+
+  const keepKeys = new Set(completedPipelines.map((p) => p.pipelineKey))
+  const prunedSeen = pruneCompletedReadWatermarks(seenByPipeline, keepKeys)
+
+  const annotated: CompletedPipelineItem[] = completedPipelines.map((pipe) => {
+    const stamp = getCompletedPipelineWatermarkStamp(pipe)
+    const seenAt = prunedSeen[pipe.pipelineKey]
+    const isUnreadCompleted =
+      seenAt === undefined ? stamp > initializedAt : stamp > seenAt
+    return {
+      ...pipe,
+      isUnreadCompleted
+    }
+  })
+
+  const sorted = sortCompletedPipelinesWithUnreadFirst(annotated)
+  const unreadCompletedCount = sorted.reduce((acc, p) => acc + (p.isUnreadCompleted ? 1 : 0), 0)
+
+  return {
+    watermarks: { initializedAt, seenByPipeline: prunedSeen },
+    pipelines: sorted,
+    unreadCompletedCount,
+    markedCount
+  }
+}

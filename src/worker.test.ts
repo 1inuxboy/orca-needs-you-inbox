@@ -17827,3 +17827,149 @@ if (args[0] === 'bot' && args[1] === 'list') {
       workerModule.setWorkerTestDeps(undefined)
     }
   })
+
+  test('Completed Unread Tracking & Orca unread linkage: cold-start protection, new completion unread & top-sort, markCompletedRead persistence, and worktree unread true->false auto-clear', async () => {
+    const T0 = 1_777_000_000_000
+    let currentNow = T0
+    let phase = 1
+    let qaWorktreeUnread = true
+
+    const { runner } = createFakeRunner((args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({
+          bots: [
+            { id: 'bot-dev', name: 'dev-bot', role: 'Developer' },
+            { id: 'bot-qa', name: 'qa-bot', role: 'QA' }
+          ]
+        })
+      }
+      if (args[0] === 'bot' && args[1] === 'inbox') {
+        return okJson({ messages: [] })
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return okJson({
+          worktrees: [
+            {
+              worktreeId: 'wt-qa-home',
+              workspaceKind: 'worktree',
+              bot: { id: 'bot-qa', name: 'qa-bot' },
+              unread: qaWorktreeUnread
+            }
+          ]
+        })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        const botId = args[args.indexOf('--bot') + 1]
+        const status = args.includes('--status') ? args[args.indexOf('--status') + 1] : ''
+        const isDoneQuery = !status || status === 'all' || status.includes('done') || status.includes('closed')
+        if (isDoneQuery && botId === 'bot-dev') {
+          const items = [
+            {
+              uid: 'done-old-1',
+              number: 901,
+              title: '[PROJ-901] 历史已完成单',
+              status: 'done',
+              updatedAt: T0 - 60_000,
+              closedAt: T0 - 60_000,
+              closeNote: '历史已完成',
+              chat: { id: 'chat-dev-901', kind: 'topic', title: 'PROJ-901' }
+            }
+          ]
+          if (phase >= 2) {
+            items.push({
+              uid: 'done-new-2',
+              number: 902,
+              title: '[PROJ-902] 刚跑完的新单',
+              status: 'done',
+              updatedAt: T0 + 30_000,
+              closedAt: T0 + 30_000,
+              closeNote: '新单交付完成',
+              chat: { id: 'chat-dev-902', kind: 'topic', title: 'PROJ-902' }
+            })
+          }
+          return okJson({ items })
+        }
+        if (isDoneQuery && botId === 'bot-qa') {
+          const items =
+            phase >= 2
+              ? [
+                  {
+                    uid: 'done-qa-3',
+                    number: 903,
+                    title: '[PROJ-903] QA 新完工验收单',
+                    status: 'done',
+                    updatedAt: T0 + 40_000,
+                    closedAt: T0 + 40_000,
+                    closeNote: 'QA 验收通过',
+                    chat: { id: 'chat-qa-903', kind: 'topic', title: 'PROJ-903' }
+                  }
+                ]
+              : []
+          return okJson({ items })
+        }
+        return okJson({ items: [] })
+      }
+      if (args[0] === 'bot' && args[1] === 'chats') {
+        return okJson({ chats: [] })
+      }
+      return okJson({})
+    })
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => currentNow })
+    const host = mockHost({
+      settings: { pollIntervalSeconds: 15, notificationsEnabled: false, colorTheme: 'classic' }
+    })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      // 1. Cold start: historical PROJ-901 must NOT be marked unread (unreadCompletedCount === 0)
+      const snap1 = await worker.request('inbox.refresh')
+      assert.equal(snap1.completedPipelines?.length, 1)
+      assert.equal(snap1.completedPipelines?.[0]?.isUnreadCompleted, false)
+      assert.equal(snap1.unreadCompletedCount, 0)
+      assert.ok(host.data().storage['inbox.completedReadWatermarks.v1'])
+
+      // 2. Phase 2: two newly completed pipelines appear after cold start -> both marked unread & sorted ahead of old read card
+      phase = 2
+      currentNow = T0 + 60_000
+      const snap2 = await worker.request('inbox.refresh')
+      assert.equal(snap2.unreadCompletedCount, 2)
+      assert.equal(snap2.completedPipelines?.length, 3)
+      assert.equal(snap2.completedPipelines?.[0]?.taskKey, 'PROJ-903')
+      assert.equal(snap2.completedPipelines?.[0]?.isUnreadCompleted, true)
+      assert.equal(snap2.completedPipelines?.[1]?.taskKey, 'PROJ-902')
+      assert.equal(snap2.completedPipelines?.[1]?.isUnreadCompleted, true)
+      assert.equal(snap2.completedPipelines?.[2]?.taskKey, 'PROJ-901')
+      assert.equal(snap2.completedPipelines?.[2]?.isUnreadCompleted, false)
+
+      // 3. Orca worktree ps transitions bot-qa unread: true -> false => PROJ-903 auto-clears unread!
+      qaWorktreeUnread = false
+      currentNow = T0 + 90_000
+      const snap3 = await worker.request('inbox.refresh')
+      assert.equal(snap3.unreadCompletedCount, 1)
+      const qaAfterAuto = snap3.completedPipelines?.find((p) => p.taskKey === 'PROJ-903')
+      const devAfterAuto = snap3.completedPipelines?.find((p) => p.taskKey === 'PROJ-902')
+      assert.equal(qaAfterAuto?.isUnreadCompleted, false, 'worktree unread true->false must auto-clear bot-qa completed unread')
+      assert.equal(devAfterAuto?.isUnreadCompleted, true, 'other bot unread card remains unread')
+
+      // 4. Explicit RPC markCompletedRead({ pipelineKeys }) persists and clears remaining unread
+      const markRes = await (
+        worker as unknown as {
+          request: (
+            name: string,
+            input: unknown
+          ) => Promise<{ ok: boolean; markedCount: number; unreadCompletedCount: number }>
+        }
+      ).request('inbox.markCompletedRead', { pipelineKeys: [devAfterAuto!.pipelineKey] })
+      assert.equal(markRes.ok, true)
+      assert.equal(markRes.markedCount, 1)
+      assert.equal(markRes.unreadCompletedCount, 0)
+
+      // Subsequent poll keeps unreadCompletedCount === 0
+      currentNow = T0 + 120_000
+      const snap4 = await worker.request('inbox.refresh')
+      assert.equal(snap4.unreadCompletedCount, 0)
+    } finally {
+      await worker.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
+    }
+  })

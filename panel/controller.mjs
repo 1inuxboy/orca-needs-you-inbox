@@ -978,6 +978,8 @@ export function createPanelController(options) {
   let selectedBotFilter = null
   let searchQuery = ''
   let isBotPillsExpanded = false
+  /** @type {Record<string, boolean>} */
+  const expandedCompletedByKey = {}
   /** @type {Record<string, string>} */
   const botDisplayNameById = {}
 
@@ -2148,6 +2150,7 @@ export function createPanelController(options) {
    * @param {number} _pollIntervalSeconds
    * @param {boolean} _disableControls
    * @param {'classic' | 'restrained'} [_colorTheme]
+   * @param {number} [unreadCompletedCount]
    * @returns {string}
    */
   function renderTelemetryBar(
@@ -2157,8 +2160,13 @@ export function createPanelController(options) {
     completedCount,
     _pollIntervalSeconds,
     _disableControls,
-    _colorTheme = DEFAULT_COLOR_THEME
+    _colorTheme = DEFAULT_COLOR_THEME,
+    unreadCompletedCount = 0
   ) {
+    const unreadBadgeHtml =
+      unreadCompletedCount > 0
+        ? `<span class="telemetry-unread-badge" title="${unreadCompletedCount} 条已完成尚未阅读"><span class="telemetry-unread-dot" aria-hidden="true"></span>${unreadCompletedCount}</span>`
+        : ''
     return `
       <header class="telemetry-bar">
         <div class="telemetry-counts" role="navigation" aria-label="分区状态直达导航">
@@ -2188,8 +2196,8 @@ export function createPanelController(options) {
             class="telemetry-pill ${completedCount > 0 ? 'tone-green' : 'tone-muted'}"
             data-action="jump-zone"
             data-zone="completed"
-            title="展开并定位到已完成分组"
-          ><span class="telemetry-dot dot-completed" aria-hidden="true"></span><span class="telemetry-num">${completedCount}</span><span class="telemetry-label">已完成</span></button>
+            title="${unreadCompletedCount > 0 ? `展开并定位到已完成分组（${unreadCompletedCount} 条未阅）` : '展开并定位到已完成分组'}"
+          ><span class="telemetry-dot dot-completed" aria-hidden="true"></span><span class="telemetry-num">${completedCount}</span><span class="telemetry-label">已完成</span>${unreadBadgeHtml}</button>
         </div>
       </header>
     `
@@ -4806,36 +4814,146 @@ export function createPanelController(options) {
 
   /**
    * @param {CompletedPipelineItem} pipe
+   * @returns {string}
+   */
+  function extractCompletedSummaryPreview(pipe) {
+    if (typeof pipe.closeNote === 'string' && pipe.closeNote.trim()) {
+      return pipe.closeNote.trim()
+    }
+    const chain = pipe.relayChain ?? []
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const node = chain[i]
+      if (typeof node.handoffSummary === 'string' && node.handoffSummary.trim()) {
+        return node.handoffSummary.trim()
+      }
+      if (typeof node.outputMarkdown === 'string' && node.outputMarkdown.trim()) {
+        const plain = node.outputMarkdown
+          .replace(/```[\s\S]*?```/g, ' ')
+          .replace(/[#>*_`[\]()]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+        if (plain) {
+          return plain.length > 140 ? `${plain.slice(0, 140)}…` : plain
+        }
+      }
+    }
+    return pipe.status === 'canceled' ? '该任务已取消，点击展开查看历史记录。' : '任务已完成，点击展开查看完整接力链与交付详情。'
+  }
+
+  /**
+   * @param {CompletedPipelineItem} pipe
    * @param {number} nowMs
    * @returns {string}
    */
   function renderCompletedCardHtml(pipe, nowMs) {
     const cardKey = `completed:${pipe.pipelineKey}`
     const chain = pipe.relayChain ?? []
-    const { selectedNode, selectedIdx } = resolveSelectedNode('completed', cardKey, chain)
     const cleanTitle = cleanDisplayTitle(pipe.title, pipe.taskKey)
+    const botLabel =
+      (typeof pipe.currentBotName === 'string' && pipe.currentBotName.trim()) ||
+      (typeof pipe.currentBotId === 'string' && pipe.currentBotId.trim()) ||
+      'Bot'
+    const relativeTime = formatRelativeTime(pipe.completedAt, nowMs)
+    const statusText = pipe.status === 'canceled' ? '已取消' : '已完成'
+    const statusTone = pipe.status === 'canceled' ? 'tone-muted' : 'tone-green'
+    const isUnread = pipe.isUnreadCompleted === true
+    const isExpanded = Boolean(expandedCompletedByKey[pipe.pipelineKey])
+
+    // L1.5: Unread completed card defaults to concise summary state with unread dot & quick actions
+    if (!isExpanded && isUnread) {
+      const taskBadge = pipe.taskKey
+        ? `<span class="task-badge tone-green">${escapeHtml(pipe.taskKey)}</span>`
+        : ''
+      const numHtml =
+        pipe.itemNumber !== null ? `<span class="item-num">#${pipe.itemNumber}</span>` : ''
+      const previewText = extractCompletedSummaryPreview(pipe)
+      return `
+        <article class="inbox-card card-completed card-completed-unread" data-card-key="${escapeHtml(cardKey)}" data-completed-level="summary">
+          <div class="completed-unread-head">
+            <div class="completed-unread-meta">
+              <span class="completed-unread-dot" aria-label="未阅"></span>
+              <span class="completed-bot-name">${escapeHtml(botLabel)}</span>
+              ${taskBadge}
+              ${numHtml}
+              <span class="card-status-meta ${statusTone}">${statusText} · ${escapeHtml(relativeTime)}</span>
+            </div>
+          </div>
+          <h3 class="card-title completed-unread-title">${escapeHtml(cleanTitle)}</h3>
+          <p class="completed-summary-preview">${escapeHtml(previewText)}</p>
+          <div class="completed-unread-actions">
+            <button
+              type="button"
+              class="completed-action-btn is-primary"
+              data-action="toggle-completed-detail"
+              data-pipeline-key="${escapeHtml(pipe.pipelineKey)}"
+              aria-expanded="false"
+            >展开详情</button>
+            <button
+              type="button"
+              class="completed-action-btn"
+              data-action="mark-completed-read"
+              data-pipeline-key="${escapeHtml(pipe.pipelineKey)}"
+            >标为已阅</button>
+          </div>
+        </article>
+      `
+    }
+
+    // L1: Read history card defaults to ultra-compact single-line row (~32px)
+    if (!isExpanded) {
+      const numPrefix = pipe.itemNumber !== null ? `#${pipe.itemNumber} ` : ''
+      const compactTitleText = `${numPrefix}${cleanTitle}`
+      return `
+        <article class="inbox-card card-completed card-completed-compact" data-card-key="${escapeHtml(cardKey)}" data-completed-level="compact">
+          <button
+            type="button"
+            class="completed-compact-row"
+            data-action="toggle-completed-detail"
+            data-pipeline-key="${escapeHtml(pipe.pipelineKey)}"
+            aria-expanded="false"
+            title="${escapeHtml(`${botLabel} · ${compactTitleText}（点击展开完整详情）`)}"
+          >
+            <span class="completed-compact-bot">${escapeHtml(botLabel)}</span>
+            <span class="completed-compact-title">${escapeHtml(compactTitleText)}</span>
+            <span class="completed-compact-time">${escapeHtml(relativeTime)}</span>
+            <svg class="completed-compact-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"></path></svg>
+          </button>
+        </article>
+      `
+    }
+
+    // L2: Full expanded detail view (relay chain, Node Inspector, child Worker collapse tree, open-chat)
+    const { selectedNode, selectedIdx } = resolveSelectedNode('completed', cardKey, chain)
     const taskBadge = pipe.taskKey
       ? `<span class="task-badge tone-green">${escapeHtml(pipe.taskKey)}</span>`
       : ''
     const numHtml =
       pipe.itemNumber !== null ? `<span class="item-num">#${pipe.itemNumber}</span>` : ''
-    const statusText = pipe.status === 'canceled' ? '已取消' : '已完成'
-    const statusTone = pipe.status === 'canceled' ? 'tone-muted' : 'tone-green'
     const tokenBadgeHtml = renderTokenHealthBadgeHtml(cardKey, pipe.pipelineKey, pipe.tokenBadge)
     const tokenDrawerHtml = openTokenDrawerByCardKey[cardKey]
       ? renderTokenDrawerHtml(cardKey, openTokenDrawerByCardKey[cardKey], pipe.tokenBadge)
       : ''
 
     return `
-      <article class="inbox-card card-completed" data-card-key="${escapeHtml(cardKey)}">
+      <article class="inbox-card card-completed card-completed-expanded" data-card-key="${escapeHtml(cardKey)}" data-completed-level="detail">
         <div class="card-header">
           <div class="card-header-top">
             <div class="card-badges">
               ${taskBadge}
               ${numHtml}
-              <span class="card-status-meta ${statusTone}">${statusText} · ${escapeHtml(formatRelativeTime(pipe.completedAt, nowMs))}</span>
+              <span class="card-status-meta ${statusTone}">${statusText} · ${escapeHtml(relativeTime)}</span>
             </div>
-            ${tokenBadgeHtml}
+            <div class="completed-detail-controls">
+              ${tokenBadgeHtml}
+              <button
+                type="button"
+                class="completed-collapse-btn"
+                data-action="toggle-completed-detail"
+                data-pipeline-key="${escapeHtml(pipe.pipelineKey)}"
+                aria-expanded="true"
+                title="收起为紧凑单行"
+              >收起</button>
+            </div>
           </div>
           <h3 class="card-title">${escapeHtml(cleanTitle)}</h3>
         </div>
@@ -4950,12 +5068,18 @@ export function createPanelController(options) {
       return a.pipelineKey.localeCompare(b.pipelineKey)
     })
     const completedPipelines = [...(snap.completedPipelines ?? [])].sort((a, b) => {
+      const unreadDiff = (a.isUnreadCompleted ? 0 : 1) - (b.isUnreadCompleted ? 0 : 1)
+      if (unreadDiff !== 0) return unreadDiff
       const aCompleted = typeof a.completedAt === 'number' ? a.completedAt : a.updatedAt
       const bCompleted = typeof b.completedAt === 'number' ? b.completedAt : b.updatedAt
       if (bCompleted !== aCompleted) return bCompleted - aCompleted
       if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
       return a.pipelineKey.localeCompare(b.pipelineKey)
     })
+    const unreadCompletedCount = completedPipelines.reduce(
+      (acc, pipe) => acc + (pipe.isUnreadCompleted === true ? 1 : 0),
+      0
+    )
     const partialWarnings = snap.partialWarnings ?? []
 
     const pollErrorBanner = snap.pollError
@@ -5145,23 +5269,44 @@ export function createPanelController(options) {
     const completedCountLabel = hasActiveFilter
       ? `匹配 ${visibleCompletedPipelines.length} / 共 ${completedPipelines.length}`
       : String(visibleCompletedPipelines.length)
+    const visibleUnreadCompletedCount = visibleCompletedPipelines.reduce(
+      (acc, pipe) => acc + (pipe.isUnreadCompleted === true ? 1 : 0),
+      0
+    )
+    const completedUnreadHeadingControls =
+      unreadCompletedCount > 0
+        ? `
+          <div class="zone-heading-actions">
+            <span class="zone-unread-pill">${visibleUnreadCompletedCount > 0 ? `${visibleUnreadCompletedCount} 未阅` : `${unreadCompletedCount} 未阅`}</span>
+            <button
+              type="button"
+              class="zone-mark-all-read-btn"
+              data-action="mark-all-completed-read"
+              title="将所有已完成任务标为已阅"
+            >全部标为已阅</button>
+          </div>
+        `
+        : ''
     const completedSection =
       visibleCompletedPipelines.length > 0
         ? `
           <section class="zone-section ${isCompletedCollapsed ? 'is-collapsed' : ''}" id="zone-completed" data-zone-section="completed">
-            <h2 class="zone-heading">
-              <button
-                type="button"
-                class="zone-toggle-btn"
-                data-action="toggle-zone"
-                data-zone="completed"
-                aria-expanded="${isCompletedCollapsed ? 'false' : 'true'}"
-                aria-controls="zone-cards-completed"
-              >
-                <span class="zone-chevron" aria-hidden="true">${isCompletedCollapsed ? '▸' : '▾'}</span>
-                <span>🟢 已完成 (${completedCountLabel})</span>
-              </button>
-            </h2>
+            <div class="zone-heading-row">
+              <h2 class="zone-heading">
+                <button
+                  type="button"
+                  class="zone-toggle-btn"
+                  data-action="toggle-zone"
+                  data-zone="completed"
+                  aria-expanded="${isCompletedCollapsed ? 'false' : 'true'}"
+                  aria-controls="zone-cards-completed"
+                >
+                  <span class="zone-chevron" aria-hidden="true">${isCompletedCollapsed ? '▸' : '▾'}</span>
+                  <span>🟢 已完成 (${completedCountLabel})</span>
+                </button>
+              </h2>
+              ${completedUnreadHeadingControls}
+            </div>
             ${
               isCompletedCollapsed
                 ? ''
@@ -5180,7 +5325,8 @@ export function createPanelController(options) {
           completedPipelines.length,
           snap.pollIntervalSeconds,
           false,
-          activeTheme
+          activeTheme,
+          unreadCompletedCount
         )}
         ${stickySearchBarHtml}
         ${filterBarHtml}
@@ -6375,6 +6521,67 @@ export function createPanelController(options) {
     },
 
     /**
+     * @param {{ pipelineKeys?: string[]; all?: boolean }} [input]
+     */
+    async markCompletedRead(input) {
+      const markAll = input?.all === true
+      const keys = Array.isArray(input?.pipelineKeys)
+        ? input.pipelineKeys.filter((k) => typeof k === 'string' && k.trim().length > 0)
+        : []
+      if (!markAll && keys.length === 0) {
+        return
+      }
+      if (snapshot && Array.isArray(snapshot.completedPipelines)) {
+        const keySet = new Set(keys)
+        const nextCompleted = snapshot.completedPipelines.map((pipe) => {
+          if (markAll || keySet.has(pipe.pipelineKey)) {
+            return { ...pipe, isUnreadCompleted: false }
+          }
+          return pipe
+        })
+        const nextUnreadCount = nextCompleted.reduce(
+          (acc, pipe) => acc + (pipe.isUnreadCompleted === true ? 1 : 0),
+          0
+        )
+        snapshot = {
+          ...snapshot,
+          completedPipelines: nextCompleted,
+          unreadCompletedCount: nextUnreadCount
+        }
+        notifyRender()
+      }
+      try {
+        const res = await orcaApi.plugin.request('inbox.markCompletedRead', {
+          ...(markAll ? { all: true } : { pipelineKeys: keys })
+        })
+        if (res?.snapshot) {
+          applySnapshot(res.snapshot)
+        }
+      } catch {
+        // Optimistic state already updated; ignore if host/mock doesn't expose markCompletedRead
+      }
+    },
+
+    /**
+     * @param {string} pipelineKey
+     */
+    toggleCompletedDetail(pipelineKey) {
+      const cleanKey = typeof pipelineKey === 'string' ? pipelineKey.trim() : ''
+      if (!cleanKey) {
+        return
+      }
+      const nextExpanded = !expandedCompletedByKey[cleanKey]
+      expandedCompletedByKey[cleanKey] = nextExpanded
+      const targetPipe = (snapshot?.completedPipelines ?? []).find(
+        (p) => p.pipelineKey === cleanKey
+      )
+      notifyRender()
+      if (nextExpanded && targetPipe?.isUnreadCompleted === true) {
+        void this.markCompletedRead({ pipelineKeys: [cleanKey] })
+      }
+    },
+
+    /**
      * @param {string} botId
      * @param {string} chatId
      */
@@ -6382,6 +6589,19 @@ export function createPanelController(options) {
       actionNotice = null
       try {
         await orcaApi.plugin.request('inbox.openChat', { botId, chatId })
+        if (chatId && snapshot?.completedPipelines) {
+          const matchedKeys = snapshot.completedPipelines
+            .filter(
+              (p) =>
+                p.isUnreadCompleted === true &&
+                (p.currentChatId === chatId ||
+                  (p.relayChain ?? []).some((n) => n.chatId === chatId))
+            )
+            .map((p) => p.pipelineKey)
+          if (matchedKeys.length > 0) {
+            void this.markCompletedRead({ pipelineKeys: matchedKeys })
+          }
+        }
       } catch (err) {
         actionNotice = { tone: 'warning', message: toPanelError(err).message }
         notifyRender()
@@ -6552,6 +6772,7 @@ export function createPanelController(options) {
         healthyMetricsOpenByCardKey: { ...healthyMetricsOpenByCardKey },
         botBreakdownOpenByCardKey: { ...botBreakdownOpenByCardKey },
         expandedWorkersByNodeKey: { ...expandedWorkersByNodeKey },
+        expandedCompletedByKey: { ...expandedCompletedByKey },
         isAgentsMdModalOpen: Boolean(agentsMdModal),
         agentsMdModalPipelineKey: agentsMdModal?.pipelineKey ?? null,
         agentsMdModalScopeKey: agentsMdModal?.scopeKey ?? null,

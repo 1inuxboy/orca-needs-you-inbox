@@ -423,6 +423,30 @@ export function bootstrapPanel() {
       return
     }
 
+    if (action === 'toggle-completed-detail') {
+      ev.preventDefault()
+      const pipelineKey = actionEl.dataset.pipelineKey ?? ''
+      if (pipelineKey) {
+        ctrl.toggleCompletedDetail(pipelineKey)
+      }
+      return
+    }
+
+    if (action === 'mark-completed-read') {
+      ev.preventDefault()
+      const pipelineKey = actionEl.dataset.pipelineKey ?? ''
+      if (pipelineKey) {
+        void ctrl.markCompletedRead({ pipelineKeys: [pipelineKey] })
+      }
+      return
+    }
+
+    if (action === 'mark-all-completed-read') {
+      ev.preventDefault()
+      void ctrl.markCompletedRead({ all: true })
+      return
+    }
+
     if (action === 'toggle-bot-pills') {
       ev.preventDefault()
       ctrl.toggleBotPillsExpanded()

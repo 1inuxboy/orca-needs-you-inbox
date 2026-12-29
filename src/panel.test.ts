@@ -654,6 +654,10 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
         assert.equal(sendCount, 2)
         assert.equal(ctrl.getState().draftsByUid['e2e-42'], undefined)
         assert.match(html, /🟢 已完成/)
+        const completedKey = ctrl.getState().snapshot?.completedPipelines?.[0]?.pipelineKey
+        if (completedKey) {
+          ctrl.toggleCompletedDetail(completedKey)
+        }
         assert.match(html, /变更已顺利执行完毕/)
 
         ctrl.dispose()
@@ -748,6 +752,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     )
     assert.equal(html.includes('全员待命'), false, 'EmptyState must not render when completedPipelines is non-empty')
     assert.ok(html.includes('🟢 已完成 (1)'))
+    ctrl.toggleCompletedDetail('task:PROJ-9')
     assert.ok(html.includes('已取消'))
 
     // Single-select quick reply merges typed custom draft
@@ -1006,11 +1011,13 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.equal(remountHtml.includes('契约校验 0 差异'), false, 're-mounted panel restores collapsed state from storage')
     ctrl2.dispose()
 
-    // AC-03: Clicking `🟢 1 已完成` capsule automatically expands collapsed `completed` zone, updates persistence, and scrolls!
+    // AC-03: Clicking completed segment automatically expands collapsed `completed` zone, updates persistence, and scrolls!
     extCtrl.jumpToZone('completed')
     await flushMicrotasks()
     assert.equal(extCtrl.getState().collapsedZones.completed, false, 'jumpToZone must auto-expand collapsed target zone')
-    assert.ok(html.includes('契约校验 0 差异'), 'expanded completed zone now renders cards')
+    assert.ok(html.includes('data-card-key="completed:task:DOCS-REQ-09"'), 'expanded completed zone now renders cards')
+    ctrl.toggleCompletedDetail('task:DOCS-REQ-09')
+    assert.ok(html.includes('契约校验 0 差异'), 'expanding completed detail reveals full node output')
     assert.deepEqual(bridge.storageData['inbox.collapsedZones.v1'], {
       active: false,
       waiting: false,
@@ -1840,6 +1847,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await flushMicrotasks()
 
     // AC-04: Verify risk micro-badges rendered in all 3 zones and zero currency symbols
+    ctrl.toggleCompletedDetail('task:PROJ-19')
     assert.ok(html.includes('token-health-badge is-danger'))
     assert.ok(html.includes('token-health-badge is-healthy'))
     assert.ok(html.includes('token-health-badge is-estimated'))
@@ -6948,10 +6956,13 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(req45Html.includes('复用协调会话 · Token 已计入主链路 PROJ-REQ-44（不重复计费）'))
 
     // 3. Primary owner card `PROJ-REQ-44 #351` retains its 9 calls & PR #14 without reused warning
-    assert.ok(req44Html.includes('🟢 9 呼'))
-    assert.ok(req44Html.includes('#351'))
-    assert.ok(req44Html.includes('PR #14'))
-    assert.equal(req44Html.includes('inspector-reused-note'), false)
+    ctrl.toggleCompletedDetail('task:PROJ-REQ-44')
+    const req44HtmlExpanded =
+      html.match(/<article[^>]*data-card-key="completed:task:PROJ-REQ-44"[\s\S]*?<\/article>/)?.[0] ?? ''
+    assert.ok(req44HtmlExpanded.includes('🟢 9 呼'))
+    assert.ok(req44HtmlExpanded.includes('#351'))
+    assert.ok(req44HtmlExpanded.includes('PR #14'))
+    assert.equal(req44HtmlExpanded.includes('inspector-reused-note'), false)
 
     // 4. Open-chat button on reused parent session remains enabled and jumps to `chat-lead-351`
     assert.match(
@@ -7063,6 +7074,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     if (ctrl.getState().collapsedZones.completed) {
       ctrl.toggleZone('completed')
     }
+    ctrl.toggleCompletedDetail(botlessCompletedPipe.pipelineKey)
 
     assert.equal(
       avatarRequests.length,
@@ -7468,6 +7480,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     if (ctrl.getState().collapsedZones.completed) {
       ctrl.toggleZone('completed')
     }
+    ctrl.toggleCompletedDetail(botlessCompletedPipe.pipelineKey)
     assert.equal(
       /data-action="focus-worker"[^>]*data-pod-id="pod-settled-no-coord"/s.test(html),
       false,
@@ -9101,5 +9114,187 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       .map((m) => m[1])
       .filter((v) => !definedVars.has(v))
     assert.deepEqual(undefinedVars, [], 'All var(--ny-*) references in panel/styles.css must be defined')
+  })
+
+  test('Completed Unread Tracking & Progressive Disclosure UI: L0 topbar badge, L1.5 unread summary, L1 compact row, L2 detail persistence, and auto-mark-read', async () => {
+    const NOW = 1_777_000_000_000
+    const markReadCalls: Array<{ pipelineKeys?: string[]; all?: boolean }> = []
+    const openChatCalls: Array<{ botId: string; chatId: string }> = []
+    let html = ''
+
+    const readOld: CompletedPipelineItem = {
+      pipelineKey: 'task:PROJ-801',
+      taskKey: 'PROJ-801',
+      title: '[PROJ-801] 历史已阅任务卡片',
+      itemNumber: 801,
+      status: 'done',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-done-801',
+      completedAt: NOW - 300_000,
+      updatedAt: NOW - 300_000,
+      isUnreadCompleted: false,
+      closeNote: '历史任务完整交付摘要内容',
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-done-801',
+          chatAvailable: true,
+          handedOffAt: NOW - 300_000,
+          handoffSummary: '历史任务交付完成',
+          outputMarkdown: '历史任务完整交付摘要内容',
+          links: []
+        }
+      ]
+    }
+
+    const unreadFresh: CompletedPipelineItem = {
+      pipelineKey: 'task:PROJ-802',
+      taskKey: 'PROJ-802',
+      title: '[PROJ-802] 刚刚完工的新成果',
+      itemNumber: 802,
+      status: 'done',
+      currentBotId: 'bot-qa',
+      currentBotName: 'qa-bot',
+      currentChatId: 'chat-done-802',
+      completedAt: NOW - 10_000,
+      updatedAt: NOW - 10_000,
+      isUnreadCompleted: true,
+      closeNote: '自动化回归 114/114 全绿通过，无阻塞问题。',
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'bot-qa:1',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-done-802',
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: '回归全绿',
+          outputMarkdown: '自动化回归 114/114 全绿通过，无阻塞问题。',
+          links: []
+        }
+      ]
+    }
+
+    const unreadSecond: CompletedPipelineItem = {
+      pipelineKey: 'task:PROJ-803',
+      taskKey: 'PROJ-803',
+      title: '[PROJ-803] 第二条未阅完工任务',
+      itemNumber: 803,
+      status: 'done',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-done-803',
+      completedAt: NOW - 500_000,
+      updatedAt: NOW - 500_000,
+      isUnreadCompleted: true,
+      closeNote: '第二条未阅交付结论',
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-done-803',
+          chatAvailable: true,
+          handedOffAt: NOW - 500_000,
+          handoffSummary: '已交付',
+          outputMarkdown: '第二条未阅交付结论',
+          links: []
+        }
+      ]
+    }
+
+    const snap = makeSnapshot({
+      items: [],
+      activePipelines: [],
+      waitingPipelines: [],
+      completedPipelines: [readOld, unreadFresh, unreadSecond],
+      unreadCompletedCount: 2,
+      lastSyncedAt: NOW
+    })
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => snap,
+        'inbox.refresh': () => snap,
+        'inbox.getBotAvatars': () => ({ avatars: {} }),
+        'inbox.openChat': (input) => {
+          const rec = input as { botId: string; chatId: string }
+          openChatCalls.push(rec)
+          return { ok: true }
+        },
+        'inbox.markCompletedRead': (input) => {
+          const rec = (input ?? {}) as { pipelineKeys?: string[]; all?: boolean }
+          markReadCalls.push(rec)
+          return { ok: true, markedCount: 1, unreadCompletedCount: 0, snapshot: snap }
+        }
+      }
+    })
+
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // 1. L0 topbar shows unread indicator (2) inside Completed segment; section header shows 2 未阅 + 全部标为已阅
+    assert.match(html, /class="telemetry-unread-badge"[^>]*>[\s\S]*?2<\/span>/)
+    assert.ok(html.includes('2 未阅'))
+    assert.ok(html.includes('data-action="mark-all-completed-read"'))
+
+    // 2. Unread cards sort ahead of readOld even though unreadSecond has older completedAt
+    const idxUnreadFresh = html.indexOf('completed:task:PROJ-802')
+    const idxUnreadSecond = html.indexOf('completed:task:PROJ-803')
+    const idxReadOld = html.indexOf('completed:task:PROJ-801')
+    assert.ok(idxUnreadFresh > 0 && idxUnreadSecond > idxUnreadFresh && idxReadOld > idxUnreadSecond)
+
+    // 3. Unread card renders L1.5 summary state (dot + preview + 展开详情 / 标为已阅); readOld renders L1 compact row
+    assert.match(html, /data-card-key="completed:task:PROJ-802" data-completed-level="summary"/)
+    assert.ok(html.includes('自动化回归 114/114 全绿通过'))
+    assert.match(html, /data-card-key="completed:task:PROJ-801" data-completed-level="compact"/)
+    assert.equal(html.includes('历史任务完整交付摘要内容'), false, 'read card in L1 compact state hides full L2 body')
+
+    // 4. Expanding readOld transitions to L2 full detail and persists across 15s refresh
+    ctrl.toggleCompletedDetail('task:PROJ-801')
+    assert.match(html, /data-card-key="completed:task:PROJ-801" data-completed-level="detail"/)
+    assert.ok(html.includes('历史任务完整交付摘要内容'))
+    bridge.emit('inbox.updated', { ...snap, lastSyncedAt: NOW + 15_000 })
+    assert.equal(ctrl.getState().expandedCompletedByKey['task:PROJ-801'], true)
+    assert.match(html, /data-card-key="completed:task:PROJ-801" data-completed-level="detail"/)
+
+    // 5. Expanding unreadFresh triggers auto-mark-read RPC
+    ctrl.toggleCompletedDetail('task:PROJ-802')
+    await flushMicrotasks()
+    assert.deepEqual(markReadCalls[0], { pipelineKeys: ['task:PROJ-802'] })
+
+    // 6. Opening chat on unreadSecond triggers auto-mark-read RPC
+    await ctrl.openChat('bot-dev', 'chat-done-803')
+    await flushMicrotasks()
+    assert.deepEqual(openChatCalls[0], { botId: 'bot-dev', chatId: 'chat-done-803' })
+    assert.deepEqual(markReadCalls[1], { pipelineKeys: ['task:PROJ-803'] })
+
+    // 7. Mark all read fires { all: true }
+    await ctrl.markCompletedRead({ all: true })
+    assert.deepEqual(markReadCalls[2], { all: true })
+
+    ctrl.dispose()
   })
 })

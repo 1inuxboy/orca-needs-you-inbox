@@ -18,12 +18,14 @@ import { createNodeCliRunner, mapWithConcurrency, runOrcaJson, type CliRunner } 
 import {
   aggregateDualZoneState,
   annotateSharedSessionsAcrossPipelines,
+  applyMarkCompletedRead,
   areTaskKeysSuffixCompatible,
   buildOwnerReplyMessage,
   capRepliedSnapshots,
   computeStatusBarState,
   ensureSafeInboxSnapshot,
   extractBotHomeWorkingSignals,
+  extractBotUnreadSignals,
   extractItemOwnTaskKey,
   extractOrchestrationRecords,
   extractTaskKey,
@@ -35,9 +37,11 @@ import {
   mapRawItemToInboxItem,
   normalizeChatId,
   normalizeLocalWorktrees,
+  parseCompletedReadWatermarks,
   parseSettings,
   parseTitleBotPrefix,
   pickCanonicalTaskKey,
+  reconcileCompletedReadState,
   reconcileRepliedSnapshots,
   sanitizeJsonValue,
   selectItemsToNotify,
@@ -69,6 +73,7 @@ import {
   MAX_COMPLETED_SUBMISSIONS,
   PANEL_ID,
   STORAGE_KEY_CACHED,
+  STORAGE_KEY_COMPLETED_READ,
   STORAGE_KEY_NOTIFIED,
   STORAGE_KEY_REPLIED,
   STORAGE_KEY_TOKEN_CACHE,
@@ -79,6 +84,7 @@ import {
   type ApplyAgentsMdWriteInput,
   type ApplyAgentsMdWriteResult,
   type CompletedPipelineItem,
+  type CompletedReadWatermarks,
   type CopyAgentsMdRulesInput,
   type CopyAgentsMdRulesResult,
   type CopyDiagnosticPromptInput,
@@ -97,6 +103,8 @@ import {
   type LaunchAgentsMdChatResult,
   type LaunchOptimizationChatInput,
   type LaunchOptimizationChatResult,
+  type MarkCompletedReadInput,
+  type MarkCompletedReadResult,
   type NotifiedKeysMap,
   type PipelineTokenBadgeSummary,
   type PipelineTokenDiagnosisDetail,
@@ -673,6 +681,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   const diagnosedDetailByKey = new Map<string, PipelineTokenDiagnosisDetail>()
   let latestHomeChatIds = new Set<string>()
   let latestWorktreePathById = new Map<string, string>()
+  let latestCompletedReadWatermarks: CompletedReadWatermarks | null = null
+  let prevBotUnreadByBotId = new Map<string, boolean>()
 
   const buildPipelineTarget = (params: {
     pipelineKey: string
@@ -2099,11 +2109,36 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           })
         }
 
+        const storedCompletedWatermarks =
+          latestCompletedReadWatermarks ??
+          parseCompletedReadWatermarks(await safeStorageGet(STORAGE_KEY_COMPLETED_READ))
+        const botUnreadNow = worktreePsSucceeded
+          ? extractBotUnreadSignals(rawWorktrees, bots)
+          : new Map<string, boolean>()
+        const completedReadReconciled = reconcileCompletedReadState({
+          completedPipelines: mergedCompletedPipelines,
+          storedWatermarks: storedCompletedWatermarks,
+          botUnreadNow,
+          prevBotUnread: prevBotUnreadByBotId,
+          nowMs
+        })
+        latestCompletedReadWatermarks = completedReadReconciled.watermarks
+        if (worktreePsSucceeded) {
+          prevBotUnreadByBotId = botUnreadNow
+        }
+        if (completedReadReconciled.watermarksChanged) {
+          await safeStorageSet(
+            STORAGE_KEY_COMPLETED_READ,
+            completedReadReconciled.watermarks as unknown as JsonValue
+          )
+        }
+
         const nextSnapshot: InboxSnapshot = {
           items: aggregated.items,
           activePipelines: mergedActivePipelines,
           waitingPipelines: mergedWaitingPipelines,
-          completedPipelines: mergedCompletedPipelines,
+          completedPipelines: completedReadReconciled.pipelines,
+          unreadCompletedCount: completedReadReconciled.unreadCompletedCount,
           lastSyncedAt: allBotsFailed ? currentSnapshot.lastSyncedAt : nowMs,
           pollError,
           partialWarnings,
@@ -3165,6 +3200,62 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     })
   }
 
+  const markCompletedRead = async (
+    input?: MarkCompletedReadInput
+  ): Promise<MarkCompletedReadResult> => {
+    await initializeState()
+    const markAll = input?.all === true
+    const pipelineKeys = Array.isArray(input?.pipelineKeys)
+      ? input.pipelineKeys.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+      : []
+
+    let markedCount = 0
+    let unreadCompletedCount = 0
+
+    await withStateLock(async () => {
+      if (disposed) {
+        return
+      }
+      const storedWatermarks =
+        latestCompletedReadWatermarks ??
+        parseCompletedReadWatermarks(await safeStorageGet(STORAGE_KEY_COMPLETED_READ))
+      const applied = applyMarkCompletedRead({
+        completedPipelines: currentSnapshot.completedPipelines ?? [],
+        watermarks: storedWatermarks,
+        pipelineKeys,
+        all: markAll,
+        nowMs: now()
+      })
+      latestCompletedReadWatermarks = applied.watermarks
+      markedCount = applied.markedCount
+      unreadCompletedCount = applied.unreadCompletedCount
+      await safeStorageSet(
+        STORAGE_KEY_COMPLETED_READ,
+        applied.watermarks as unknown as JsonValue
+      )
+      currentSnapshot = ensureSafeInboxSnapshot(
+        {
+          ...currentSnapshot,
+          completedPipelines: applied.pipelines,
+          unreadCompletedCount: applied.unreadCompletedCount
+        },
+        currentSettings
+      )
+      await safeStorageSet(
+        STORAGE_KEY_CACHED,
+        truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
+      )
+      safePostSnapshot(currentSnapshot)
+    })
+
+    return sanitizeJsonValue({
+      ok: true,
+      markedCount,
+      unreadCompletedCount,
+      snapshot: ensureSafeInboxSnapshot(currentSnapshot, currentSettings)
+    })
+  }
+
   const findTargetByPipelineKey = (pipelineKey: string): TokenPipelineTarget | null => {
     const cached = pipelineTargetsByKey.get(pipelineKey)
     if (cached) {
@@ -4044,6 +4135,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   disposables.push(
     orca.panels.handle('inbox.setColorTheme', async (input) => {
       return sanitizeJsonValue(await setColorTheme(input))
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('inbox.markCompletedRead', async (input) => {
+      return sanitizeJsonValue(await markCompletedRead(input))
     })
   )
 
