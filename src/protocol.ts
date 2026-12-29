@@ -28,6 +28,9 @@ export const DEFAULT_POLL_INTERVAL_SECONDS = 15
 export const VALID_POLL_INTERVALS = [5, 10, 15, 30, 60] as const
 export type PollIntervalSeconds = (typeof VALID_POLL_INTERVALS)[number]
 export const DEFAULT_NOTIFICATIONS_ENABLED = true
+export const DEFAULT_COLOR_THEME = 'classic' as const
+export const VALID_COLOR_THEMES = ['classic', 'restrained'] as const
+export type ColorTheme = (typeof VALID_COLOR_THEMES)[number]
 
 export type InboxOption = {
   label: string
@@ -479,6 +482,7 @@ export type InboxSnapshot = {
   partialWarnings: string[]
   pollIntervalSeconds: number
   notificationsEnabled: boolean
+  colorTheme?: ColorTheme
 }
 
 export type SnapshotRequestInput = {
@@ -549,6 +553,16 @@ export type SetPollIntervalResult = {
   snapshot: InboxSnapshot
 }
 
+export type SetColorThemeInput = {
+  colorTheme: ColorTheme
+}
+
+export type SetColorThemeResult = {
+  ok: true
+  colorTheme: ColorTheme
+  snapshot: InboxSnapshot
+}
+
 export type GetTokenDiagnosisInput = {
   pipelineKey: string
 }
@@ -616,6 +630,7 @@ declare module 'orca' {
     'inbox.focusWorker': { input: FocusWorkerInput; output: FocusWorkerResult }
     'inbox.getBotAvatars': { input: GetBotAvatarsInput | undefined; output: GetBotAvatarsResult }
     'inbox.setPollInterval': { input: SetPollIntervalInput; output: SetPollIntervalResult }
+    'inbox.setColorTheme': { input: SetColorThemeInput; output: SetColorThemeResult }
     'inbox.getTokenDiagnosis': { input: GetTokenDiagnosisInput; output: PipelineTokenDiagnosisDetail }
     'inbox.copyDiagnosticPrompt': {
       input: CopyDiagnosticPromptInput

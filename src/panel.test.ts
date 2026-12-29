@@ -8964,4 +8964,123 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
   })
+
+  test('Dual colorTheme: panel renders data-inbox-theme, toggles classic/restrained without losing drafts or expanded state, and styles.css passes light/dark & REQ-28 guardrails', async () => {
+    const setThemeCalls: Array<{ colorTheme: string }> = []
+    const item = makeItem({
+      uid: 'uid-theme-1',
+      number: 42,
+      title: 'PROJ-12 主题切换草稿保留测试'
+    })
+    const activePipe = {
+      pipelineKey: 'PROJ-13',
+      taskKey: 'PROJ-13',
+      itemNumber: 43,
+      waitingNote: null,
+      title: 'PROJ-13 展开态保留验证',
+      status: 'working' as const,
+      currentBotId: 'dev-bot',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-theme-13',
+      currentChatAvailable: true,
+      updatedAt: NOW - 10_000,
+      externalLinks: [],
+      relayChain: [],
+      workerPods: []
+    }
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [item],
+            activePipelines: [activePipe],
+            completedPipelines: [],
+            colorTheme: 'classic'
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} }),
+        'inbox.setColorTheme': (input) => {
+          const payload = input as { colorTheme: 'classic' | 'restrained' }
+          setThemeCalls.push(payload)
+          return {
+            ok: true,
+            colorTheme: payload.colorTheme,
+            snapshot: makeSnapshot({
+              items: [item],
+              activePipelines: [activePipe],
+              completedPipelines: [],
+              colorTheme: payload.colorTheme
+            })
+          }
+        }
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // Default classic theme rendered on panel root + top-bar toggle button present
+    assert.match(html, /class="panel-container" data-inbox-theme="classic"/)
+    assert.match(html, /data-action="toggle-color-theme"/)
+    assert.match(html, /切换配色主题：原版多彩 \/ 克制专业/)
+    assert.equal(ctrl.getColorTheme(), 'classic')
+
+    // Populate draft text & collapse state before switching theme
+    ctrl.setDraft('uid-theme-1', '保留这段草稿文字')
+    ctrl.toggleZone('completed')
+    const collapsedBefore = { ...ctrl.getState().collapsedZones }
+
+    // Toggle to restrained theme via top-bar action
+    await ctrl.toggleColorTheme()
+    await flushMicrotasks()
+
+    assert.deepEqual(setThemeCalls, [{ colorTheme: 'restrained' }])
+    assert.equal(ctrl.getColorTheme(), 'restrained')
+    assert.match(html, /class="panel-container" data-inbox-theme="restrained"/)
+    assert.equal(ctrl.getState().draftsByUid['uid-theme-1'], '保留这段草稿文字')
+    assert.deepEqual(ctrl.getState().collapsedZones, collapsedBefore)
+
+    // Broadcast update from Settings back to classic preserves draft too
+    bridge.emit('inbox.updated', makeSnapshot({
+      items: [item],
+      activePipelines: [activePipe],
+      completedPipelines: [],
+      colorTheme: 'classic'
+    }))
+    await flushMicrotasks()
+    assert.equal(ctrl.getColorTheme(), 'classic')
+    assert.match(html, /class="panel-container" data-inbox-theme="classic"/)
+    assert.equal(ctrl.getState().draftsByUid['uid-theme-1'], '保留这段草稿文字')
+
+    ctrl.dispose()
+
+    // CSS guardrails: restrained light & dark palettes + REQ-28 var(--ny-*) definitions
+    const cssText = await fs.readFile(path.resolve(process.cwd(), 'panel/styles.css'), 'utf8')
+    assert.match(cssText, /\[data-inbox-theme="restrained"\]/)
+    assert.match(cssText, /html\.light\[data-inbox-theme="restrained"\]/)
+    assert.match(cssText, /--ny-bg:\s*#0f1115;/)
+    assert.match(cssText, /--ny-card-bg:\s*#161920;/)
+    assert.match(cssText, /--ny-modal-bg:\s*#1b1f29;/)
+    assert.match(cssText, /--ny-accent:\s*#9bbcff;/)
+    assert.match(cssText, /--ny-bg:\s*#f8fafc;/)
+    assert.match(cssText, /--ny-card-bg:\s*#ffffff;/)
+    assert.match(cssText, /--ny-accent:\s*#2456c4;/)
+    assert.match(cssText, /prefers-reduced-motion:\s*reduce/)
+    assert.match(cssText, /font-variant-numeric:\s*tabular-nums/)
+
+    const definedVars = new Set([...cssText.matchAll(/(--ny-[a-z0-9-]+)\s*:/g)].map((m) => m[1]))
+    definedVars.add('--ny-telemetry-offset')
+    const undefinedVars = [...cssText.matchAll(/var\(\s*(--ny-[a-z0-9-]+)/g)]
+      .map((m) => m[1])
+      .filter((v) => !definedVars.has(v))
+    assert.deepEqual(undefinedVars, [], 'All var(--ny-*) references in panel/styles.css must be defined')
+  })
 })

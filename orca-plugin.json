@@ -92,6 +92,18 @@
         "title": "Desktop notifications",
         "description": "Show a desktop notification when a new or updated needs_you question arrives.",
         "default": true
+      },
+      {
+        "key": "colorTheme",
+        "type": "string",
+        "title": "Color theme",
+        "description": "Switch between the original vibrant palette (classic) and a restrained neutral-gray palette with sparse semantic accents (restrained).",
+        "default": "classic",
+        "enum": ["classic", "restrained"],
+        "enumLabels": [
+          "Classic (Original)",
+          "Restrained (Neutral & Calm)"
+        ]
       }
     ]
   },

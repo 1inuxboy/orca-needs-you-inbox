@@ -60,8 +60,18 @@ import {
 
 const STORAGE_KEY_COLLAPSED_ZONES = 'inbox.collapsedZones.v1'
 const POLL_INTERVAL_OPTIONS = [5, 10, 15, 30, 60]
+const COLOR_THEME_OPTIONS = ['classic', 'restrained']
+const DEFAULT_COLOR_THEME = 'classic'
 const DEFAULT_GET_STATE_RETRY_DELAYS_MS = [80, 200, 450]
 const AVATAR_HUES = [212, 162, 265, 28, 338, 190, 95, 45]
+
+/**
+ * @param {unknown} value
+ * @returns {'classic' | 'restrained'}
+ */
+function normalizeColorTheme(value) {
+  return value === 'restrained' ? 'restrained' : DEFAULT_COLOR_THEME
+}
 
 /**
  * @typedef {{ key: string; desc: string; strong: boolean }} ExplainerRow
@@ -866,6 +876,8 @@ export function createPanelController(options) {
   /** @type {PanelNotice | null} */
   let actionNotice = null
   let isIntervalMenuOpen = false
+  /** @type {'classic' | 'restrained'} */
+  let preferredColorTheme = DEFAULT_COLOR_THEME
   let snapshotEpoch = 0
   /** @type {Promise<void> | null} */
   let inFlightStateSyncPromise = null
@@ -1648,6 +1660,9 @@ export function createPanelController(options) {
     }
 
     snapshot = next
+    if (next.colorTheme === 'classic' || next.colorTheme === 'restrained') {
+      preferredColorTheme = next.colorTheme
+    }
     loadError = null
     ensureAvatarsForSnapshot(next)
     notifyRender()
@@ -2045,12 +2060,20 @@ export function createPanelController(options) {
   }
 
   /**
+   * @returns {'classic' | 'restrained'}
+   */
+  function getActiveColorTheme() {
+    return normalizeColorTheme(snapshot?.colorTheme ?? preferredColorTheme)
+  }
+
+  /**
    * @param {number} pendingCount
    * @param {number} activeCount
    * @param {number} waitingCount
    * @param {number} completedCount
    * @param {number} pollIntervalSeconds
    * @param {boolean} disableControls
+   * @param {'classic' | 'restrained'} [colorTheme]
    * @returns {string}
    */
   function renderTelemetryBar(
@@ -2059,8 +2082,11 @@ export function createPanelController(options) {
     waitingCount,
     completedCount,
     pollIntervalSeconds,
-    disableControls
+    disableControls,
+    colorTheme = DEFAULT_COLOR_THEME
   ) {
+    const activeTheme = normalizeColorTheme(colorTheme)
+    const isRestrained = activeTheme === 'restrained'
     const currentSec = POLL_INTERVAL_OPTIONS.includes(pollIntervalSeconds)
       ? pollIntervalSeconds
       : 15
@@ -2120,6 +2146,16 @@ export function createPanelController(options) {
           >🟢 ${completedCount} 已完成</button>
         </div>
         <div class="telemetry-actions">
+          <button
+            type="button"
+            class="theme-toggle-btn ${isRestrained ? 'is-restrained' : 'is-classic'}"
+            data-action="toggle-color-theme"
+            data-color-theme="${activeTheme}"
+            aria-pressed="${isRestrained ? 'true' : 'false'}"
+            aria-label="切换配色主题（当前：${isRestrained ? '克制专业' : '原版多彩'}）"
+            title="切换配色主题：原版多彩 / 克制专业（当前：${isRestrained ? '克制专业' : '原版多彩'}）"
+            ${disableControls ? 'disabled' : ''}
+          ><span class="theme-toggle-dot" aria-hidden="true"></span><span>${isRestrained ? '克制' : '原版'}</span></button>
           <div class="interval-control">
             <button
               type="button"
@@ -4826,11 +4862,12 @@ export function createPanelController(options) {
       (snapshot.completedPipelines?.length ?? 0) === 0
 
     const currentSec = snapshot?.pollIntervalSeconds ?? 15
+    const activeTheme = getActiveColorTheme()
 
     if ((snapshot === null && loadError === null) || (isInitialUnsynced && loadError === null)) {
       return `
-        <div class="panel-container">
-          ${renderTelemetryBar(0, 0, 0, 0, currentSec, true)}
+        <div class="panel-container" data-inbox-theme="${activeTheme}">
+          ${renderTelemetryBar(0, 0, 0, 0, currentSec, true, activeTheme)}
           <div class="skeleton-card"><div class="sk-line sk-w60"></div><div class="sk-line sk-w90"></div><div class="sk-line sk-w75"></div></div>
           <div class="skeleton-card"><div class="sk-line sk-w50"></div><div class="sk-line sk-w85"></div></div>
         </div>
@@ -4840,8 +4877,8 @@ export function createPanelController(options) {
     if (snapshot === null && isPermissionOrUnavailable(loadError, null)) {
       const detail = loadError?.message ?? ''
       return `
-        <div class="panel-container">
-          ${renderTelemetryBar(0, 0, 0, 0, currentSec, false)}
+        <div class="panel-container" data-inbox-theme="${activeTheme}">
+          ${renderTelemetryBar(0, 0, 0, 0, currentSec, false, activeTheme)}
           <div class="callout tone-danger">
             <div class="callout-title">权限未就绪或环境受限</div>
             <div class="callout-body">请在 Settings → Plugins 中确认已启用 Needs You Inbox 并授权所需权限，同时确保本机 orca CLI 可用。${detail ? `（${escapeHtml(detail)}）` : ''}</div>
@@ -4861,8 +4898,8 @@ export function createPanelController(options) {
     ) {
       const detail = snapshot.pollError ?? ''
       return `
-        <div class="panel-container">
-          ${renderTelemetryBar(0, 0, 0, 0, currentSec, false)}
+        <div class="panel-container" data-inbox-theme="${activeTheme}">
+          ${renderTelemetryBar(0, 0, 0, 0, currentSec, false, activeTheme)}
           <div class="callout tone-danger">
             <div class="callout-title">权限未就绪或环境受限</div>
             <div class="callout-body">请在 Settings → Plugins 中确认已启用 Needs You Inbox 并授权所需权限，同时确保本机 orca CLI 可用。${detail ? `（${escapeHtml(detail)}）` : ''}</div>
@@ -4874,8 +4911,8 @@ export function createPanelController(options) {
 
     if (snapshot === null && loadError !== null) {
       return `
-        <div class="panel-container">
-          ${renderTelemetryBar(0, 0, 0, 0, currentSec, false)}
+        <div class="panel-container" data-inbox-theme="${activeTheme}">
+          ${renderTelemetryBar(0, 0, 0, 0, currentSec, false, activeTheme)}
           <div class="callout tone-danger">
             <div class="callout-title">收件箱加载失败</div>
             <div class="callout-body">${escapeHtml(loadError.message)}</div>
@@ -5114,14 +5151,15 @@ export function createPanelController(options) {
         : ''
 
     return `
-      <div class="panel-container">
+      <div class="panel-container" data-inbox-theme="${activeTheme}">
         ${renderTelemetryBar(
           items.length,
           activePipelines.length,
           waitingPipelines.length,
           completedPipelines.length,
           snap.pollIntervalSeconds,
-          false
+          false,
+          activeTheme
         )}
         ${stickySearchBarHtml}
         ${filterBarHtml}
@@ -5588,6 +5626,75 @@ export function createPanelController(options) {
         actionNotice = { tone: 'warning', message: parsed.message }
         notifyRender()
       }
+    },
+
+    /**
+     * @param {'classic' | 'restrained'} theme
+     */
+    async setColorTheme(theme) {
+      if (!COLOR_THEME_OPTIONS.includes(theme)) {
+        actionNotice = {
+          tone: 'warning',
+          message: `不支持的配色主题：${String(theme)}`
+        }
+        notifyRender()
+        return
+      }
+      const prevTheme = getActiveColorTheme()
+      if (prevTheme === theme) {
+        return
+      }
+      preferredColorTheme = theme
+      if (snapshot) {
+        snapshot = { ...snapshot, colorTheme: theme }
+      }
+      if (actionNotice?.tone === 'neutral') {
+        actionNotice = null
+      }
+      notifyRender()
+
+      try {
+        const res = await orcaApi.plugin.request('inbox.setColorTheme', {
+          colorTheme: theme
+        })
+        if (disposed) return
+        if (res?.snapshot) {
+          applySnapshot(res.snapshot)
+        }
+      } catch (err) {
+        if (disposed) return
+        const parsed = toPanelError(err)
+        if (parsed.code === 'unknown_method' && orcaApi.settings?.set) {
+          try {
+            await orcaApi.settings.set('colorTheme', theme)
+            return
+          } catch (setErr) {
+            if (disposed) return
+            preferredColorTheme = prevTheme
+            if (snapshot) {
+              snapshot = { ...snapshot, colorTheme: prevTheme }
+            }
+            actionNotice = { tone: 'warning', message: toPanelError(setErr).message }
+            notifyRender()
+            return
+          }
+        }
+        preferredColorTheme = prevTheme
+        if (snapshot) {
+          snapshot = { ...snapshot, colorTheme: prevTheme }
+        }
+        actionNotice = { tone: 'warning', message: parsed.message }
+        notifyRender()
+      }
+    },
+
+    async toggleColorTheme() {
+      const nextTheme = getActiveColorTheme() === 'restrained' ? 'classic' : 'restrained'
+      await this.setColorTheme(nextTheme)
+    },
+
+    getColorTheme() {
+      return getActiveColorTheme()
     },
 
     /**
@@ -6418,6 +6525,7 @@ export function createPanelController(options) {
         isRefreshing,
         actionNotice,
         isIntervalMenuOpen,
+        colorTheme: getActiveColorTheme(),
         hasOpenMetricExplainer: Object.values(openExplainerByCardKey).some(Boolean),
         openExplainerByCardKey: { ...openExplainerByCardKey },
         healthyMetricsOpenByCardKey: { ...healthyMetricsOpenByCardKey },

@@ -30,6 +30,7 @@ import {
   findLatestAskEvent,
   formatReplySummary,
   isPreservedPipelineSupersededByUpperNeeds,
+  isValidColorTheme,
   isValidPollInterval,
   mapRawItemToInboxItem,
   normalizeChatId,
@@ -60,6 +61,7 @@ import {
   COMMAND_OPEN_INBOX,
   COMMAND_REFRESH_INBOX,
   COMPLETED_RETENTION_MS,
+  DEFAULT_COLOR_THEME,
   DEFAULT_NOTIFICATIONS_ENABLED,
   DEFAULT_POLL_INTERVAL_SECONDS,
   InboxRpcError,
@@ -70,6 +72,7 @@ import {
   STORAGE_KEY_NOTIFIED,
   STORAGE_KEY_REPLIED,
   STORAGE_KEY_TOKEN_CACHE,
+  VALID_COLOR_THEMES,
   VALID_POLL_INTERVALS,
   type ActivePipelineItem,
   type AgentsMdGuardrailRule,
@@ -102,6 +105,8 @@ import {
   type RegisteredRepoOption,
   type RelayNode,
   type RepliedSnapshotsMap,
+  type SetColorThemeInput,
+  type SetColorThemeResult,
   type SetPollIntervalInput,
   type SetPollIntervalResult,
   type SubmitReplyInput,
@@ -461,7 +466,8 @@ function makeDefaultSnapshot(settings: PluginSettingsValues): InboxSnapshot {
     pollError: null,
     partialWarnings: [],
     pollIntervalSeconds: settings.pollIntervalSeconds,
-    notificationsEnabled: settings.notificationsEnabled
+    notificationsEnabled: settings.notificationsEnabled,
+    colorTheme: settings.colorTheme
   }
 }
 
@@ -653,7 +659,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   let currentSettings: PluginSettingsValues = {
     pollIntervalSeconds: DEFAULT_POLL_INTERVAL_SECONDS,
-    notificationsEnabled: DEFAULT_NOTIFICATIONS_ENABLED
+    notificationsEnabled: DEFAULT_NOTIFICATIONS_ENABLED,
+    colorTheme: DEFAULT_COLOR_THEME
   }
   let currentSnapshot: InboxSnapshot = makeDefaultSnapshot(currentSettings)
 
@@ -845,7 +852,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           currentSnapshot = {
             ...cached,
             pollIntervalSeconds: currentSettings.pollIntervalSeconds,
-            notificationsEnabled: currentSettings.notificationsEnabled
+            notificationsEnabled: currentSettings.notificationsEnabled,
+            colorTheme: currentSettings.colorTheme
           }
         } else {
           currentSnapshot = makeDefaultSnapshot(currentSettings)
@@ -2100,7 +2108,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           pollError,
           partialWarnings,
           pollIntervalSeconds: currentSettings.pollIntervalSeconds,
-          notificationsEnabled: currentSettings.notificationsEnabled
+          notificationsEnabled: currentSettings.notificationsEnabled,
+          colorTheme: currentSettings.colorTheme
         }
 
         // Phase 2b: Lightweight Token Health Badge aggregation (mtime+size cached, 1500ms soft budget, never blocks snapshot)
@@ -2318,7 +2327,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           items: preservedItems,
           pollError: errMsg,
           pollIntervalSeconds: currentSettings.pollIntervalSeconds,
-          notificationsEnabled: currentSettings.notificationsEnabled
+          notificationsEnabled: currentSettings.notificationsEnabled,
+          colorTheme: currentSettings.colorTheme
         }
         const safeErrSnapshot = ensureSafeInboxSnapshot(nextSnapshot, currentSettings)
         currentSnapshot = safeErrSnapshot
@@ -3113,6 +3123,44 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     return sanitizeJsonValue({
       ok: true,
       pollIntervalSeconds: nextSec,
+      snapshot: ensureSafeInboxSnapshot(currentSnapshot, currentSettings)
+    })
+  }
+
+  const setColorTheme = async (input: SetColorThemeInput): Promise<SetColorThemeResult> => {
+    const nextTheme = input?.colorTheme
+    if (!isValidColorTheme(nextTheme)) {
+      throw new InboxRpcError(
+        'invalid_params',
+        `不支持的配色主题：${String(nextTheme)}（可选值：${VALID_COLOR_THEMES.join(', ')}）。`
+      )
+    }
+    await initializeState()
+    await orca.settings.set('colorTheme', nextTheme)
+    await withStateLock(async () => {
+      if (disposed) {
+        return
+      }
+      currentSettings = {
+        ...currentSettings,
+        colorTheme: nextTheme
+      }
+      currentSnapshot = ensureSafeInboxSnapshot(
+        {
+          ...currentSnapshot,
+          colorTheme: nextTheme
+        },
+        currentSettings
+      )
+      await safeStorageSet(
+        STORAGE_KEY_CACHED,
+        truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
+      )
+      safePostSnapshot(currentSnapshot)
+    })
+    return sanitizeJsonValue({
+      ok: true,
+      colorTheme: nextTheme,
       snapshot: ensureSafeInboxSnapshot(currentSnapshot, currentSettings)
     })
   }
@@ -3993,6 +4041,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     })
   )
 
+  disposables.push(
+    orca.panels.handle('inbox.setColorTheme', async (input) => {
+      return sanitizeJsonValue(await setColorTheme(input))
+    })
+  )
+
   // Register global commands.
   disposables.push(
     orca.commands.register(COMMAND_OPEN_INBOX, async (_args, context) => {
@@ -4024,7 +4078,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               {
                 ...currentSnapshot,
                 pollIntervalSeconds: nextSettings.pollIntervalSeconds,
-                notificationsEnabled: nextSettings.notificationsEnabled
+                notificationsEnabled: nextSettings.notificationsEnabled,
+                colorTheme: nextSettings.colorTheme
               },
               nextSettings
             )

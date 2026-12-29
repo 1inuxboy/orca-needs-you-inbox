@@ -1,5 +1,6 @@
 import {
   COMPLETED_RETENTION_MS,
+  DEFAULT_COLOR_THEME,
   DEFAULT_NOTIFICATIONS_ENABLED,
   DEFAULT_POLL_INTERVAL_SECONDS,
   InboxRpcError,
@@ -15,9 +16,11 @@ import {
   MAX_WORKER_TASK_SUMMARY_CHARS,
   PENDING_ACK_TTL_MS,
   STATUS_BAR_ITEM_ID,
+  VALID_COLOR_THEMES,
   VALID_POLL_INTERVALS,
   type ActivePipelineItem,
   type ActivePipelineStatus,
+  type ColorTheme,
   type CompletedPipelineItem,
   type CompletedPipelineStatus,
   type InboxExternalLink,
@@ -170,7 +173,8 @@ export function ensureSafeInboxSnapshot(
       pollError: null,
       partialWarnings: [],
       pollIntervalSeconds: settings.pollIntervalSeconds,
-      notificationsEnabled: settings.notificationsEnabled
+      notificationsEnabled: settings.notificationsEnabled,
+      colorTheme: settings.colorTheme
     }
   }
 
@@ -267,7 +271,8 @@ export function ensureSafeInboxSnapshot(
     notificationsEnabled:
       typeof obj.notificationsEnabled === 'boolean'
         ? obj.notificationsEnabled
-        : settings.notificationsEnabled
+        : settings.notificationsEnabled,
+    colorTheme: isValidColorTheme(obj.colorTheme) ? obj.colorTheme : settings.colorTheme
   }
 
   return sanitizeJsonValue(assembled)
@@ -514,6 +519,7 @@ export type RawTerminalEntry = {
 export type PluginSettingsValues = {
   pollIntervalSeconds: number
   notificationsEnabled: boolean
+  colorTheme: ColorTheme
 }
 
 export const STALE_REPLY_WARNING_TEXT =
@@ -523,6 +529,13 @@ export function isValidPollInterval(value: unknown): value is number {
   return (
     typeof value === 'number' &&
     (VALID_POLL_INTERVALS as readonly number[]).includes(value)
+  )
+}
+
+export function isValidColorTheme(value: unknown): value is ColorTheme {
+  return (
+    typeof value === 'string' &&
+    (VALID_COLOR_THEMES as readonly string[]).includes(value)
   )
 }
 
@@ -536,7 +549,12 @@ export function parseSettings(raw: Record<string, unknown> | null | undefined): 
   const notificationsEnabled =
     typeof rawNotifications === 'boolean' ? rawNotifications : DEFAULT_NOTIFICATIONS_ENABLED
 
-  return { pollIntervalSeconds, notificationsEnabled }
+  const rawTheme = raw?.colorTheme
+  const colorTheme: ColorTheme = isValidColorTheme(rawTheme)
+    ? rawTheme
+    : DEFAULT_COLOR_THEME
+
+  return { pollIntervalSeconds, notificationsEnabled, colorTheme }
 }
 
 export function normalizeChatId(rawChatId: string): string {

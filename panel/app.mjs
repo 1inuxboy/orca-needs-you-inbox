@@ -114,6 +114,19 @@ export function bootstrapPanel() {
       workerToggleFocusKey = activeEl.dataset.workerScopeKey
     }
 
+    const themeMatch = /data-inbox-theme="(classic|restrained)"/.exec(html)
+    const activeTheme = themeMatch ? themeMatch[1] : 'classic'
+    if (document.documentElement?.dataset) {
+      document.documentElement.dataset.inboxTheme = activeTheme
+    } else if (typeof document.documentElement?.setAttribute === 'function') {
+      document.documentElement.setAttribute('data-inbox-theme', activeTheme)
+    }
+    if (root.dataset) {
+      root.dataset.inboxTheme = activeTheme
+    } else if (typeof root.setAttribute === 'function') {
+      root.setAttribute('data-inbox-theme', activeTheme)
+    }
+
     root.innerHTML = html
     syncStickyOffsets()
 
@@ -431,6 +444,12 @@ export function bootstrapPanel() {
       if (zone === 'needs' || zone === 'active' || zone === 'waiting' || zone === 'completed') {
         ctrl.jumpToZone(zone)
       }
+      return
+    }
+
+    if (action === 'toggle-color-theme') {
+      ev.preventDefault()
+      void ctrl.toggleColorTheme()
       return
     }
 
