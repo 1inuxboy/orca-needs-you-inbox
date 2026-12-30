@@ -44,11 +44,11 @@ import {
   isPreservedPipelineSupersededByUpperNeeds,
   isRemoteShadowBot,
   isRemoteTargetEnvironment,
-  isValidColorTheme,
   isValidPollInterval,
   mapRawItemToInboxItem,
   normalizeAvailableEnvironments,
   normalizeChatId,
+  normalizeColorTheme,
   normalizeLocalWorktrees,
   normalizeTargetEnvironment,
   parseCompletedReadWatermarks,
@@ -3677,11 +3677,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   }
 
   const setColorTheme = async (input: SetColorThemeInput): Promise<SetColorThemeResult> => {
-    const nextTheme = input?.colorTheme
-    if (!isValidColorTheme(nextTheme)) {
+    const rawTheme = input?.colorTheme
+    const nextTheme = normalizeColorTheme(rawTheme)
+    if (!nextTheme) {
       throw new InboxRpcError(
         'invalid_params',
-        `不支持的配色主题：${String(nextTheme)}（可选值：${VALID_COLOR_THEMES.join(', ')}）。`
+        `不支持的配色主题：${String(rawTheme)}（可选值：${VALID_COLOR_THEMES.join(', ')}）。`
       )
     }
     await initializeState()

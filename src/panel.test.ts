@@ -3673,8 +3673,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     const modalBackdropMatch = css.match(/\.agents-modal-backdrop\s*\{([^}]*)\}/)
     assert.ok(modalBackdropMatch, 'Expected .agents-modal-backdrop rule in panel/styles.css')
-    assert.match(modalBackdropMatch[1], /background-color\s*:\s*rgba\(/)
-    assert.match(modalBackdropMatch[1], /background\s*:\s*var\(\s*--ny-modal-backdrop-bg\s*,\s*rgba\(/)
+    assert.match(modalBackdropMatch[1], /background\s*:\s*var\(\s*--ny-modal-backdrop-bg\s*\)/)
     assert.match(modalBackdropMatch[1], /isolation\s*:\s*isolate\b/)
 
     const modalDialogMatch = css.match(/\.agents-modal-dialog\s*\{([^}]*)\}/)
@@ -3686,24 +3685,36 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     )
     assert.match(
       modalDialogMatch[1],
-      /background-color\s*:\s*#1b2029\b/i,
-      '.agents-modal-dialog must declare explicit solid hex dark background-color fallback'
+      /background\s*:\s*var\(\s*--ny-modal-bg\s*\)/i,
+      '.agents-modal-dialog must use var(--ny-modal-bg) opaque token'
     )
-    assert.match(
-      modalDialogMatch[1],
-      /background\s*:\s*var\(\s*--ny-modal-bg\s*,\s*#1b2029\s*\)/i,
-      '.agents-modal-dialog must use var(--ny-modal-bg, #1b2029) opaque fallback'
-    )
-    assert.match(modalDialogMatch[1], /border\s*:\s*1px\s+solid\s+var\(\s*--ny-modal-border\s*,\s*#[0-9a-f]{6}\s*\)/i)
+    assert.match(modalDialogMatch[1], /border\s*:\s*1px\s+solid\s+var\(\s*--ny-modal-border\s*\)/i)
     assert.match(modalDialogMatch[1], /border-radius\s*:\s*\d+px/)
     assert.match(modalDialogMatch[1], /box-shadow\s*:/)
     assert.match(modalDialogMatch[1], /opacity\s*:\s*1\b/)
     assert.match(modalDialogMatch[1], /isolation\s*:\s*isolate\b/)
 
-    const lightDialogMatch = css.match(/html\.light\s+\.agents-modal-dialog[^{]*\{([^}]*)\}/)
-    assert.ok(lightDialogMatch, 'Expected explicit light-theme .agents-modal-dialog rule')
-    assert.match(lightDialogMatch[1], /background-color\s*:\s*#ffffff\b/i)
-    assert.match(lightDialogMatch[1], /background\s*:\s*var\(\s*--ny-modal-bg\s*,\s*#ffffff\s*\)/i)
+    // Every explicit theme (dark & light) defines 100% opaque 6-digit hex --ny-modal-bg
+    for (const themeId of ['github', 'minimal', 'one-night']) {
+      const darkThemeMatch = css.match(
+        new RegExp(`html\\[data-inbox-theme="${themeId}"\\][^{]*\\{([^}]*)\\}`)
+      )
+      assert.ok(darkThemeMatch, `Expected dark token block for ${themeId}`)
+      assert.match(
+        darkThemeMatch[1],
+        /--ny-modal-bg\s*:\s*#[0-9a-f]{6}\s*;/i,
+        `${themeId} dark theme must define 100% opaque 6-digit hex --ny-modal-bg`
+      )
+      const lightThemeMatch = css.match(
+        new RegExp(`html\\.light\\[data-inbox-theme="${themeId}"\\][^{]*\\{([^}]*)\\}`)
+      )
+      assert.ok(lightThemeMatch, `Expected light token block for ${themeId}`)
+      assert.match(
+        lightThemeMatch[1],
+        /--ny-modal-bg\s*:\s*#[0-9a-f]{6}\s*;/i,
+        `${themeId} light theme must define 100% opaque 6-digit hex --ny-modal-bg`
+      )
+    }
 
     for (const sectionSel of ['.agents-modal-header', '.agents-modal-body', '.agents-modal-footer']) {
       const escaped = sectionSel.replace('.', '\\.')
@@ -3711,8 +3722,8 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       assert.ok(secMatch, `Expected ${sectionSel} rule`)
       assert.match(
         secMatch[1],
-        /background-color\s*:\s*#[0-9a-f]{6}\b/i,
-        `${sectionSel} must declare explicit solid hex background-color fallback`
+        /background\s*:\s*var\(\s*--ny-modal-(?:section-)?bg\s*\)/i,
+        `${sectionSel} must use opaque --ny-modal-* variable without hardcoded hex`
       )
     }
 
@@ -9010,7 +9021,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     ctrl.dispose()
   })
 
-  test('Dual colorTheme: panel renders data-inbox-theme, toggles classic/restrained without losing drafts or expanded state, and styles.css passes light/dark & REQ-28 guardrails', async () => {
+  test('Multi-theme colorTheme: panel renders 4-theme dropdown, migrates legacy aliases, switches without losing drafts or expanded state, and styles.css passes light/dark & semantic guardrails', async () => {
     const setThemeCalls: Array<{ colorTheme: string }> = []
     const item = makeItem({
       uid: 'uid-theme-1',
@@ -9041,11 +9052,11 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
             items: [item],
             activePipelines: [activePipe],
             completedPipelines: [],
-            colorTheme: 'classic'
+            colorTheme: 'orca'
           }),
         'inbox.getBotAvatars': () => ({ avatars: {} }),
         'inbox.setColorTheme': (input) => {
-          const payload = input as { colorTheme: 'classic' | 'restrained' }
+          const payload = input as { colorTheme: 'orca' | 'github' | 'minimal' | 'one-night' }
           setThemeCalls.push(payload)
           return {
             ok: true,
@@ -9072,43 +9083,75 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await ctrl.init()
     await flushMicrotasks()
 
-    // Default classic theme rendered on panel root + top-bar palette toggle button present (13px SVG + compact label)
-    assert.match(html, /class="panel-container" data-inbox-theme="classic"/)
-    assert.match(html, /data-action="toggle-color-theme"/)
-    assert.match(html, /<svg class="theme-toggle-icon" width="13" height="13"/)
-    assert.match(html, /<span class="theme-toggle-label">原版<\/span>/)
-    assert.match(html, /title="当前配色主题：原版多彩 · 点击切换为「克制专业」"/)
-    assert.equal(ctrl.getColorTheme(), 'classic')
+    // Default orca theme rendered on panel root + top-bar theme dropdown button present (4 swatches + label)
+    assert.match(html, /class="panel-container" data-inbox-theme="orca"/)
+    assert.match(html, /data-action="toggle-theme-menu"/)
+    assert.match(html, /class="theme-swatches" data-swatch-theme="orca"/)
+    assert.match(html, /<span class="theme-toggle-label">跟随 Orca<\/span>/)
+    assert.equal(ctrl.getColorTheme(), 'orca')
+    assert.equal(ctrl.getState().isThemeMenuOpen, false)
+
+    // Open dropdown menu -> 4 menuitemradio options + footer
+    ctrl.toggleThemeMenu(true)
+    assert.equal(ctrl.getState().isThemeMenuOpen, true)
+    assert.match(html, /role="menu" aria-label="选择配色主题"/)
+    assert.match(html, /data-action="set-color-theme"[\s\S]*?data-color-theme="orca"/)
+    assert.match(html, /data-action="set-color-theme"[\s\S]*?data-color-theme="github"/)
+    assert.match(html, /data-action="set-color-theme"[\s\S]*?data-color-theme="minimal"/)
+    assert.match(html, /data-action="set-color-theme"[\s\S]*?data-color-theme="one-night"/)
+    assert.match(html, /<div class="theme-menu-footer">亮\/暗跟随 Orca<\/div>/)
 
     // Populate draft text & collapse state before switching theme
     ctrl.setDraft('uid-theme-1', '保留这段草稿文字')
     ctrl.toggleZone('completed')
     const collapsedBefore = { ...ctrl.getState().collapsedZones }
 
-    // Toggle to restrained theme via top-bar action
-    await ctrl.toggleColorTheme()
+    // Switch to github theme via dropdown selection (closes menu & preserves draft/collapse)
+    await ctrl.setColorTheme('github')
     await flushMicrotasks()
 
-    assert.deepEqual(setThemeCalls, [{ colorTheme: 'restrained' }])
-    assert.equal(ctrl.getColorTheme(), 'restrained')
-    assert.match(html, /class="panel-container" data-inbox-theme="restrained"/)
-    assert.match(html, /<svg class="theme-toggle-icon" width="13" height="13"/)
-    assert.match(html, /<span class="theme-toggle-label">克制<\/span>/)
-    assert.match(html, /title="当前配色主题：克制专业 · 点击切换为「原版多彩」"/)
+    assert.equal(ctrl.getState().isThemeMenuOpen, false)
+    assert.deepEqual(setThemeCalls, [{ colorTheme: 'github' }])
+    assert.equal(ctrl.getColorTheme(), 'github')
+    assert.match(html, /class="panel-container" data-inbox-theme="github"/)
+    assert.match(html, /<span class="theme-toggle-label">GitHub<\/span>/)
     assert.equal(ctrl.getState().draftsByUid['uid-theme-1'], '保留这段草稿文字')
     assert.deepEqual(ctrl.getState().collapsedZones, collapsedBefore)
 
-    // Broadcast update from Settings back to classic preserves draft too
+    // Switch via toggleColorTheme cycles github -> minimal -> one-night
+    await ctrl.toggleColorTheme()
+    await flushMicrotasks()
+    assert.equal(ctrl.getColorTheme(), 'minimal')
+    assert.match(html, /class="panel-container" data-inbox-theme="minimal"/)
+    assert.match(html, /<span class="theme-toggle-label">简约<\/span>/)
+
+    await ctrl.setColorTheme('one-night')
+    await flushMicrotasks()
+    assert.equal(ctrl.getColorTheme(), 'one-night')
+    assert.match(html, /class="panel-container" data-inbox-theme="one-night"/)
+    assert.match(html, /<span class="theme-toggle-label">One Night<\/span>/)
+
+    // Broadcast update with legacy aliases classic -> orca and restrained -> minimal preserves draft too
     bridge.emit('inbox.updated', makeSnapshot({
       items: [item],
       activePipelines: [activePipe],
       completedPipelines: [],
-      colorTheme: 'classic'
+      colorTheme: 'classic' as unknown as 'orca'
     }))
     await flushMicrotasks()
-    assert.equal(ctrl.getColorTheme(), 'classic')
-    assert.match(html, /class="panel-container" data-inbox-theme="classic"/)
-    assert.match(html, /<span class="theme-toggle-label">原版<\/span>/)
+    assert.equal(ctrl.getColorTheme(), 'orca')
+    assert.match(html, /class="panel-container" data-inbox-theme="orca"/)
+    assert.equal(ctrl.getState().draftsByUid['uid-theme-1'], '保留这段草稿文字')
+
+    bridge.emit('inbox.updated', makeSnapshot({
+      items: [item],
+      activePipelines: [activePipe],
+      completedPipelines: [],
+      colorTheme: 'restrained' as unknown as 'minimal'
+    }))
+    await flushMicrotasks()
+    assert.equal(ctrl.getColorTheme(), 'minimal')
+    assert.match(html, /class="panel-container" data-inbox-theme="minimal"/)
     assert.equal(ctrl.getState().draftsByUid['uid-theme-1'], '保留这段草稿文字')
 
     // Symmetric 2-row header contains zero emoji glyphs and uses linear SVG icons
@@ -9120,12 +9163,25 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
     ctrl.dispose()
 
-    // CSS guardrails: symmetric 4-col grid, 6px refined bot tags, restrained light & dark palettes + REQ-28 var(--ny-*) definitions
+    // CSS guardrails: symmetric 4-col grid, 6px refined bot tags, 4-theme light & dark palettes + semantic aliases
     const cssText = await fs.readFile(path.resolve(process.cwd(), 'panel/styles.css'), 'utf8')
     assert.match(cssText, /\.telemetry-counts\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/s)
     assert.match(cssText, /\.filter-bot-pill\s*\{[^}]*border-radius:\s*6px;/s)
-    assert.match(cssText, /\[data-inbox-theme="restrained"\]/)
-    assert.match(cssText, /html\.light\[data-inbox-theme="restrained"\]/)
+    assert.match(cssText, /\[data-inbox-theme="github"\]/)
+    assert.match(cssText, /html\.light\[data-inbox-theme="github"\]/)
+    assert.match(cssText, /\[data-inbox-theme="minimal"\]/)
+    assert.match(cssText, /html\.light\[data-inbox-theme="minimal"\]/)
+    assert.match(cssText, /\[data-inbox-theme="one-night"\]/)
+    assert.match(cssText, /html\.light\[data-inbox-theme="one-night"\]/)
+    assert.match(cssText, /--ny-state-needs:\s*var\(--ny-amber\);/)
+    assert.match(cssText, /--ny-state-running:\s*var\(--ny-blue\);/)
+    assert.match(cssText, /--ny-state-waiting:\s*var\(--ny-waiting\);/)
+    assert.match(cssText, /--ny-state-done:\s*var\(--ny-green\);/)
+    assert.match(cssText, /--ny-warning:/)
+    assert.match(cssText, /--ny-primary-bg:/)
+    assert.match(cssText, /--ny-primary-fg:/)
+    assert.match(cssText, /\.telemetry-dot\.dot-needs\s*\{\s*background:\s*var\(--ny-state-needs\);/s)
+    assert.match(cssText, /\.telemetry-dot\.dot-waiting\s*\{\s*background:\s*var\(--ny-state-waiting\);/s)
     assert.match(cssText, /--ny-bg:\s*#0f1115;/)
     assert.match(cssText, /--ny-card-bg:\s*#161920;/)
     assert.match(cssText, /--ny-modal-bg:\s*#1b1f29;/)
@@ -10334,7 +10390,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       alerts: ['context_spike' as const]
     }
     const snap = makeSnapshot({
-      colorTheme: 'restrained',
+      colorTheme: 'restrained' as unknown as 'minimal',
       items: [
         makeItem({
           uid: 'uid-portal-1',
@@ -10526,7 +10582,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
 
       assert.ok(portalHolder.el, 'app.mjs must mount singleton #ny-token-popover-portal on document.body')
       const portalEl = portalHolder.el!
-      assert.equal(portalEl.dataset.inboxTheme, 'restrained', 'portal syncs active inbox theme')
+      assert.equal(portalEl.dataset.inboxTheme, 'minimal', 'portal syncs active inbox theme (migrating legacy restrained -> minimal)')
       assert.equal(mockRoot.innerHTML.includes('token-popover-layer'), false, 'popover not rendered inside #app when portal is active')
 
       // L1 Hover open after 130ms delay
@@ -10578,12 +10634,12 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       assert.equal(g.window.scrollY, 315, 'Escape from L2 detail view restores saved list scrollTop (315)')
       assert.ok(scrollHistory.includes(420) && scrollHistory.includes(315))
 
-      // Regression: restrained theme canvas background must never paint an opaque full-viewport curtain over .token-popover-portal
+      // Regression: themed canvas background must never paint an opaque full-viewport curtain over .token-popover-portal
       const cssText = await fs.readFile(path.resolve(process.cwd(), 'panel/styles.css'), 'utf8')
       assert.match(
         cssText,
-        /\[data-inbox-theme="restrained"\]:not\(\.token-popover-portal\)\s*\{[^}]*background:\s*var\(--ny-bg\);/s,
-        'restrained theme canvas background must exclude .token-popover-portal'
+        /\[data-inbox-theme\]:not\(\.token-popover-portal\)\s*\{[^}]*background:\s*var\(--ny-bg\);/s,
+        'themed canvas background must exclude .token-popover-portal'
       )
       assert.match(
         cssText,
@@ -11030,7 +11086,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     // 8. Dual-theme & responsive CSS guardrails
     const cssText = await fs.readFile(path.resolve(process.cwd(), 'panel/styles.css'), 'utf8')
     assert.match(cssText, /\.inbox-card\.card-completed\.is-read[\s\S]*?var\(--ny-surface-2\)/)
-    assert.match(cssText, /\[data-inbox-theme="restrained"\]\s+\.inbox-card\.card-completed\.is-unread/)
+    assert.match(cssText, /\[data-inbox-theme="minimal"\]\s+\.inbox-card\.card-completed\.is-unread/)
     assert.match(cssText, /@media\s*\(max-width:\s*340px\)[\s\S]*?\.inbox-card\.card-completed/)
 
     ctrl.dispose()

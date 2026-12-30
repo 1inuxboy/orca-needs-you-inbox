@@ -60,17 +60,60 @@ import {
 
 const STORAGE_KEY_COLLAPSED_ZONES = 'inbox.collapsedZones.v1'
 const POLL_INTERVAL_OPTIONS = [5, 10, 15, 30, 60]
-const COLOR_THEME_OPTIONS = ['classic', 'restrained']
-const DEFAULT_COLOR_THEME = 'classic'
+/** @typedef {'orca' | 'github' | 'minimal' | 'one-night'} ColorThemeId */
+/** @type {readonly ColorThemeId[]} */
+const COLOR_THEME_OPTIONS = ['orca', 'github', 'minimal', 'one-night']
+/** @type {ColorThemeId} */
+const DEFAULT_COLOR_THEME = 'orca'
+/** @type {Record<string, ColorThemeId>} */
+const LEGACY_COLOR_THEME_ALIASES = {
+  classic: 'orca',
+  restrained: 'minimal'
+}
+/** @type {Record<ColorThemeId, { label: string; description: string }>} */
+const COLOR_THEME_META = {
+  orca: {
+    label: '跟随 Orca',
+    description: '贴合宿主外观，四态清晰分明'
+  },
+  github: {
+    label: 'GitHub',
+    description: 'Primer 经典色板，一眼辨四态'
+  },
+  minimal: {
+    label: '简约',
+    description: '克制中性灰，长时间盯盘不累'
+  },
+  'one-night': {
+    label: 'One Night',
+    description: 'One Dark / Light 柔和夜色'
+  }
+}
 const DEFAULT_GET_STATE_RETRY_DELAYS_MS = [80, 200, 450]
 const AVATAR_HUES = [212, 162, 265, 28, 338, 190, 95, 45]
 
 /**
  * @param {unknown} value
- * @returns {'classic' | 'restrained'}
+ * @returns {ColorThemeId | null}
+ */
+function resolveColorThemeInput(value) {
+  if (typeof value === 'string') {
+    if (COLOR_THEME_OPTIONS.includes(/** @type {ColorThemeId} */ (value))) {
+      return /** @type {ColorThemeId} */ (value)
+    }
+    if (Object.prototype.hasOwnProperty.call(LEGACY_COLOR_THEME_ALIASES, value)) {
+      return LEGACY_COLOR_THEME_ALIASES[value]
+    }
+  }
+  return null
+}
+
+/**
+ * @param {unknown} value
+ * @returns {ColorThemeId}
  */
 function normalizeColorTheme(value) {
-  return value === 'restrained' ? 'restrained' : DEFAULT_COLOR_THEME
+  return resolveColorThemeInput(value) ?? DEFAULT_COLOR_THEME
 }
 
 /**
@@ -987,7 +1030,8 @@ export function createPanelController(options) {
   /** @type {PanelNotice | null} */
   let actionNotice = null
   let isIntervalMenuOpen = false
-  /** @type {'classic' | 'restrained'} */
+  let isThemeMenuOpen = false
+  /** @type {ColorThemeId} */
   let preferredColorTheme = DEFAULT_COLOR_THEME
   let snapshotEpoch = 0
   /** @type {Promise<void> | null} */
@@ -1850,8 +1894,9 @@ export function createPanelController(options) {
     }
 
     snapshot = next
-    if (next.colorTheme === 'classic' || next.colorTheme === 'restrained') {
-      preferredColorTheme = next.colorTheme
+    const normalizedTheme = resolveColorThemeInput(next.colorTheme)
+    if (normalizedTheme) {
+      preferredColorTheme = normalizedTheme
     }
     loadError = null
     ensureAvatarsForSnapshot(next)
@@ -2250,7 +2295,7 @@ export function createPanelController(options) {
    * @param {{
    *   pollIntervalSeconds: number
    *   disableControls: boolean
-   *   colorTheme?: 'classic' | 'restrained'
+   *   colorTheme?: ColorThemeId
    * }} [options]
    * @returns {string}
    */
@@ -2258,10 +2303,13 @@ export function createPanelController(options) {
     const pollIntervalSeconds = options?.pollIntervalSeconds ?? snapshot?.pollIntervalSeconds ?? 15
     const disableControls = Boolean(options?.disableControls)
     const activeTheme = normalizeColorTheme(options?.colorTheme ?? getActiveColorTheme())
-    const isRestrained = activeTheme === 'restrained'
+    const activeThemeMeta = COLOR_THEME_META[activeTheme]
     const currentSec = POLL_INTERVAL_OPTIONS.includes(pollIntervalSeconds)
       ? pollIntervalSeconds
       : 15
+
+    const renderSwatchesHtml = (/** @type {ColorThemeId} */ themeId) =>
+      `<span class="theme-swatches" data-swatch-theme="${themeId}" aria-hidden="true"><span class="theme-swatch swatch-needs"></span><span class="theme-swatch swatch-active"></span><span class="theme-swatch swatch-waiting"></span><span class="theme-swatch swatch-done"></span></span>`
 
     const clearBtnHtml =
       searchQuery.length > 0 && !disableControls
@@ -2272,6 +2320,27 @@ export function createPanelController(options) {
             aria-label="清除搜索关键词"
             title="清除搜索"
           >×</button>`
+        : ''
+
+    const themeMenuHtml =
+      isThemeMenuOpen && !disableControls
+        ? `
+          <div class="interval-menu theme-menu" role="menu" aria-label="选择配色主题">
+            ${COLOR_THEME_OPTIONS.map((themeId) => {
+              const meta = COLOR_THEME_META[themeId]
+              const isSelected = themeId === activeTheme
+              return `<button
+                type="button"
+                role="menuitemradio"
+                class="interval-option theme-option ${isSelected ? 'is-selected' : ''}"
+                aria-checked="${isSelected ? 'true' : 'false'}"
+                data-action="set-color-theme"
+                data-color-theme="${themeId}"
+              ><span class="theme-option-main"><span class="theme-option-head">${renderSwatchesHtml(themeId)}<span class="theme-option-name">${meta.label}</span></span><span class="theme-option-desc">${meta.description}</span></span><span class="interval-check" aria-hidden="true">${isSelected ? '✓' : ''}</span></button>`
+            }).join('')}
+            <div class="theme-menu-footer">亮/暗跟随 Orca</div>
+          </div>
+        `
         : ''
 
     const menuHtml =
@@ -2313,16 +2382,20 @@ export function createPanelController(options) {
         </div>
         <div class="telemetry-actions">
           ${renderEnvSelectorHtml(snapshot, disableControls)}
-          <button
-            type="button"
-            class="theme-toggle-btn ${isRestrained ? 'is-restrained' : 'is-classic'}"
-            data-action="toggle-color-theme"
-            data-color-theme="${activeTheme}"
-            aria-pressed="${isRestrained ? 'true' : 'false'}"
-            aria-label="${isRestrained ? '当前配色主题：克制专业 · 点击切换为「原版多彩」' : '当前配色主题：原版多彩 · 点击切换为「克制专业」'}"
-            title="${isRestrained ? '当前配色主题：克制专业 · 点击切换为「原版多彩」' : '当前配色主题：原版多彩 · 点击切换为「克制专业」'}"
-            ${disableControls ? 'disabled' : ''}
-          ><svg class="theme-toggle-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r="0.75" fill="currentColor"></circle><circle cx="17.5" cy="10.5" r="0.75" fill="currentColor"></circle><circle cx="8.5" cy="7.5" r="0.75" fill="currentColor"></circle><circle cx="6.5" cy="12.5" r="0.75" fill="currentColor"></circle><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.65-.75 1.65-1.69 0-.43-.18-.84-.44-1.13-.29-.29-.44-.65-.44-1.13a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.56-2.5 5.56-5.55C21.97 6.01 17.46 2 12 2Z"></path></svg><span class="theme-toggle-label">${isRestrained ? '克制' : '原版'}</span></button>
+          <div class="theme-control">
+            <button
+              type="button"
+              class="theme-toggle-btn ${isThemeMenuOpen ? 'is-open' : ''}"
+              data-action="toggle-theme-menu"
+              data-color-theme="${activeTheme}"
+              aria-haspopup="menu"
+              aria-expanded="${isThemeMenuOpen ? 'true' : 'false'}"
+              aria-label="当前配色主题：${activeThemeMeta.label} · 点击切换主题"
+              title="切换配色主题（当前：${activeThemeMeta.label}）"
+              ${disableControls ? 'disabled' : ''}
+            >${renderSwatchesHtml(activeTheme)}<span class="theme-toggle-label">${activeThemeMeta.label}</span><svg class="interval-caret" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg></button>
+            ${themeMenuHtml}
+          </div>
           <div class="interval-control">
             <button
               type="button"
@@ -2448,7 +2521,7 @@ export function createPanelController(options) {
   }
 
   /**
-   * @returns {'classic' | 'restrained'}
+   * @returns {ColorThemeId}
    */
   function getActiveColorTheme() {
     return normalizeColorTheme(snapshot?.colorTheme ?? preferredColorTheme)
@@ -2461,7 +2534,7 @@ export function createPanelController(options) {
    * @param {number} completedCount
    * @param {number} _pollIntervalSeconds
    * @param {boolean} _disableControls
-   * @param {'classic' | 'restrained'} [_colorTheme]
+   * @param {ColorThemeId} [_colorTheme]
    * @param {number} [unreadCompletedCount]
    * @returns {string}
    */
@@ -6962,6 +7035,7 @@ export function createPanelController(options) {
      */
     jumpToZone(zone) {
       isIntervalMenuOpen = false
+      isThemeMenuOpen = false
       const searchTokens = tokenizeSearchQuery(searchQuery)
       const hasActiveFilter = selectedBotFilter !== null || searchTokens.length > 0
       const rawList =
@@ -7091,6 +7165,24 @@ export function createPanelController(options) {
         return
       }
       isIntervalMenuOpen = next
+      if (next) {
+        isThemeMenuOpen = false
+      }
+      notifyRender()
+    },
+
+    /**
+     * @param {boolean} [forceOpen]
+     */
+    toggleThemeMenu(forceOpen) {
+      const next = typeof forceOpen === 'boolean' ? forceOpen : !isThemeMenuOpen
+      if (isThemeMenuOpen === next) {
+        return
+      }
+      isThemeMenuOpen = next
+      if (next) {
+        isIntervalMenuOpen = false
+      }
       notifyRender()
     },
 
@@ -7155,10 +7247,12 @@ export function createPanelController(options) {
     },
 
     /**
-     * @param {'classic' | 'restrained'} theme
+     * @param {ColorThemeId | string} theme
      */
     async setColorTheme(theme) {
-      if (!COLOR_THEME_OPTIONS.includes(theme)) {
+      const resolvedTheme = resolveColorThemeInput(theme)
+      if (!resolvedTheme) {
+        isThemeMenuOpen = false
         actionNotice = {
           tone: 'warning',
           message: `不支持的配色主题：${String(theme)}`
@@ -7166,13 +7260,15 @@ export function createPanelController(options) {
         notifyRender()
         return
       }
+      isThemeMenuOpen = false
       const prevTheme = getActiveColorTheme()
-      if (prevTheme === theme) {
+      if (prevTheme === resolvedTheme) {
+        notifyRender()
         return
       }
-      preferredColorTheme = theme
+      preferredColorTheme = resolvedTheme
       if (snapshot) {
-        snapshot = { ...snapshot, colorTheme: theme }
+        snapshot = { ...snapshot, colorTheme: resolvedTheme }
       }
       if (actionNotice?.tone === 'neutral') {
         actionNotice = null
@@ -7181,7 +7277,7 @@ export function createPanelController(options) {
 
       try {
         const res = await orcaApi.plugin.request('inbox.setColorTheme', {
-          colorTheme: theme
+          colorTheme: resolvedTheme
         })
         if (disposed) return
         if (res?.snapshot) {
@@ -7192,7 +7288,7 @@ export function createPanelController(options) {
         const parsed = toPanelError(err)
         if (parsed.code === 'unknown_method' && orcaApi.settings?.set) {
           try {
-            await orcaApi.settings.set('colorTheme', theme)
+            await orcaApi.settings.set('colorTheme', resolvedTheme)
             return
           } catch (setErr) {
             if (disposed) return
@@ -7215,7 +7311,9 @@ export function createPanelController(options) {
     },
 
     async toggleColorTheme() {
-      const nextTheme = getActiveColorTheme() === 'restrained' ? 'classic' : 'restrained'
+      const current = getActiveColorTheme()
+      const idx = COLOR_THEME_OPTIONS.indexOf(current)
+      const nextTheme = COLOR_THEME_OPTIONS[(idx + 1) % COLOR_THEME_OPTIONS.length]
       await this.setColorTheme(nextTheme)
     },
 
@@ -7237,6 +7335,7 @@ export function createPanelController(options) {
       }
       isSwitchingEnvironment = true
       isIntervalMenuOpen = false
+      isThemeMenuOpen = false
       notifyRender()
 
       try {
@@ -8317,6 +8416,7 @@ export function createPanelController(options) {
         isRefreshing,
         actionNotice,
         isIntervalMenuOpen,
+        isThemeMenuOpen,
         colorTheme: getActiveColorTheme(),
         tokenHoverPopover: tokenHoverPopover ? { ...tokenHoverPopover } : null,
         isTokenHoverOpen: Boolean(tokenHoverPopover),

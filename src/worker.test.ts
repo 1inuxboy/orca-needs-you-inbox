@@ -17783,27 +17783,35 @@ if (args[0] === 'bot' && args[1] === 'list') {
   })
 })
 
-  test('Dual colorTheme: defaults to classic, falls back on invalid values, persists via inbox.setColorTheme RPC, and syncs via settings.onDidChange', async () => {
-    // 1) Pure settings & snapshot normalization
-    assert.equal(parseSettings(undefined).colorTheme, 'classic')
-    assert.equal(parseSettings({}).colorTheme, 'classic')
-    assert.equal(parseSettings({ colorTheme: 'classic' }).colorTheme, 'classic')
-    assert.equal(parseSettings({ colorTheme: 'restrained' }).colorTheme, 'restrained')
-    assert.equal(parseSettings({ colorTheme: 'neon-rainbow' }).colorTheme, 'classic')
-    assert.equal(parseSettings({ colorTheme: 123 }).colorTheme, 'classic')
+  test('Multi-theme colorTheme: defaults to orca, migrates legacy classic/restrained, falls back on invalid values, persists via inbox.setColorTheme RPC, and syncs via settings.onDidChange', async () => {
+    // 1) Pure settings & snapshot normalization (4 themes + legacy aliases + fallback)
+    assert.equal(parseSettings(undefined).colorTheme, 'orca')
+    assert.equal(parseSettings({}).colorTheme, 'orca')
+    assert.equal(parseSettings({ colorTheme: 'orca' }).colorTheme, 'orca')
+    assert.equal(parseSettings({ colorTheme: 'github' }).colorTheme, 'github')
+    assert.equal(parseSettings({ colorTheme: 'minimal' }).colorTheme, 'minimal')
+    assert.equal(parseSettings({ colorTheme: 'one-night' }).colorTheme, 'one-night')
+    assert.equal(parseSettings({ colorTheme: 'classic' }).colorTheme, 'orca')
+    assert.equal(parseSettings({ colorTheme: 'restrained' }).colorTheme, 'minimal')
+    assert.equal(parseSettings({ colorTheme: 'neon-rainbow' }).colorTheme, 'orca')
+    assert.equal(parseSettings({ colorTheme: 123 }).colorTheme, 'orca')
 
     const safeDefault = ensureSafeInboxSnapshot(null)
-    assert.equal(safeDefault.colorTheme, 'classic')
+    assert.equal(safeDefault.colorTheme, 'orca')
     const safeInvalid = ensureSafeInboxSnapshot({ items: [], activePipelines: [], colorTheme: 'invalid' })
-    assert.equal(safeInvalid.colorTheme, 'classic')
+    assert.equal(safeInvalid.colorTheme, 'orca')
+    const safeClassic = ensureSafeInboxSnapshot({ items: [], activePipelines: [], colorTheme: 'classic' })
+    assert.equal(safeClassic.colorTheme, 'orca')
     const safeRestrained = ensureSafeInboxSnapshot({ items: [], activePipelines: [], colorTheme: 'restrained' })
-    assert.equal(safeRestrained.colorTheme, 'restrained')
+    assert.equal(safeRestrained.colorTheme, 'minimal')
+    const safeOneNight = ensureSafeInboxSnapshot({ items: [], activePipelines: [], colorTheme: 'one-night' })
+    assert.equal(safeOneNight.colorTheme, 'one-night')
 
     // 2) Worker RPC & settings.onDidChange bidirectional sync
     const { runner } = createFakeRunner(() => okJson({ bots: [], items: [], messages: [], worktrees: [] }))
     workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => 1_776_000_000_000 })
     const host = mockHost({
-      settings: { pollIntervalSeconds: 15, notificationsEnabled: true, colorTheme: 'classic' }
+      settings: { pollIntervalSeconds: 15, notificationsEnabled: true, colorTheme: 'orca' }
     })
     let capturedOrca: OrcaWorkerApi | null = null
     const origDefault = workerModule.default
@@ -17819,7 +17827,7 @@ if (args[0] === 'bot' && args[1] === 'list') {
     )
     try {
       const initial = await worker.request('inbox.getState')
-      assert.equal(initial.colorTheme, 'classic')
+      assert.equal(initial.colorTheme, 'orca')
 
       const updated = await (
         worker as unknown as {
@@ -17828,18 +17836,31 @@ if (args[0] === 'bot' && args[1] === 'list') {
             input: unknown
           ) => Promise<{ ok: boolean; colorTheme: string; snapshot: { colorTheme?: string } }>
         }
-      ).request('inbox.setColorTheme', { colorTheme: 'restrained' })
+      ).request('inbox.setColorTheme', { colorTheme: 'github' })
       assert.equal(updated.ok, true)
-      assert.equal(updated.colorTheme, 'restrained')
-      assert.equal(updated.snapshot.colorTheme, 'restrained')
-      assert.equal(host.data().settings.colorTheme, 'restrained')
+      assert.equal(updated.colorTheme, 'github')
+      assert.equal(updated.snapshot.colorTheme, 'github')
+      assert.equal(host.data().settings.colorTheme, 'github')
 
-      const postedRestrained = worker.posts.some(
+      const postedGithub = worker.posts.some(
         (p) =>
           p.event === 'inbox.updated' &&
-          (p.payload as { colorTheme?: string }).colorTheme === 'restrained'
+          (p.payload as { colorTheme?: string }).colorTheme === 'github'
       )
-      assert.equal(postedRestrained, true, 'setColorTheme must broadcast inbox.updated with restrained theme')
+      assert.equal(postedGithub, true, 'setColorTheme must broadcast inbox.updated with github theme')
+
+      // Legacy alias via RPC migrates seamlessly
+      const migrated = await (
+        worker as unknown as {
+          request: (
+            name: string,
+            input: unknown
+          ) => Promise<{ ok: boolean; colorTheme: string; snapshot: { colorTheme?: string } }>
+        }
+      ).request('inbox.setColorTheme', { colorTheme: 'restrained' })
+      assert.equal(migrated.ok, true)
+      assert.equal(migrated.colorTheme, 'minimal')
+      assert.equal(host.data().settings.colorTheme, 'minimal')
 
       await assert.rejects(
         () =>
@@ -17851,20 +17872,20 @@ if (args[0] === 'bot' && args[1] === 'list') {
         (err: unknown) => (err as { code?: string }).code === 'invalid_params'
       )
 
-      // Bidirectional sync: Orca Settings changed back to classic -> onDidChange broadcasts classic
+      // Bidirectional sync: Orca Settings changed to one-night -> onDidChange broadcasts one-night
       const orcaApi = capturedOrca as OrcaWorkerApi | null
       assert.ok(orcaApi)
-      await orcaApi.settings.set('colorTheme', 'classic')
+      await orcaApi.settings.set('colorTheme', 'one-night')
       await flushAsync()
       const afterSettingsChange = await worker.request('inbox.getState')
-      assert.equal(afterSettingsChange.colorTheme, 'classic')
+      assert.equal(afterSettingsChange.colorTheme, 'one-night')
       assert.ok(
         worker.posts.some(
           (p) =>
             p.event === 'inbox.updated' &&
-            (p.payload as { colorTheme?: string }).colorTheme === 'classic'
+            (p.payload as { colorTheme?: string }).colorTheme === 'one-night'
         ),
-        'settings.onDidChange must broadcast inbox.updated with classic theme'
+        'settings.onDidChange must broadcast inbox.updated with one-night theme'
       )
     } finally {
       await worker.deactivate()
@@ -17961,7 +17982,7 @@ if (args[0] === 'bot' && args[1] === 'list') {
 
     workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => currentNow })
     const host = mockHost({
-      settings: { pollIntervalSeconds: 15, notificationsEnabled: false, colorTheme: 'classic' }
+      settings: { pollIntervalSeconds: 15, notificationsEnabled: false, colorTheme: 'orca' }
     })
     const worker = await mountWorker(workerModule, { host })
     try {

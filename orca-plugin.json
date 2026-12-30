@@ -97,12 +97,14 @@
         "key": "colorTheme",
         "type": "string",
         "title": "Color theme",
-        "description": "Switch between the original vibrant palette (classic) and a restrained neutral-gray palette with sparse semantic accents (restrained).",
-        "default": "classic",
-        "enum": ["classic", "restrained"],
+        "description": "Choose a color theme (orca, github, minimal, one-night). Light and dark modes follow Orca automatically.",
+        "default": "orca",
+        "enum": ["orca", "github", "minimal", "one-night"],
         "enumLabels": [
-          "Classic (Original)",
-          "Restrained (Neutral & Calm)"
+          "跟随 Orca（默认）",
+          "GitHub",
+          "简约",
+          "One Night"
         ]
       },
       {

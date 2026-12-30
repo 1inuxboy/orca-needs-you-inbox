@@ -207,7 +207,7 @@ describe('REQ-31 marketplace manifest & README metadata consistency', () => {
     }
   })
 
-  test('Dual colorTheme manifest setting preserves classic default and declares restrained option', async () => {
+  test('Multi-theme colorTheme manifest setting declares 4 themes with orca default', async () => {
     const rawManifest = await fs.readFile(path.join(REPO_ROOT, 'orca-plugin.json'), 'utf8')
     const manifest = JSON.parse(rawManifest) as {
       contributes?: {
@@ -226,11 +226,13 @@ describe('REQ-31 marketplace manifest & README metadata consistency', () => {
     const colorThemeSetting = settings.find((s) => s.key === 'colorTheme')
     assert.ok(colorThemeSetting, 'orca-plugin.json must declare colorTheme setting')
     assert.equal(colorThemeSetting.type, 'string')
-    assert.equal(colorThemeSetting.default, 'classic')
-    assert.deepEqual(colorThemeSetting.enum, ['classic', 'restrained'])
+    assert.equal(colorThemeSetting.default, 'orca')
+    assert.deepEqual(colorThemeSetting.enum, ['orca', 'github', 'minimal', 'one-night'])
     assert.deepEqual(colorThemeSetting.enumLabels, [
-      'Classic (Original)',
-      'Restrained (Neutral & Calm)'
+      '跟随 Orca（默认）',
+      'GitHub',
+      '简约',
+      'One Night'
     ])
     assert.equal(colorThemeSetting.title, 'Color theme')
   })

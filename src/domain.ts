@@ -5,6 +5,7 @@ import {
   DEFAULT_POLL_INTERVAL_SECONDS,
   DEFAULT_TARGET_ENVIRONMENT,
   InboxRpcError,
+  LEGACY_COLOR_THEME_ALIASES,
   MAX_BRANCH_CHARS,
   MAX_CACHED_CONTEXT_CHARS,
   MAX_CACHED_PIPELINES,
@@ -300,7 +301,7 @@ export function ensureSafeInboxSnapshot(
       typeof obj.notificationsEnabled === 'boolean'
         ? obj.notificationsEnabled
         : settings.notificationsEnabled,
-    colorTheme: isValidColorTheme(obj.colorTheme) ? obj.colorTheme : settings.colorTheme,
+    colorTheme: normalizeColorTheme(obj.colorTheme) ?? settings.colorTheme,
     targetEnvironment,
     availableEnvironments,
     isRemoteEnvironment: isRemoteTargetEnvironment(targetEnvironment)
@@ -693,6 +694,19 @@ export function isValidColorTheme(value: unknown): value is ColorTheme {
   )
 }
 
+export function normalizeColorTheme(value: unknown): ColorTheme | null {
+  if (isValidColorTheme(value)) {
+    return value
+  }
+  if (
+    typeof value === 'string' &&
+    Object.prototype.hasOwnProperty.call(LEGACY_COLOR_THEME_ALIASES, value)
+  ) {
+    return LEGACY_COLOR_THEME_ALIASES[value]
+  }
+  return null
+}
+
 export function parseSettings(raw: Record<string, unknown> | null | undefined): PluginSettingsValues {
   const rawInterval = raw?.pollIntervalSeconds
   const pollIntervalSeconds = isValidPollInterval(rawInterval)
@@ -704,9 +718,7 @@ export function parseSettings(raw: Record<string, unknown> | null | undefined): 
     typeof rawNotifications === 'boolean' ? rawNotifications : DEFAULT_NOTIFICATIONS_ENABLED
 
   const rawTheme = raw?.colorTheme
-  const colorTheme: ColorTheme = isValidColorTheme(rawTheme)
-    ? rawTheme
-    : DEFAULT_COLOR_THEME
+  const colorTheme: ColorTheme = normalizeColorTheme(rawTheme) ?? DEFAULT_COLOR_THEME
 
   const targetEnvironment = normalizeTargetEnvironment(raw?.targetEnvironment)
 

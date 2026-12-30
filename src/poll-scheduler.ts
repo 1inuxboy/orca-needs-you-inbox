@@ -186,7 +186,7 @@ export function computeSnapshotContentDigest(
     partialWarnings: snapshot.partialWarnings ?? [],
     pollIntervalSeconds: snapshot.pollIntervalSeconds,
     notificationsEnabled: snapshot.notificationsEnabled,
-    colorTheme: snapshot.colorTheme ?? 'classic',
+    colorTheme: snapshot.colorTheme ?? 'orca',
     targetEnvironment: snapshot.targetEnvironment ?? 'local',
     availableEnvironments: snapshot.availableEnvironments ?? [],
     isRemoteEnvironment: Boolean(snapshot.isRemoteEnvironment)

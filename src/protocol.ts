@@ -30,9 +30,13 @@ export const DEFAULT_POLL_INTERVAL_SECONDS = 15
 export const VALID_POLL_INTERVALS = [5, 10, 15, 30, 60] as const
 export type PollIntervalSeconds = (typeof VALID_POLL_INTERVALS)[number]
 export const DEFAULT_NOTIFICATIONS_ENABLED = true
-export const DEFAULT_COLOR_THEME = 'classic' as const
-export const VALID_COLOR_THEMES = ['classic', 'restrained'] as const
+export const DEFAULT_COLOR_THEME = 'orca' as const
+export const VALID_COLOR_THEMES = ['orca', 'github', 'minimal', 'one-night'] as const
 export type ColorTheme = (typeof VALID_COLOR_THEMES)[number]
+export const LEGACY_COLOR_THEME_ALIASES: Readonly<Record<string, ColorTheme>> = {
+  classic: 'orca',
+  restrained: 'minimal'
+}
 export const DEFAULT_TARGET_ENVIRONMENT = 'local'
 
 export type OrcaEnvironmentOption = {

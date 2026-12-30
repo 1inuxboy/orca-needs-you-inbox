@@ -270,8 +270,12 @@ export function bootstrapPanel() {
       workerToggleFocusKey = activeEl.dataset.workerScopeKey
     }
 
-    const themeMatch = /data-inbox-theme="(classic|restrained)"/.exec(html)
-    const activeTheme = themeMatch ? themeMatch[1] : 'classic'
+    const themeMatch = /data-inbox-theme="(orca|github|minimal|one-night|classic|restrained)"/.exec(
+      html
+    )
+    const rawTheme = themeMatch ? themeMatch[1] : 'orca'
+    const activeTheme =
+      rawTheme === 'classic' ? 'orca' : rawTheme === 'restrained' ? 'minimal' : rawTheme
     if (document.documentElement?.dataset) {
       document.documentElement.dataset.inboxTheme = activeTheme
     } else if (typeof document.documentElement?.setAttribute === 'function') {
@@ -564,6 +568,11 @@ export function bootstrapPanel() {
         ctrl.closeAgentsMdModal()
         return
       }
+      if (ctrl.getState().isThemeMenuOpen) {
+        ev.preventDefault()
+        ctrl.toggleThemeMenu(false)
+        return
+      }
       if (ctrl.getState().isIntervalMenuOpen) {
         ev.preventDefault()
         ctrl.toggleIntervalMenu(false)
@@ -676,6 +685,11 @@ export function bootstrapPanel() {
   document.addEventListener('click', (ev) => {
     const state = ctrl.getState()
     const rawTarget = ev.target
+    if (state.isThemeMenuOpen) {
+      if (!(rawTarget instanceof Element && rawTarget.closest('.theme-control'))) {
+        ctrl.toggleThemeMenu(false)
+      }
+    }
     if (state.isIntervalMenuOpen) {
       if (!(rawTarget instanceof Element && rawTarget.closest('.interval-control'))) {
         ctrl.toggleIntervalMenu(false)
@@ -813,6 +827,21 @@ export function bootstrapPanel() {
       const zone = actionEl.dataset.zone
       if (zone === 'needs' || zone === 'active' || zone === 'waiting' || zone === 'completed') {
         ctrl.jumpToZone(zone)
+      }
+      return
+    }
+
+    if (action === 'toggle-theme-menu') {
+      ev.preventDefault()
+      ctrl.toggleThemeMenu()
+      return
+    }
+
+    if (action === 'set-color-theme') {
+      ev.preventDefault()
+      const nextTheme = actionEl.dataset.colorTheme ?? ''
+      if (nextTheme) {
+        void ctrl.setColorTheme(nextTheme)
       }
       return
     }
