@@ -195,6 +195,7 @@ declare module 'node:path' {
 declare module 'node:crypto' {
   export interface Hash {
     update(data: string | Uint8Array, inputEncoding?: 'utf8'): Hash
+    copy(): Hash
     digest(encoding: 'hex' | 'base64'): string
   }
   export function createHash(algorithm: string): Hash

@@ -1,6 +1,6 @@
 import type { RawBotChat, RawBotItem, RawBotSummary } from './domain.ts'
 import type { InboxSnapshot } from './protocol.ts'
-import { hashSnapshotFnv1a64 } from './rust-wasm-bridge.ts'
+import { hashSnapshotFnv1a64 } from './pure-ts-fast-utils.ts'
 
 export const DEFAULT_MIN_COLD_SKIP_TICKS = 2
 export const DEFAULT_MAX_COLD_SKIP_TICKS = 4
@@ -108,66 +108,7 @@ export type PollSchedulerOptions<TSnapshot = InboxSnapshot> = {
  * (`offset = 0xcbf29ce484222325`, `prime = 0x00000100000001b3`) bit-for-bit without BigInt heap churn.
  */
 export function fnv1a64Hex(input: string): string {
-  let h0 = 0x2325
-  let h1 = 0x8422
-  let h2 = 0x9ce4
-  let h3 = 0xcbf2
-
-  const mixByte = (byte: number): void => {
-    h0 ^= byte & 0xff
-    const p0 = h0 * 0x01b3
-    const n0 = p0 & 0xffff
-    const p1 = h1 * 0x01b3 + (p0 >>> 16)
-    const n1 = p1 & 0xffff
-    const p2 = h2 * 0x01b3 + (p1 >>> 16) + ((h0 & 0xff) << 8)
-    const n2 = p2 & 0xffff
-    const p3 = h3 * 0x01b3 + (p2 >>> 16) + (h0 >>> 8) + ((h1 & 0xff) << 8)
-    const n3 = p3 & 0xffff
-    h0 = n0
-    h1 = n1
-    h2 = n2
-    h3 = n3
-  }
-
-  const len = input.length
-  for (let i = 0; i < len; i++) {
-    const code = input.charCodeAt(i)
-    if (code < 0x80) {
-      mixByte(code)
-    } else if (code < 0x800) {
-      mixByte(0xc0 | (code >> 6))
-      mixByte(0x80 | (code & 0x3f))
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
-      const next = input.charCodeAt(i + 1)
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        const cp = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000
-        mixByte(0xf0 | (cp >> 18))
-        mixByte(0x80 | ((cp >> 12) & 0x3f))
-        mixByte(0x80 | ((cp >> 6) & 0x3f))
-        mixByte(0x80 | (cp & 0x3f))
-        i += 1
-      } else {
-        mixByte(0xef)
-        mixByte(0xbf)
-        mixByte(0xbd)
-      }
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      mixByte(0xef)
-      mixByte(0xbf)
-      mixByte(0xbd)
-    } else {
-      mixByte(0xe0 | (code >> 12))
-      mixByte(0x80 | ((code >> 6) & 0x3f))
-      mixByte(0x80 | (code & 0x3f))
-    }
-  }
-
-  return (
-    h3.toString(16).padStart(4, '0') +
-    h2.toString(16).padStart(4, '0') +
-    h1.toString(16).padStart(4, '0') +
-    h0.toString(16).padStart(4, '0')
-  )
+  return hashSnapshotFnv1a64(input)
 }
 
 function serializeRawItemKeyFields(item: RawBotItem): string {

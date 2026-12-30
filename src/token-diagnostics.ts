@@ -27,10 +27,9 @@ import {
   computeFastFileSignature,
   createIncrementalFileCursor,
   createSqliteFingerprintCache,
-  readFirstJsonlLine,
-  type WasmJsonlChunkScanner
+  readFirstJsonlLine
 } from './incremental-file-cursor.ts'
-import { redactSensitiveText } from './rust-wasm-bridge.ts'
+import { redactSensitiveText } from './pure-ts-fast-utils.ts'
 import {
   COMPLETED_RETENTION_MS,
   MAX_TOKEN_CACHE_SESSIONS,
@@ -264,7 +263,6 @@ export type TokenDiagnosticsMetrics = {
   jsonlTotalDiskBytesRead?: number
   jsonlBytesSkipped?: number
   jsonlOversizedLinesSkipped?: number
-  wasmChunkScans?: number
   sqliteCacheHits?: number
   diagnosisMemoHits?: number
   redactionCalls?: number
@@ -413,72 +411,6 @@ const SENSITIVE_STRUCT_KEY_RE =
 const CLI_SECRET_FLAG_ELEMENT_RE =
   /^--?(?:[A-Za-z0-9_-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret))$/i
 
-export type WasmSensitiveTextRedactor = (
-  rawText: string,
-  homeDir: string,
-  maxChars: number
-) => string | null
-
-let registeredWasmTextRedactor: WasmSensitiveTextRedactor | null = null
-
-export function setWasmSensitiveTextRedactor(
-  redactor: WasmSensitiveTextRedactor | null
-): void {
-  registeredWasmTextRedactor = redactor
-  redactMemoCache.clear()
-}
-
-function redactPlainTextJsFallback(raw: string, home: string, maxChars: number): string {
-  let cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim()
-  if (home && home.length > 1) {
-    const replaceHomeWithBoundary = (input: string, prefix: string): string => {
-      const escapedRegex = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      return input.replace(new RegExp(`${escapedRegex}(?=$|[\\\\/\\s"';,)}\\]])`, 'g'), '~')
-    }
-    const escapedHome = home.replace(/\\/g, '\\\\')
-    if (escapedHome !== home) {
-      cleaned = replaceHomeWithBoundary(cleaned, escapedHome)
-    }
-    cleaned = replaceHomeWithBoundary(cleaned, home)
-  }
-
-  cleaned = cleaned
-    .replace(/\/Users\/[^/\s"';,)}]+/g, '~')
-    .replace(/\/home\/[^/\s"';,)}]+/g, '~')
-    .replace(/[A-Za-z]:\\\\Users\\\\[^\\\s"';,)}]+/g, '~')
-    .replace(/[A-Za-z]:\\Users\\[^\\\s"';,)}]+/g, '~')
-    .replace(/\b(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@')
-    .replace(
-      /\b(Authorization\s*[:=]\s*)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|(?:(?:Bearer|Basic|Digest|Token)\s+)?(?:\\\\[\s"';,&}]|\\[^\r\n]|[^\s"';,&}])+)/gi,
-      '$1[REDACTED]'
-    )
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-    .replace(
-      /("(?:[A-Za-z0-9_.-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret|authorization|auth))"\s*:\s*)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^\s,}\]]+)/gi,
-      '$1"[REDACTED]"'
-    )
-    .replace(
-      /(^|[\s(;])(--?(?:[A-Za-z0-9_-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret)))(?:(\s*=\s*)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|(?:\\\\[\s"';,&)]|\\[^\r\n]|[^\s"';,&)])+)|(\s+)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|(?!--)(?:\\\\[\s"';,&)]|\\[^\r\n]|[^\s"';,&)])+))/gi,
-      (_m, pre: string, flag: string, eqSep?: string, wsSep?: string) =>
-        `${pre}${flag}${eqSep ?? wsSep ?? ' '}[REDACTED]`
-    )
-    .replace(
-      /\b([A-Za-z0-9_.-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret|authorization|auth))(\s*[:=]\s*)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|(?:\\\\[\s"';,&}]|\\[^\r\n]|[^\s"';,&}])+)/gi,
-      '$1$2[REDACTED]'
-    )
-    .replace(/\bgh[pousr]_[A-Za-z0-9_]{16,}\b/g, '[REDACTED]')
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED]')
-    .replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, '[REDACTED]')
-    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED]')
-    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '[REDACTED]')
-    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}\b/g, '[REDACTED]')
-    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED]')
-
-  return cleaned.length <= maxChars
-    ? cleaned
-    : `${cleaned.slice(0, Math.max(0, maxChars - 3))}...`
-}
-
 function redactStructuredLeavesPreStringify(
   value: unknown,
   home: string,
@@ -568,15 +500,8 @@ export function sanitizeToolArgsForPrompt(rawInput: unknown, homeDirOverride?: s
 
   const rawHome = homeDirOverride ?? os.homedir()
   const home = rawHome ? rawHome.replace(/[\\/]+$/, '') : ''
-  const activeRedactor: WasmSensitiveTextRedactor =
-    registeredWasmTextRedactor ??
-    ((text, homeDir, maxChars) => redactSensitiveText(text, homeDir, maxChars))
-  const runTextRedactor = (text: string, homeDir: string, maxChars: number): string => {
-    const wasmOut = activeRedactor(text, homeDir, maxChars)
-    return typeof wasmOut === 'string'
-      ? wasmOut
-      : redactPlainTextJsFallback(text, homeDir, maxChars)
-  }
+  const runTextRedactor = (text: string, homeDir: string, maxChars: number): string =>
+    redactSensitiveText(text, homeDir, maxChars)
 
   let raw = ''
   let memoKey = ''
@@ -2253,7 +2178,6 @@ export function createTokenDiagnosticsEngine(deps: {
   now?: () => number
   softBudgetMs?: number
   homedir?: string
-  wasmChunkScanner?: WasmJsonlChunkScanner | null
 } = {}) {
   const now = deps.now ?? (() => Date.now())
   const softBudgetMs = deps.softBudgetMs ?? DEFAULT_TOKEN_SOFT_BUDGET_MS
@@ -2272,8 +2196,7 @@ export function createTokenDiagnosticsEngine(deps: {
     { size: number; mtimeMs: number; metaId: string | null }
   >()
   const fileCursor = createIncrementalFileCursor({
-    maxEntries: 256,
-    wasmChunkScanner: deps.wasmChunkScanner ?? null
+    maxEntries: 256
   })
   const sqliteFpCache = createSqliteFingerprintCache({ maxEntries: 256 })
   const diagnosisMemoCache = new Map<
@@ -4293,11 +4216,14 @@ export function createTokenDiagnosticsEngine(deps: {
                 }
               }
             }
+            const trOversized = trParsed.skippedOversizedLines > 0
             return {
-              quality: 'exact',
+              quality: trOversized ? 'estimated' : 'exact',
               billFilePath: transcriptPath,
               fingerprint: trBillInfo.fingerprint,
-              sourceHint: null,
+              sourceHint: trOversized
+                ? `Antigravity transcript 跳过 ${trParsed.skippedOversizedLines} 条超限行（降级估算）`
+                : null,
               steps: mergedSteps,
               logModel: trParsed.logModel
             }
@@ -4445,11 +4371,14 @@ export function createTokenDiagnosticsEngine(deps: {
           logModel
         }
       }
+      const claudeOversized = parsedClaude.skippedOversizedLines > 0
       return {
-        quality: 'exact',
+        quality: claudeOversized ? 'estimated' : 'exact',
         billFilePath: jsonlPath,
         fingerprint: billInfo.fingerprint,
-        sourceHint: null,
+        sourceHint: claudeOversized
+          ? `Claude JSONL 跳过 ${parsedClaude.skippedOversizedLines} 条超限行（降级估算）`
+          : null,
         steps,
         logModel
       }
@@ -4516,11 +4445,14 @@ export function createTokenDiagnosticsEngine(deps: {
           logModel
         }
       }
+      const codexOversized = parsedCodex.skippedOversizedLines > 0
       return {
-        quality: 'exact',
+        quality: codexOversized ? 'estimated' : 'exact',
         billFilePath: jsonlPath,
         fingerprint: billInfo.fingerprint,
-        sourceHint: null,
+        sourceHint: codexOversized
+          ? `Codex JSONL 跳过 ${parsedCodex.skippedOversizedLines} 条超限行（降级估算）`
+          : null,
         steps,
         logModel
       }
@@ -5069,8 +5001,7 @@ export function createTokenDiagnosticsEngine(deps: {
         jsonlVerificationBytesRead: cm.verificationBytesRead,
         jsonlTotalDiskBytesRead: cm.totalDiskBytesRead,
         jsonlBytesSkipped: cm.bytesSkipped,
-        jsonlOversizedLinesSkipped: cm.oversizedLinesSkipped,
-        wasmChunkScans: cm.wasmChunkScans
+        jsonlOversizedLinesSkipped: cm.oversizedLinesSkipped
       }
     },
 

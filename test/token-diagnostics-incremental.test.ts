@@ -10,12 +10,7 @@ import {
   createSqliteFingerprintCache,
   readFirstJsonlLine
 } from '../src/incremental-file-cursor.ts'
-import {
-  getRustWasmByteLength,
-  isRustWasmLoaded,
-  redactSensitiveText,
-  scanJsonlChunk
-} from '../src/rust-wasm-bridge.ts'
+import { redactSensitiveText } from '../src/pure-ts-fast-utils.ts'
 import {
   createTokenDiagnosticsEngine,
   parseAntigravityTranscriptJsonl,
@@ -726,8 +721,7 @@ describe('Incremental File Cursor & Lazy Token Diagnostics', () => {
       const seedRes = await cursor.readAndParse(largePath, 'claude')
       assert.ok(seedRes)
       assert.equal(seedRes.steps.length, lineCount)
-      assert.equal(isRustWasmLoaded(), true, 'needs_you_core.wasm must load natively without JS fallback')
-      assert.equal(seedRes.usedWasmScanner, true, 'initial read must scan via Rust WASM')
+      assert.equal(seedRes.readMode, 'full')
 
       // Benchmark 1: Unchanged O(1) cache hit on >4MB JSONL
       const hitStart = performance.now()
@@ -758,7 +752,6 @@ describe('Incremental File Cursor & Lazy Token Diagnostics', () => {
 
       assert.ok(incRes)
       assert.equal(incRes.readMode, 'incremental')
-      assert.equal(incRes.usedWasmScanner, true, 'incremental append must scan via Rust WASM')
       assert.equal(incRes.bytesRead, appendedByteSize)
       assert.equal(incRes.verificationBytesRead, initialByteSize)
       assert.equal(incRes.totalDiskBytesRead, initialByteSize + appendedByteSize)
@@ -773,19 +766,15 @@ describe('Incremental File Cursor & Lazy Token Diagnostics', () => {
       assert.ok(hitElapsedMs < fullElapsedMs)
 
       console.info(
-        `[BENCH:incremental-cursor] file=${(initialByteSize / (1024 * 1024)).toFixed(2)}MB (${lineCount} lines) | fullRead+JS=${fullElapsedMs.toFixed(2)}ms (${initialByteSize}B) | incrementalAppend+WASM=${incElapsedMs.toFixed(2)}ms (scan=${appendedByteSize}B, verify=${incRes.verificationBytesRead}B, totalDisk=${incRes.totalDiskBytesRead}B) | cacheHit=${hitElapsedMs.toFixed(3)}ms (scan=0B, verify=${hitRes.verificationBytesRead}B) | wasmBytes=${getRustWasmByteLength()}B`
+        `[BENCH:incremental-cursor-pure-ts] file=${(initialByteSize / (1024 * 1024)).toFixed(2)}MB (${lineCount} lines) | fullRead=${fullElapsedMs.toFixed(2)}ms (${initialByteSize}B) | incrementalAppend=${incElapsedMs.toFixed(2)}ms (scan=${appendedByteSize}B, verify=${incRes.verificationBytesRead}B, totalDisk=${incRes.totalDiskBytesRead}B) | cacheHit=${hitElapsedMs.toFixed(3)}ms (scan=0B, verify=${hitRes.verificationBytesRead}B)`
       )
 
-      // Verify real Rust WASM bridge integration end-to-end (scanJsonlChunk + redactSensitiveText)
-      const directScan = scanJsonlChunk(Buffer.from(appendedLine, 'utf8'), 'claude')
-      assert.equal(directScan.engine, 'wasm')
-      assert.equal(directScan.records.length, 1)
-
+      // Verify pure-TS sensitive redactor integration end-to-end (including escaped quotes/spaces & UTF-16 truncation)
       const secretSample =
         'curl -H "Authorization: Bearer ghp_1234567890abcdef1234567890abcdef" --password="mySecret99" AKIA0123456789ABCDEF sk-proj1234567890abcdef user@example.com C:\\Users\\Demo\\secret.env'
-      const redactedByBridge = redactSensitiveText(secretSample, 'C:\\Users\\Demo', 120)
+      const redactedByPureTs = redactSensitiveText(secretSample, 'C:\\Users\\Demo', 120)
       const redactedByDiag = sanitizeToolArgsForPrompt(secretSample, 'C:\\Users\\Demo')
-      assert.equal(redactedByDiag, redactedByBridge)
+      assert.equal(redactedByDiag, redactedByPureTs)
       assert.equal(redactedByDiag.includes('ghp_'), false)
       assert.equal(redactedByDiag.includes('mySecret99'), false)
       assert.equal(redactedByDiag.includes('AKIA0123456789ABCDEF'), false)
@@ -1705,6 +1694,7 @@ describe('Incremental File Cursor & Lazy Token Diagnostics', () => {
       assert.ok(ovHit)
       assert.equal(ovHit.readMode, 'cache-hit')
       assert.equal(ovHit.bytesRead, 0)
+      assert.equal(ovHit.skippedOversizedLines, 1, 'cache-hit must preserve persisted skippedOversizedLines count')
       assert.ok(ovHit.verificationBytesRead > 5000)
       assert.equal(ovHit.totalDiskBytesRead, ovHit.verificationBytesRead)
 
@@ -1716,6 +1706,7 @@ describe('Incremental File Cursor & Lazy Token Diagnostics', () => {
       const ovAppended = await boundedLineCursor.readAndParse(oversizedPath, 'claude')
       assert.ok(ovAppended)
       assert.equal(ovAppended.readMode, 'incremental')
+      assert.equal(ovAppended.skippedOversizedLines, 1, 'incremental append must preserve persisted skippedOversizedLines count')
       assert.deepEqual(
         ovAppended.steps.map((s) => s.uncachedInputTokens),
         [1500, 2500, 3500]

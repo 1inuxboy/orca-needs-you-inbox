@@ -13,7 +13,12 @@ import {
   STORAGE_KEY_CACHED,
   type InboxSnapshot
 } from '../src/protocol.ts'
-import { hashSnapshotFnv1a64, isRustWasmLoaded } from '../src/rust-wasm-bridge.ts'
+import {
+  createFnv1a64State,
+  fnv1a64DigestHex,
+  fnv1a64Update,
+  hashSnapshotFnv1a64
+} from '../src/pure-ts-fast-utils.ts'
 import * as workerModule from '../src/worker.ts'
 
 type RecordedExec = {
@@ -113,8 +118,11 @@ describe('poll-scheduler unit & 70-bot fleet benchmarks', () => {
     workerModule.setWorkerTestDeps(undefined)
   })
 
-  test('64-bit FNV-1a & snapshot digest: matches Rust WASM hashSnapshotFnv1a64 bit-for-bit, ignores volatile lastSyncedAt, and detects every meaningful state transition', () => {
-    assert.equal(isRustWasmLoaded(), true, 'Rust WASM core must load cleanly for snapshot hashing')
+  test('64-bit FNV-1a & snapshot digest: matches standard 64-bit FNV-1a test vectors & chunk-invariant streaming, ignores volatile lastSyncedAt, and detects every meaningful state transition', () => {
+    // Official 64-bit FNV-1a test vectors
+    assert.equal(hashSnapshotFnv1a64(''), 'cbf29ce484222325')
+    assert.equal(hashSnapshotFnv1a64('a'), 'af63dc4c8601ec8c')
+    assert.equal(hashSnapshotFnv1a64('foobar'), '85944171f73967e8')
 
     const vectors = [
       '',
@@ -124,10 +132,21 @@ describe('poll-scheduler unit & 70-bot fleet benchmarks', () => {
       JSON.stringify(makeSampleSnapshot({ pollError: '部分 Bot 轮询失败' }))
     ]
     for (const sample of vectors) {
+      const utf8Bytes = Buffer.from(sample, 'utf8')
       assert.equal(
         fnv1a64Hex(sample),
+        hashSnapshotFnv1a64(utf8Bytes),
+        `Pure-TS SMI fnv1a64Hex must match Uint8Array hashSnapshotFnv1a64 bit-for-bit for: ${sample}`
+      )
+      // Verify chunk-boundary invariance across arbitrary byte splits
+      const splitPoint = Math.floor(utf8Bytes.byteLength / 2)
+      const rolling = createFnv1a64State()
+      fnv1a64Update(rolling, utf8Bytes.subarray(0, splitPoint))
+      fnv1a64Update(rolling, utf8Bytes.subarray(splitPoint))
+      assert.equal(
+        fnv1a64DigestHex(rolling),
         hashSnapshotFnv1a64(sample),
-        `Pure-TS SMI fnv1a64Hex must match Rust WASM hashSnapshotFnv1a64 bit-for-bit for: ${sample}`
+        `Streaming fnv1a64Update must be chunk-boundary invariant for: ${sample}`
       )
     }
 
