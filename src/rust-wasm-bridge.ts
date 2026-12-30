@@ -1120,8 +1120,16 @@ function extractClaudeRecordJs(
     usage.output_tokens_details && typeof usage.output_tokens_details === 'object'
       ? (usage.output_tokens_details as Record<string, unknown>)
       : null
-  const thinkingTokens = outDetails ? toPositiveIntJs(outDetails.thinking_tokens) : 0
-  const visibleOutputTokens = Math.max(0, totalOutputTokens - thinkingTokens)
+  const rawThinking =
+    outDetails && typeof outDetails.thinking_tokens === 'number'
+      ? outDetails.thinking_tokens
+      : null
+  const thinkingTokens =
+    rawThinking !== null && Number.isFinite(rawThinking) && rawThinking >= 0
+      ? Math.floor(rawThinking + 0.5)
+      : null
+  const visibleOutputTokens =
+    thinkingTokens !== null ? Math.max(0, totalOutputTokens - thinkingTokens) : null
   const totalInputTokens = uncachedInputTokens + cacheWriteInputTokens + cacheReadInputTokens
   if (totalInputTokens <= 0 && totalOutputTokens <= 0) {
     return null
@@ -1225,8 +1233,16 @@ function extractCodexRecordJs(
   const cacheWriteInputTokens = toPositiveIntJs(lastUsage.cache_write_input_tokens)
   const uncachedInputTokens = Math.max(0, rawInput - cacheReadInputTokens - cacheWriteInputTokens)
   const totalOutputTokens = toPositiveIntJs(lastUsage.output_tokens)
-  const thinkingTokens = toPositiveIntJs(lastUsage.reasoning_output_tokens)
-  const visibleOutputTokens = Math.max(0, totalOutputTokens - thinkingTokens)
+  const rawReasoning =
+    typeof lastUsage.reasoning_output_tokens === 'number'
+      ? lastUsage.reasoning_output_tokens
+      : null
+  const thinkingTokens =
+    rawReasoning !== null && Number.isFinite(rawReasoning) && rawReasoning >= 0
+      ? Math.floor(rawReasoning + 0.5)
+      : null
+  const visibleOutputTokens =
+    thinkingTokens !== null ? Math.max(0, totalOutputTokens - thinkingTokens) : null
   const totalInputTokens = uncachedInputTokens + cacheWriteInputTokens + cacheReadInputTokens
   if (totalInputTokens <= 0 && totalOutputTokens <= 0) {
     return { record: null, nextLastTotal, nextLatestModel: latestModel }

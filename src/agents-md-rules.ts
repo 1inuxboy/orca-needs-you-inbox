@@ -86,14 +86,24 @@ export function deriveDiagnosticGuardrailRules(
     const nodeTarget = overNodeLabel
       ? `${overNodeLabel}${overNodes.length > 1 ? ` 等 ${overNodes.length} 个` : ' 等'}节点`
       : '执行节点'
+    const baseTokens = topOver?.firstCallBaseTokens ?? b.firstCallBaseTokens
+    const growthTokens = topOver?.windowNetGrowthTokens ?? b.windowNetGrowthTokens
+    const baseGrowthPart =
+      typeof baseTokens === 'number' &&
+      Number.isFinite(baseTokens) &&
+      typeof growthTokens === 'number' &&
+      Number.isFinite(growthTokens) &&
+      (baseTokens > 0 || growthTokens > 0)
+        ? ` · 底座 ${formatCompactTokensForRule(baseTokens)} / 本窗净增 +${formatCompactTokensForRule(growthTokens)}`
+        : ''
     const evidenceTag = overNodeLabel
-      ? `实测证据：${overNodeLabel} 峰值 ${peakStr}（>200k 共 ${overCalls} 次）`
-      : `实测证据：峰值 ${peakStr}（>200k 共 ${overCalls} 次）`
+      ? `实测证据：${overNodeLabel} 峰值 ${peakStr}（>200k 共 ${overCalls} 次${baseGrowthPart}）`
+      : `实测证据：峰值 ${peakStr}（>200k 共 ${overCalls} 次${baseGrowthPart}）`
     rules.push({
       id: 'diag_over_200k_split',
-      title: `硬水位拆棒熔断：${overNodeLabel ? `${overNodeLabel} 峰值 ${peakStr}` : `峰值 ${peakStr}`}（>200k ${overCalls} 次）`,
-      line: `- [防复发] 禁止 ${nodeTarget} 单会话突破 25 步或 100k tokens 硬水位继续跨阶段长跑导致跨入 >200k 区间（本链实测峰值 ${peakStr} · 越界 ${overCalls} 次） → 触达水位或阶段边界必须立即写 <1.5k 交接卡收口拆棒，子任务最终仅回传 <=15 行结构化结论卡。`,
-      reason: `${evidenceTag}，需通过 25 步 / 100k 硬水位拆棒熔断阻断超长上下文重放。`,
+      title: `控制上下文膨胀：${overNodeLabel ? `${overNodeLabel} 峰值 ${peakStr}` : `峰值 ${peakStr}`}（>200k ${overCalls} 次）`,
+      line: `- [防复发] 避免 ${nodeTarget} 持续累积大体积上下文跨入 >200k 区间（本链实测峰值 ${peakStr} · 越界 ${overCalls} 次${baseGrowthPart}） → 优先通过脚本/CLI 参数截断与按需切片控制单次注入，阶段边界主动收口交接并仅回传 <=15 行结构化结论卡。`,
+      reason: `${evidenceTag}，需优先通过脚本/切片控量与阶段收口阻断上下文越界膨胀（不设一刀切 25 步硬红线）。`,
       source: 'diagnostic_alert',
       alertCode: 'over_200k',
       evidenceTag
@@ -162,16 +172,16 @@ export function deriveDiagnosticGuardrailRules(
     const topCall = offendingCallNodes[0]
     if (topCall) {
       const callNode = sanitizeLabelForRule(topCall.nodeLabel, '高频节点')
-      const roleLabel = topCall.isExperiential ? '实测类基线' : '常规基线'
-      const compareStr = `${topCall.peak} 呼 > ${topCall.limit} 呼基线`
+      const roleLabel = topCall.isExperiential ? '实测类参考水位' : '常规参考水位'
+      const compareStr = `${topCall.peak} 呼（参考水位 ~${topCall.limit} 呼）`
       const evidenceTag = `实测证据：${callNode} 单会话 ${compareStr}${
-        offendingCallNodes.length > 1 ? `（共 ${offendingCallNodes.length} 个节点超基线）` : ''
+        offendingCallNodes.length > 1 ? `（共 ${offendingCallNodes.length} 个节点超参考水位）` : ''
       }`
       rules.push({
         id: 'diag_high_calls_batch',
-        title: `收敛 ${callNode} 高频呼叫（${compareStr}）：探查与硬门禁 1-Call 聚合落盘`,
-        line: `- [防复发] 禁止 ${callNode} 等角色将无依赖只读探查与多项机械硬门禁拆成多轮串行调用或向上下文倾倒完整日志（本链实测单会话 ${topCall.peak} 呼 > ${topCall.limit} 呼${roleLabel}） → 首轮探查与提交前硬门禁必须分别合并为 1-Call 聚合命令并将完整日志落盘 /tmp，stdout 仅输出 <=15 行汇总表。`,
-        reason: `${evidenceTag}，需通过 1-Call 聚合只读探查与聚合门禁落盘压缩单会话呼叫轮次。`,
+        title: `收敛 ${callNode} 高频往返（${compareStr}）：探查与硬门禁 1-Call 聚合落盘`,
+        line: `- [防复发] 避免 ${callNode} 等角色将无依赖只读探查与多项机械硬门禁拆成多轮串行调用或向上下文倾倒完整日志（本链实测单会话 ${topCall.peak} 呼 · ${roleLabel} ~${topCall.limit} 呼） → 优先用 1-Call 聚合脚本/并行工具调用合并探查与门禁并将完整日志落盘 /tmp，stdout 仅输出 <=15 行汇总表。`,
+        reason: `${evidenceTag}，优先通过脚本聚合与并行批处理压缩无效串行往返。`,
         source: 'diagnostic_alert',
         alertCode: 'high_calls',
         evidenceTag
@@ -181,12 +191,12 @@ export function deriveDiagnosticGuardrailRules(
         ? sanitizeLabelForRule(b.peakNodeLabel, '执行节点')
         : '执行节点'
       const fallbackCalls = b.peakNodeCalls ?? b.llmCalls ?? 26
-      const evidenceTag = `实测证据：${fallbackNode} 单会话 ${fallbackCalls} 呼超出健康基线`
+      const evidenceTag = `实测证据：${fallbackNode} 单会话 ${fallbackCalls} 呼高于参考水位`
       rules.push({
         id: 'diag_high_calls_batch',
-        title: `收敛 ${fallbackNode} 高频呼叫（实测 ${fallbackCalls} 呼）：探查与硬门禁 1-Call 聚合落盘`,
-        line: `- [防复发] 禁止 ${fallbackNode} 等角色将无依赖只读探查与多项机械硬门禁拆成多轮串行调用或向上下文倾倒完整日志（本链实测单会话 ${fallbackCalls} 呼超出角色基线） → 首轮探查与提交前硬门禁必须分别合并为 1-Call 聚合命令并将完整日志落盘 /tmp，stdout 仅输出 <=15 行汇总表。`,
-        reason: `${evidenceTag}，需合并无依赖探查与门禁命令。`,
+        title: `收敛 ${fallbackNode} 高频往返（实测 ${fallbackCalls} 呼）：探查与硬门禁 1-Call 聚合落盘`,
+        line: `- [防复发] 避免 ${fallbackNode} 等角色将无依赖只读探查与多项机械硬门禁拆成多轮串行调用或向上下文倾倒完整日志（本链实测单会话 ${fallbackCalls} 呼高于参考水位） → 优先用 1-Call 聚合脚本/并行工具调用合并探查与门禁并将完整日志落盘 /tmp，stdout 仅输出 <=15 行汇总表。`,
+        reason: `${evidenceTag}，优先合并无依赖探查与门禁命令。`,
         source: 'diagnostic_alert',
         alertCode: 'high_calls',
         evidenceTag
@@ -194,16 +204,29 @@ export function deriveDiagnosticGuardrailRules(
     }
   }
 
-  // 4) Cache attribution two-way split: >5m TTL cooldown drop vs hot-turn low hit rate / hot prefix break
+  // 4) Cache attribution three-way split:
+  //    - ttl_expired (>5m long pause / Needs you approval / worker wait): normal Orca session binding -> DO NOT generate anti-pattern guardrail!
+  //    - missing_timestamp: insufficient evidence -> DO NOT generate anti-pattern guardrail!
+  //    - hot_prefix_break (<=5m short-interval abnormal drop): generate guardrail focused on locking static prefix / diagnosing route drift
   const allBps = detail.cacheBreakpoints ?? []
   const ttlBreakpoints = allBps.filter(
     (bp) =>
       bp.category === 'ttl_expired' ||
-      (bp.pauseSeconds !== null && bp.pauseSeconds >= 300) ||
-      (typeof bp.deltaMs === 'number' && bp.deltaMs >= 300_000)
+      (bp.pauseSeconds !== null && bp.pauseSeconds > 300) ||
+      (typeof bp.deltaMs === 'number' && bp.deltaMs > 300_000)
+  )
+  const missingTsBreakpoints = allBps.filter(
+    (bp) =>
+      bp.category === 'missing_timestamp' ||
+      (bp.category === undefined && bp.pauseSeconds === null && bp.deltaMs == null)
   )
   const hotBreakpoints = allBps.filter(
-    (bp) => bp.category === 'hot_prefix_break' || (!ttlBreakpoints.includes(bp) && bp.category !== 'ttl_expired')
+    (bp) =>
+      bp.category === 'hot_prefix_break' ||
+      (!ttlBreakpoints.includes(bp) &&
+        !missingTsBreakpoints.includes(bp) &&
+        bp.category !== 'ttl_expired' &&
+        bp.category !== 'missing_timestamp')
   )
   const rawTtlCount =
     (b as { ttlBreakCount?: number }).ttlBreakCount ?? b.ttlCacheDropCount
@@ -221,52 +244,24 @@ export function deriveDiagnosticGuardrailRules(
   const hotRate =
     typeof rawHotRate === 'number' && Number.isFinite(rawHotRate) ? Math.round(rawHotRate) : null
 
-  if (ttlCount > 0) {
-    const coldReplaySum = ttlBreakpoints.reduce(
-      (acc, bp) => acc + (bp.coldInputTokens > 0 ? bp.coldInputTokens : 0),
-      0
-    )
-    const ttlNode = ttlBreakpoints[0]?.nodeLabel
-      ? sanitizeLabelForRule(ttlBreakpoints[0].nodeLabel, '')
-      : ''
-    const coldStr =
-      coldReplaySum > 0 ? ` · 冷重放 +${formatCompactTokensForRule(coldReplaySum)}` : ''
-    const evidenceTag = `实测证据：>5m 冷却断层 ${ttlCount} 次${
-      coldReplaySum > 0
-        ? `（冷重放 +${formatCompactTokensForRule(coldReplaySum)}${ttlNode ? ` · ${ttlNode}` : ''}）`
-        : ttlNode
-          ? `（${ttlNode}）`
-          : ''
-    }`
-    rules.push({
-      id: 'diag_cache_ttl_cooldown',
-      title: `防 >5m 冷却断层冷重放（实测 ${ttlCount} 次${coldStr}）：主会话瘦身与跨等待期拆棒`,
-      line: `- [防复发] 禁止${ttlNode ? ` ${ttlNode} 等` : ''}长上下文会话携带臃肿历史跨 >5m 外部等待期（审批/CI/子任务）原会话续跑引发 Prompt Cache TTL 冷却断层冷重放（本链实测断层 ${ttlCount} 次${coldStr}） → 跨等待期前必须先沉淀精简交接摘要瘦身主会话或拆棒启新会话承接。`,
-      reason: `${evidenceTag}，需在跨 >5m 等待期前瘦身主会话或拆棒阻断历史前缀全量冷重放。`,
-      source: 'diagnostic_alert',
-      alertCode: 'low_cache',
-      evidenceTag
-    })
-  }
-
   const isHotCacheAnomaly =
     hotCount > 0 ||
     (hotRate !== null && hotRate < 70 && (alerts.has('low_cache') || hotRate < 50)) ||
-    (alerts.has('low_cache') && ttlCount === 0)
+    (alerts.has('low_cache') && ttlCount === 0 && missingTsBreakpoints.length === 0)
 
   if (isHotCacheAnomaly) {
     const hotBp = hotBreakpoints[0]
     const hotNode = hotBp?.nodeLabel ? sanitizeLabelForRule(hotBp.nodeLabel, '') : ''
-    const ratePhrase = hotRate !== null ? `热命中率 ${hotRate}%` : '热轮次前缀击穿'
-    const breakPhrase = hotCount > 0 ? ` · 热前缀击穿 ${hotCount} 次` : ''
+    const ratePhrase = hotRate !== null ? `热命中率 ${hotRate}%` : '短间隔异常掉率'
+    const breakPhrase = hotCount > 0 ? ` · 短间隔掉率 ${hotCount} 次` : ''
     const evidenceTag = `实测证据：${ratePhrase}${breakPhrase}${
       hotNode ? `（${hotNode}${hotBp?.stepLabel ? ` ${hotBp.stepLabel}` : ''}）` : ''
     }`
     rules.push({
       id: 'diag_cache_hot_prefix',
-      title: `锁定热轮次缓存前缀（实测 ${ratePhrase}）：禁止中途动态切工具或改系统前缀`,
-      line: `- [防复发] 禁止在${hotNode ? ` ${hotNode} 等` : ''}热执行轮次中途动态切换工具集/MCP 或注入浮动时间戳改写系统前缀击穿 Prompt Cache（本链实测${ratePhrase}${breakPhrase}） → 必须全程锁定静态系统提示词与工具前缀，保持连续热轮次高缓存复用。`,
-      reason: `${evidenceTag}，需锁定静态前缀并杜绝热轮次中途动态增删工具或改写系统提示词。`,
+      title: `排查短间隔缓存掉率（实测 ${ratePhrase}）：锁定静态前缀并核查路由漂移`,
+      line: `- [防复发] 避免在${hotNode ? ` ${hotNode} 等` : ''}短间隔热执行期中途动态切换工具集/MCP 或注入浮动时间戳改写系统前缀（本链实测${ratePhrase}${breakPhrase}，需排除后端缓存路由漂移） → 优先通过脚本/静态配置锁定系统提示词与工具前缀，保持连续热轮次高缓存复用。`,
+      reason: `${evidenceTag}，需先区分静态前缀变动与后端缓存路由漂移，再通过静态配置锁定前缀。`,
       source: 'diagnostic_alert',
       alertCode: 'low_cache',
       evidenceTag
@@ -327,15 +322,15 @@ function extractSemanticConcepts(rawLine: string): Set<string> {
 
   if (
     /(?:25\s*步|100k|>200k)/.test(text) &&
-    /(?:拆棒|交接卡)/.test(text) &&
+    /(?:拆棒|交接卡|收口交接|结论卡)/.test(text) &&
     !concepts.has('concept:cache_ttl_cooldown')
   ) {
     concepts.add('concept:context_budget_relay_split')
   }
 
   if (
-    /(?:锁定静态|动态切换工具|动态增删|热执行轮次|热命中率)/.test(text) &&
-    /(?:prompt\s*cache|前缀)/.test(text)
+    /(?:锁定静态|锁定系统提示词|动态切换工具|动态增删|热执行轮次|热命中率|短间隔|路由漂移)/.test(text) &&
+    /(?:prompt\s*cache|前缀|缓存)/.test(text)
   ) {
     concepts.add('concept:cache_hot_prefix_lock')
   } else if (

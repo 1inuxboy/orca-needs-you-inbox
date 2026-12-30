@@ -460,7 +460,7 @@ describe('ORCA-27 / REQ-29 AGENTS.md dynamic rule extraction, deduplication & sa
   })
 
   test('REQ-28 AC-03: dynamically synthesizes pipeline-specific rules & evidenceTags across 5 attribution dimensions and returns [] on healthy 0-alert pipelines', () => {
-    // 1) Cache Split A: >5m TTL cooldown drop -> main-session slimming / cross-wait relay split rule
+    // 1) Cache Split A: >5m TTL cooldown drop (normal Needs you approval / worker wait) -> MUST NOT generate anti-pattern guardrail!
     const ttlRules = deriveDiagnosticGuardrailRules({
       badge: {
         pipelineKey: 'task:PROJ-81',
@@ -475,6 +475,7 @@ describe('ORCA-27 / REQ-29 AGENTS.md dynamic rule extraction, deduplication & sa
         isEstimated: false,
         alerts: [],
         ttlCacheDropCount: 2,
+        expectedWaitCacheDropCount: 2,
         hotCacheBreakCount: 0
       },
       spikes: [],
@@ -486,22 +487,53 @@ describe('ORCA-27 / REQ-29 AGENTS.md dynamic rule extraction, deduplication & sa
           currHitRatePct: 10,
           coldInputTokens: 76_400,
           pauseSeconds: 780,
-          reason: '等待子任务 13m 超过 5m TTL',
+          reason: '长停顿自然冷却（正常机制豁免）：停顿 13m0s 跨 Needs you 审批/子任务等待窗口',
           category: 'ttl_expired',
-          deltaMs: 780_000
+          deltaMs: 780_000,
+          isExpectedWaitExempt: true
         }
       ],
       nodeCallsBreakdown: [{ nodeLabel: 'coord-bot', llmCalls: 8, peakSessionCalls: 8, baselineLimit: 25, tone: 'healthy' }],
       nodeModels: []
     })
-    assert.equal(ttlRules.length, 1)
-    assert.equal(ttlRules[0].id, 'diag_cache_ttl_cooldown')
-    assert.equal(ttlRules[0].alertCode, 'low_cache')
-    assert.match(ttlRules[0].line, /coord-bot/)
-    assert.match(ttlRules[0].line, /2\s*次/)
-    assert.match(ttlRules[0].line, /76\.4k/)
-    assert.match(ttlRules[0].line, /瘦身|拆棒/)
-    assert.ok(ttlRules[0].evidenceTag && ttlRules[0].evidenceTag.includes('76.4k'))
+    assert.deepEqual(ttlRules, [], '>5m TTL cooldown / approval wait must NOT generate cross-wait split guardrail')
+
+    // 1b) Missing-timestamp cache drop -> insufficient evidence, MUST NOT generate hot-prefix guardrail
+    const missingTsRules = deriveDiagnosticGuardrailRules({
+      badge: {
+        pipelineKey: 'task:PROJ-81B',
+        tone: 'healthy',
+        llmCalls: 8,
+        totalInputTokens: 180_000,
+        totalOutputTokens: 6_000,
+        peakContextTokens: 82_000,
+        over200kCalls: 0,
+        cacheHitRate: 86,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: [],
+        ttlCacheDropCount: 0,
+        hotCacheBreakCount: 0,
+        missingTimestampCacheBreakCount: 1
+      },
+      spikes: [],
+      cacheBreakpoints: [
+        {
+          nodeLabel: 'coord-bot',
+          stepLabel: '第 4 呼',
+          prevHitRatePct: 90,
+          currHitRatePct: 10,
+          coldInputTokens: 45_000,
+          pauseSeconds: null,
+          reason: '时间戳缺失：步骤缺少时间戳',
+          category: 'missing_timestamp',
+          deltaMs: null
+        }
+      ],
+      nodeCallsBreakdown: [{ nodeLabel: 'coord-bot', llmCalls: 8, peakSessionCalls: 8, baselineLimit: 25, tone: 'healthy' }],
+      nodeModels: []
+    })
+    assert.deepEqual(missingTsRules, [], 'missing_timestamp cache drop must NOT generate anti-pattern guardrail')
 
     // 2) Cache Split B: low hot-turn cache hit rate -> lock static prefix / forbid mid-run dynamic tool switch
     const hotRules = deriveDiagnosticGuardrailRules({
@@ -539,12 +571,10 @@ describe('ORCA-27 / REQ-29 AGENTS.md dynamic rule extraction, deduplication & sa
     })
     assert.equal(hotRules.length, 1)
     assert.equal(hotRules[0].id, 'diag_cache_hot_prefix')
-    assert.notEqual(hotRules[0].line, ttlRules[0].line)
     assert.match(hotRules[0].line, /34%/)
     assert.match(hotRules[0].line, /静态|工具/)
+    assert.match(hotRules[0].line, /路由漂移/)
     assert.ok(hotRules[0].evidenceTag && hotRules[0].evidenceTag.includes('34%'))
-    // Must not falsely collide with TTL cooldown rule when both happen on one pipeline
-    assert.equal(isGuardrailEquivalent(ttlRules[0].line, hotRules[0].line), false)
 
     // 3) Spike + High Calls + >200k Node specific synthesis
     const multiRules = deriveDiagnosticGuardrailRules({
@@ -605,8 +635,9 @@ describe('ORCA-27 / REQ-29 AGENTS.md dynamic rule extraction, deduplication & sa
     assert.match(spikeRule.line, /jq/)
     assert.ok(spikeRule.evidenceTag?.includes('+38.4k'))
     assert.match(callRule.line, /dev-bot/)
-    assert.match(callRule.line, /34\s*呼\s*>\s*25\s*呼/)
-    assert.ok(callRule.evidenceTag?.includes('34 呼 > 25 呼'))
+    assert.match(callRule.line, /34\s*呼/)
+    assert.match(callRule.line, /~25\s*呼/)
+    assert.ok(callRule.evidenceTag?.includes('34 呼'))
 
     // 4) Healthy pipeline (0 alerts, 0 breaks, 0 spikes, within baseline) -> returns []
     const healthyRules = deriveDiagnosticGuardrailRules({
@@ -665,11 +696,12 @@ describe('ORCA-27 / REQ-29 AGENTS.md dynamic rule extraction, deduplication & sa
       ],
       nodeModels: []
     })
-    assert.equal(anotherPipelineRules.length, 5)
+    assert.equal(anotherPipelineRules.length, 4, 'TTL cooldown must not add a 5th cross-wait split rule')
+    assert.equal(anotherPipelineRules.some((r) => r.id === 'diag_cache_ttl_cooldown'), false)
+    assert.equal(anotherPipelineRules.some((r) => /25 步|100k tokens 硬水位/.test(r.line)), false, 'must never push 25-step or 100k hard-redline rules')
     assert.equal(isGuardrailEquivalent(overRule.line, anotherPipelineRules.find((r) => r.id === 'diag_over_200k_split')!.line), true)
     assert.equal(isGuardrailEquivalent(spikeRule.line, anotherPipelineRules.find((r) => r.id === 'diag_context_spike_slice')!.line), true)
     assert.equal(isGuardrailEquivalent(callRule.line, anotherPipelineRules.find((r) => r.id === 'diag_high_calls_batch')!.line), true)
-    assert.equal(isGuardrailEquivalent(ttlRules[0].line, anotherPipelineRules.find((r) => r.id === 'diag_cache_ttl_cooldown')!.line), true)
     assert.equal(isGuardrailEquivalent(hotRules[0].line, anotherPipelineRules.find((r) => r.id === 'diag_cache_hot_prefix')!.line), true)
   })
 })

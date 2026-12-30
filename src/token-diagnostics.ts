@@ -45,6 +45,7 @@ import {
   type TokenCacheBreakCategory,
   type TokenCacheBreakpoint,
   type TokenContextSpike,
+  type TokenContextSpikeCandidateTool,
   type TokenHealthTone,
   type TokenNodeModelSummary,
   type TokenNodeOver200kSummary,
@@ -65,7 +66,8 @@ const REGULAR_NODE_CALLS_HEALTHY_MAX = 25
 const REGULAR_NODE_CALLS_WARNING_MAX = 40
 const EXPERIENTIAL_NODE_CALLS_HEALTHY_MAX = 40
 const EXPERIENTIAL_NODE_CALLS_WARNING_MAX = 60
-const BILL_FINGERPRINT_SCHEMA = 'v4'
+const CALL_NET_COLD_INPUT_SOFT_THRESHOLD = 40_000
+const BILL_FINGERPRINT_SCHEMA = 'v5'
 const AGY_MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
 
 function isSafePathSegmentId(id: string): boolean {
@@ -105,7 +107,8 @@ export function isExperientialNodeLabel(nodeLabel: string): boolean {
 
 export function evaluateNodeCallSeverity(
   nodeLabel: string,
-  llmCalls: number
+  llmCalls: number,
+  netUncachedInputTokens?: number | null
 ): {
   isExperiential: boolean
   healthyMax: number
@@ -120,10 +123,22 @@ export function evaluateNodeCallSeverity(
   const warningMax = isExperiential
     ? EXPERIENTIAL_NODE_CALLS_WARNING_MAX
     : REGULAR_NODE_CALLS_WARNING_MAX
+  const hasNetCold =
+    typeof netUncachedInputTokens === 'number' &&
+    Number.isFinite(netUncachedInputTokens) &&
+    netUncachedInputTokens >= 0
   if (llmCalls > warningMax) {
+    // Even above reference high watermark, low net cold input (<40k) softens to advisory warning instead of hard danger
+    if (hasNetCold && netUncachedInputTokens < CALL_NET_COLD_INPUT_SOFT_THRESHOLD) {
+      return { isExperiential, healthyMax, warningMax, tone: 'warning', severity: 1 }
+    }
     return { isExperiential, healthyMax, warningMax, tone: 'danger', severity: 2 }
   }
   if (llmCalls > healthyMax) {
+    // Soft reference watermark: if net uncached input is modest (<40k), high cache reuse light turns stay healthy
+    if (hasNetCold && netUncachedInputTokens < CALL_NET_COLD_INPUT_SOFT_THRESHOLD) {
+      return { isExperiential, healthyMax, warningMax, tone: 'healthy', severity: 0 }
+    }
     return { isExperiential, healthyMax, warningMax, tone: 'warning', severity: 1 }
   }
   return { isExperiential, healthyMax, warningMax, tone: 'healthy', severity: 0 }
@@ -144,13 +159,19 @@ export function buildTokenBadgeSignature(
     badge.totalInputTokens,
     badge.totalOutputTokens,
     badge.totalCacheReadTokens ?? 'na',
+    badge.netUncachedInputTokens ?? 'na',
+    badge.firstCallBaseTokens ?? 'na',
+    badge.windowNetGrowthTokens ?? 'na',
+    badge.hasMultiItemWindowOverlap ? '1' : '0',
     badge.peakContextTokens,
     badge.over200kCalls,
     badge.cacheHitRate ?? 'na',
     badge.overallCacheHitRate ?? 'na',
     badge.warmLlmCalls ?? 'na',
     badge.ttlCacheDropCount ?? 0,
+    badge.expectedWaitCacheDropCount ?? 0,
     badge.hotCacheBreakCount ?? 0,
+    badge.missingTimestampCacheBreakCount ?? 0,
     badge.spikeCount,
     badge.isEstimated ? '1' : '0',
     (badge.alerts ?? []).join(','),
@@ -191,6 +212,14 @@ export type TokenSummaryCacheEntry = {
   totalInputTokens: number
   totalOutputTokens: number
   totalCacheReadTokens: number
+  totalUncachedInputTokens?: number
+  totalCacheWriteInputTokens?: number
+  netUncachedInputTokens?: number
+  firstCallContextTokens?: number
+  windowNetGrowthTokens?: number
+  isHomeChatSliced?: boolean
+  hasMultiItemWindowOverlap?: boolean
+  overlappingItemLabels?: string[]
   warmLlmCalls?: number
   warmInputTokens?: number
   warmCacheReadTokens?: number
@@ -198,7 +227,9 @@ export type TokenSummaryCacheEntry = {
   nonTtlWarmInputTokens?: number
   nonTtlWarmCacheReadTokens?: number
   ttlCacheDropCount?: number
+  expectedWaitCacheDropCount?: number
   hotCacheBreakCount?: number
+  missingTimestampCacheBreakCount?: number
   thinkingTokens: number | null
   peakContextTokens: number
   over200kCalls: number
@@ -261,6 +292,9 @@ type SessionCandidate = {
   nodeLabel: string
   isHomeChat: boolean
   timeWindows: TimeWindow[]
+  hasExpectedWaitContext?: boolean
+  hasMultiItemWindowOverlap?: boolean
+  overlappingItemLabels?: string[]
   affiliation?: CandidateNodeAffiliation
   allAffiliations?: CandidateNodeAffiliation[]
 }
@@ -1024,8 +1058,16 @@ export function parseClaudeJsonlContent(content: string): {
       usage.output_tokens_details && typeof usage.output_tokens_details === 'object'
         ? (usage.output_tokens_details as Record<string, unknown>)
         : null
-    const thinkingTokens = outDetails ? toPositiveInt(outDetails.thinking_tokens) : 0
-    const visibleOutputTokens = Math.max(0, totalOutputTokens - thinkingTokens)
+    const rawThinking =
+      outDetails && typeof outDetails.thinking_tokens === 'number'
+        ? outDetails.thinking_tokens
+        : null
+    const thinkingTokens =
+      rawThinking !== null && Number.isFinite(rawThinking) && rawThinking >= 0
+        ? Math.round(rawThinking)
+        : null
+    const visibleOutputTokens =
+      thinkingTokens !== null ? Math.max(0, totalOutputTokens - thinkingTokens) : null
     const totalInputTokens =
       uncachedInputTokens + cacheWriteInputTokens + cacheReadInputTokens
 
@@ -1145,8 +1187,16 @@ export function parseCodexJsonlContent(content: string): {
     const cacheWriteInputTokens = toPositiveInt(lastUsage.cache_write_input_tokens)
     const uncachedInputTokens = Math.max(0, rawInput - cacheReadInputTokens - cacheWriteInputTokens)
     const totalOutputTokens = toPositiveInt(lastUsage.output_tokens)
-    const thinkingTokens = toPositiveInt(lastUsage.reasoning_output_tokens)
-    const visibleOutputTokens = Math.max(0, totalOutputTokens - thinkingTokens)
+    const rawReasoning =
+      typeof lastUsage.reasoning_output_tokens === 'number'
+        ? lastUsage.reasoning_output_tokens
+        : null
+    const thinkingTokens =
+      rawReasoning !== null && Number.isFinite(rawReasoning) && rawReasoning >= 0
+        ? Math.round(rawReasoning)
+        : null
+    const visibleOutputTokens =
+      thinkingTokens !== null ? Math.max(0, totalOutputTokens - thinkingTokens) : null
     const totalInputTokens =
       uncachedInputTokens + cacheWriteInputTokens + cacheReadInputTokens
 
@@ -1412,11 +1462,23 @@ function filterStepsByTimeWindows(
 function computeStepSpikesMeta(steps: readonly TokenStep[]): {
   spikeCount: number
   maxSpikeDelta: number
-  stepSpikeDeltas: Array<{ idx: number; delta: number; timestampMs: number | null }>
+  stepSpikeDeltas: Array<{
+    idx: number
+    delta: number
+    timestampMs: number | null
+    prevTimestampMs: number | null
+    currTotalInputTokens: number
+  }>
 } {
   let spikeCount = 0
   let maxSpikeDelta = 0
-  const stepSpikeDeltas: Array<{ idx: number; delta: number; timestampMs: number | null }> = []
+  const stepSpikeDeltas: Array<{
+    idx: number
+    delta: number
+    timestampMs: number | null
+    prevTimestampMs: number | null
+    currTotalInputTokens: number
+  }> = []
 
   for (let i = 1; i < steps.length; i++) {
     const prev = steps[i - 1]
@@ -1430,7 +1492,13 @@ function computeStepSpikesMeta(steps: readonly TokenStep[]): {
       if (delta > maxSpikeDelta) {
         maxSpikeDelta = delta
       }
-      stepSpikeDeltas.push({ idx: i, delta, timestampMs: curr.timestampMs })
+      stepSpikeDeltas.push({
+        idx: i,
+        delta,
+        timestampMs: curr.timestampMs,
+        prevTimestampMs: prev.timestampMs,
+        currTotalInputTokens: curr.totalInputTokens
+      })
     }
   }
   return { spikeCount, maxSpikeDelta, stepSpikeDeltas }
@@ -1438,7 +1506,8 @@ function computeStepSpikesMeta(steps: readonly TokenStep[]): {
 
 function analyzeSessionWarmCacheAndBreakpoints(
   steps: readonly TokenStep[],
-  nodeLabel: string
+  nodeLabel: string,
+  options?: { hasExpectedWaitContext?: boolean }
 ): {
   warmLlmCalls: number
   warmInputTokens: number
@@ -1447,7 +1516,9 @@ function analyzeSessionWarmCacheAndBreakpoints(
   nonTtlWarmInputTokens: number
   nonTtlWarmCacheReadTokens: number
   ttlCacheDropCount: number
+  expectedWaitCacheDropCount: number
   hotCacheBreakCount: number
+  missingTimestampCacheBreakCount: number
   breakpoints: TokenCacheBreakpoint[]
 } {
   let warmLlmCalls = 0
@@ -1457,8 +1528,11 @@ function analyzeSessionWarmCacheAndBreakpoints(
   let nonTtlWarmInputTokens = 0
   let nonTtlWarmCacheReadTokens = 0
   let ttlCacheDropCount = 0
+  let expectedWaitCacheDropCount = 0
   let hotCacheBreakCount = 0
+  let missingTimestampCacheBreakCount = 0
   const breakpoints: TokenCacheBreakpoint[] = []
+  const hasExpectedWaitContext = Boolean(options?.hasExpectedWaitContext)
 
   // Exclude step 0 (the session's initial cold-start LLM call); evaluate warm turns i >= 1
   for (let i = 1; i < steps.length; i++) {
@@ -1476,8 +1550,9 @@ function analyzeSessionWarmCacheAndBreakpoints(
         ? curr.timestampMs - prev.timestampMs
         : null
     const isOverTtl = deltaMs !== null && deltaMs > CACHE_TTL_EXPIRY_MS
+    const isMissingTimestamp = deltaMs === null
 
-    if (!isOverTtl) {
+    if (!isOverTtl && !isMissingTimestamp) {
       nonTtlWarmCalls++
       nonTtlWarmInputTokens += curr.totalInputTokens
       nonTtlWarmCacheReadTokens += curr.cacheReadInputTokens
@@ -1515,22 +1590,31 @@ function analyzeSessionWarmCacheAndBreakpoints(
     }
 
     const pauseSeconds = deltaMs !== null ? Math.round(deltaMs / 1000) : null
+    const coldInputLabel = formatCompactTokens(curr.uncachedInputTokens)
     let category: TokenCacheBreakCategory
     let reason: string
-    if (isOverTtl) {
+    let isExpectedWaitExempt = false
+    if (isMissingTimestamp) {
+      missingTimestampCacheBreakCount++
+      category = 'missing_timestamp'
+      reason = `时间戳缺失：步骤缺少时间戳，无法区分长停顿自然冷却与短间隔掉率（当轮未命中冷输入 +${coldInputLabel}）`
+    } else if (isOverTtl) {
       ttlCacheDropCount++
       category = 'ttl_expired'
       const totalSec = pauseSeconds ?? 301
       const mins = Math.floor(totalSec / 60)
       const secs = totalSec % 60
-      reason = `TTL 自然过期：停顿 ${mins}m${secs}s 超出 5 分钟缓存存活窗口`
+      if (hasExpectedWaitContext) {
+        expectedWaitCacheDropCount++
+        isExpectedWaitExempt = true
+        reason = `长停顿自然冷却（正常机制豁免）：停顿 ${mins}m${secs}s 跨 Needs you 审批/子任务等待窗口，属 Orca 正常会话绑定机制（当轮未命中冷输入 +${coldInputLabel}）`
+      } else {
+        reason = `长停顿自然冷却：停顿 ${mins}m${secs}s 超出 5 分钟缓存存活窗口（跨审批/子任务等待属正常机制，当轮未命中冷输入 +${coldInputLabel}）`
+      }
     } else {
       hotCacheBreakCount++
       category = 'hot_prefix_break'
-      reason =
-        pauseSeconds !== null
-          ? `热执行前缀击穿：间隔 ${pauseSeconds}s (<=5m) 内缓存骤降，疑似动态上下文前缀或工具集切换`
-          : '热执行前缀击穿：上下文前缀变化或工具集切换触发缓存重建'
+      reason = `短间隔异常掉率：间隔 ${pauseSeconds}s (<=5m) 内缓存骤降，疑似前缀变化或后端缓存路由漂移（当轮未命中冷输入 +${coldInputLabel}）`
     }
 
     breakpoints.push({
@@ -1542,6 +1626,7 @@ function analyzeSessionWarmCacheAndBreakpoints(
       pauseSeconds,
       category,
       deltaMs,
+      ...(isExpectedWaitExempt ? { isExpectedWaitExempt: true } : {}),
       reason
     })
   }
@@ -1554,16 +1639,19 @@ function analyzeSessionWarmCacheAndBreakpoints(
     nonTtlWarmInputTokens,
     nonTtlWarmCacheReadTokens,
     ttlCacheDropCount,
+    expectedWaitCacheDropCount,
     hotCacheBreakCount,
+    missingTimestampCacheBreakCount,
     breakpoints
   }
 }
 
 function computeSessionCacheBreakpoints(
   steps: readonly TokenStep[],
-  nodeLabel: string
+  nodeLabel: string,
+  options?: { hasExpectedWaitContext?: boolean }
 ): TokenCacheBreakpoint[] {
-  return analyzeSessionWarmCacheAndBreakpoints(steps, nodeLabel).breakpoints
+  return analyzeSessionWarmCacheAndBreakpoints(steps, nodeLabel, options).breakpoints
 }
 
 function resolveModelName(
@@ -1595,6 +1683,17 @@ function computeTierHint(
     return '低呼叫简单动作使用了重型模型，若属于确定性分诊/扫描可考虑轻量模型'
   }
   return null
+}
+
+function formatCompactBytes(bytes: number): string {
+  const safe = Number.isFinite(bytes) ? Math.max(0, bytes) : 0
+  if (safe >= 1024 * 1024) {
+    return `${(safe / (1024 * 1024)).toFixed(2)}MB`
+  }
+  if (safe >= 1024) {
+    return `${(safe / 1024).toFixed(1)}KB`
+  }
+  return `${Math.round(safe)}B`
 }
 
 function formatCompactTokens(n: number): string {
@@ -1835,6 +1934,11 @@ function aggregateBadgeFromSummaries(
   let totalInputTokens = 0
   let totalOutputTokens = 0
   let totalCacheReadTokens = 0
+  let netUncachedInputTokens = 0
+  let firstCallBaseTokens = 0
+  let windowNetGrowthTokens = 0
+  let hasMultiItemWindowOverlap = false
+  const overlappingItemLabelsSet = new Set<string>()
   let warmLlmCalls = 0
   let warmInputTokens = 0
   let warmCacheReadTokens = 0
@@ -1842,7 +1946,9 @@ function aggregateBadgeFromSummaries(
   let nonTtlWarmInputTokens = 0
   let nonTtlWarmCacheReadTokens = 0
   let ttlCacheDropCount = 0
+  let expectedWaitCacheDropCount = 0
   let hotCacheBreakCount = 0
+  let missingTimestampCacheBreakCount = 0
 
   let peakContextTokens = 0
   let over200kCalls = 0
@@ -1918,7 +2024,11 @@ function aggregateBadgeFromSummaries(
       }
     }
     llmCalls += s.llmCalls
-    const callEval = evaluateNodeCallSeverity(nodeLabel, s.llmCalls)
+    const sessionNetUncached =
+      typeof s.netUncachedInputTokens === 'number' && Number.isFinite(s.netUncachedInputTokens)
+        ? s.netUncachedInputTokens
+        : Math.max(0, s.totalInputTokens - s.totalCacheReadTokens)
+    const callEval = evaluateNodeCallSeverity(nodeLabel, s.llmCalls, sessionNetUncached)
     if (callEval.severity > maxCallSeverity) {
       maxCallSeverity = callEval.severity
       callAlertTone = callEval.tone
@@ -1935,6 +2045,7 @@ function aggregateBadgeFromSummaries(
     totalInputTokens += s.totalInputTokens
     totalOutputTokens += s.totalOutputTokens
     totalCacheReadTokens += s.totalCacheReadTokens
+    netUncachedInputTokens += sessionNetUncached
     warmLlmCalls += s.warmLlmCalls ?? 0
     warmInputTokens += s.warmInputTokens ?? 0
     warmCacheReadTokens += s.warmCacheReadTokens ?? 0
@@ -1942,10 +2053,34 @@ function aggregateBadgeFromSummaries(
     nonTtlWarmInputTokens += s.nonTtlWarmInputTokens ?? 0
     nonTtlWarmCacheReadTokens += s.nonTtlWarmCacheReadTokens ?? 0
     ttlCacheDropCount += s.ttlCacheDropCount ?? 0
+    expectedWaitCacheDropCount += s.expectedWaitCacheDropCount ?? 0
     hotCacheBreakCount += s.hotCacheBreakCount ?? 0
+    missingTimestampCacheBreakCount += s.missingTimestampCacheBreakCount ?? 0
 
+    const sFirstCallBase =
+      typeof s.firstCallContextTokens === 'number' && Number.isFinite(s.firstCallContextTokens)
+        ? s.firstCallContextTokens
+        : 0
+    const sNetGrowth =
+      typeof s.windowNetGrowthTokens === 'number' && Number.isFinite(s.windowNetGrowthTokens)
+        ? s.windowNetGrowthTokens
+        : Math.max(0, s.peakContextTokens - sFirstCallBase)
     if (s.peakContextTokens > peakContextTokens) {
       peakContextTokens = s.peakContextTokens
+      firstCallBaseTokens = sFirstCallBase
+      windowNetGrowthTokens = sNetGrowth
+    } else if (
+      s.peakContextTokens === peakContextTokens &&
+      sNetGrowth > windowNetGrowthTokens
+    ) {
+      firstCallBaseTokens = sFirstCallBase
+      windowNetGrowthTokens = sNetGrowth
+    }
+    if (s.hasMultiItemWindowOverlap) {
+      hasMultiItemWindowOverlap = true
+      for (const lbl of s.overlappingItemLabels ?? []) {
+        overlappingItemLabelsSet.add(lbl)
+      }
     }
     over200kCalls += s.over200kCalls
     spikeCount += s.spikeCount
@@ -2046,13 +2181,24 @@ function aggregateBadgeFromSummaries(
     totalInputTokens,
     totalOutputTokens,
     totalCacheReadTokens: resolvedTotalCacheReadTokens,
+    netUncachedInputTokens,
+    firstCallBaseTokens,
+    windowNetGrowthTokens,
+    ...(hasMultiItemWindowOverlap
+      ? {
+          hasMultiItemWindowOverlap: true,
+          overlappingItemLabels: Array.from(overlappingItemLabelsSet).slice(0, 5)
+        }
+      : {}),
     peakContextTokens,
     over200kCalls,
     cacheHitRate,
     overallCacheHitRate,
     warmLlmCalls,
     ttlCacheDropCount,
+    expectedWaitCacheDropCount,
     hotCacheBreakCount,
+    missingTimestampCacheBreakCount,
     spikeCount,
     isEstimated,
     alerts,
@@ -2381,19 +2527,36 @@ export function createTokenDiagnosticsEngine(deps: {
       nodeLabel: string
       hasNonHomeRef: boolean
       timeWindows: TimeWindow[]
+      hasExpectedWaitContext: boolean
+      hasMultiItemWindowOverlap: boolean
+      overlappingItemLabels: Set<string>
       affiliation?: CandidateNodeAffiliation
       allAffiliations: CandidateNodeAffiliation[]
     }
     const bySessionId = new Map<string, CandidateAccum>()
     const worktreeSelectorSet = new Set<string>(target.worktreeSelectors ?? [])
     const localPathSet = new Set<string>()
+    const chainHasWaitSignals =
+      (target.workerPods?.length ?? 0) > 0 ||
+      (target.relayChain ?? []).some(
+        (n) =>
+          n.itemStatus === 'needs_you' ||
+          n.itemStatus === 'waiting' ||
+          n.visualState === 'waiting_owner' ||
+          n.visualState === 'waiting'
+      )
 
     const addCandidate = (
       rawSessionId: string | null | undefined,
       nodeLabel: string,
       isHome: boolean,
       window: TimeWindow | null,
-      affiliation?: CandidateNodeAffiliation
+      affiliation?: CandidateNodeAffiliation,
+      extraMeta?: {
+        hasExpectedWaitContext?: boolean
+        hasMultiItemWindowOverlap?: boolean
+        overlappingItemLabels?: readonly string[]
+      }
     ): void => {
       const sessionId = stripSessionPrefix(rawSessionId)
       if (!sessionId) {
@@ -2406,6 +2569,9 @@ export function createTokenDiagnosticsEngine(deps: {
           nodeLabel,
           hasNonHomeRef: !isHome,
           timeWindows: window ? [window] : [],
+          hasExpectedWaitContext: Boolean(extraMeta?.hasExpectedWaitContext),
+          hasMultiItemWindowOverlap: Boolean(extraMeta?.hasMultiItemWindowOverlap),
+          overlappingItemLabels: new Set(extraMeta?.overlappingItemLabels ?? []),
           affiliation,
           allAffiliations: affiliation ? [affiliation] : []
         })
@@ -2416,6 +2582,15 @@ export function createTokenDiagnosticsEngine(deps: {
       }
       if (window) {
         existing.timeWindows.push(window)
+      }
+      if (extraMeta?.hasExpectedWaitContext) {
+        existing.hasExpectedWaitContext = true
+      }
+      if (extraMeta?.hasMultiItemWindowOverlap) {
+        existing.hasMultiItemWindowOverlap = true
+      }
+      for (const lbl of extraMeta?.overlappingItemLabels ?? []) {
+        existing.overlappingItemLabels.add(lbl)
       }
       if (affiliation) {
         if (!existing.affiliation) {
@@ -3462,14 +3637,67 @@ export function createTokenDiagnosticsEngine(deps: {
           }
         }
       }
-      addCandidate(chatId, node.displayName, isHome, window, {
-        nodeId: node.nodeId,
-        botId: node.botId ?? null,
-        botDisplayName: node.displayName,
-        round: node.round || 1,
-        hopOrder: i,
-        scopeHint: `R${node.round || 1}`
-      })
+      let hasMultiItemOverlap = false
+      const overlapLabels: string[] = []
+      if (isHome && window) {
+        const siblings = chatSiblingsByChatId.get(chatId) ?? []
+        for (const sib of siblings) {
+          if (
+            (dbInfo?.uid && sib.uid === dbInfo.uid) ||
+            (dbInfo?.number !== null &&
+              dbInfo?.number !== undefined &&
+              sib.number !== null &&
+              sib.number === dbInfo.number)
+          ) {
+            continue
+          }
+          const sibStart = sib.createdAt
+          if (sibStart === null) {
+            continue
+          }
+          const sibEnd =
+            sib.closedAt ??
+            (sib.status === 'done' || sib.status === 'canceled'
+              ? sib.updatedAt ?? sibStart
+              : Math.max(sib.updatedAt ?? sibStart, window.endMs))
+          if (sibStart <= window.endMs && sibEnd >= window.startMs) {
+            hasMultiItemOverlap = true
+            const label =
+              sib.number !== null && Number.isFinite(sib.number)
+                ? `item #${sib.number}`
+                : '其他事项'
+            if (!overlapLabels.includes(label) && overlapLabels.length < 5) {
+              overlapLabels.push(label)
+            }
+          }
+        }
+      }
+      const nodeHasExpectedWait =
+        chainHasWaitSignals ||
+        node.itemStatus === 'needs_you' ||
+        node.itemStatus === 'waiting' ||
+        node.visualState === 'waiting_owner' ||
+        node.visualState === 'waiting' ||
+        chain.length > 1
+      addCandidate(
+        chatId,
+        node.displayName,
+        isHome,
+        window,
+        {
+          nodeId: node.nodeId,
+          botId: node.botId ?? null,
+          botDisplayName: node.displayName,
+          round: node.round || 1,
+          hopOrder: i,
+          scopeHint: `R${node.round || 1}`
+        },
+        {
+          hasExpectedWaitContext: nodeHasExpectedWait,
+          hasMultiItemWindowOverlap: hasMultiItemOverlap,
+          overlappingItemLabels: overlapLabels
+        }
+      )
     }
 
     const botNodesInChain = chain.filter((n) => n.roleKind === 'bot')
@@ -3666,6 +3894,9 @@ export function createTokenDiagnosticsEngine(deps: {
       nodeLabel: c.nodeLabel,
       isHomeChat: !c.hasNonHomeRef,
       timeWindows: c.timeWindows,
+      hasExpectedWaitContext: c.hasExpectedWaitContext,
+      hasMultiItemWindowOverlap: c.hasMultiItemWindowOverlap,
+      overlappingItemLabels: Array.from(c.overlappingItemLabels),
       affiliation: c.affiliation,
       allAffiliations: c.allAffiliations
     }))
@@ -4442,6 +4673,8 @@ export function createTokenDiagnosticsEngine(deps: {
     let totalInputTokens = 0
     let totalOutputTokens = 0
     let totalCacheReadTokens = 0
+    let totalUncachedInputTokens = 0
+    let totalCacheWriteInputTokens = 0
     let thinkingSum = 0
     let anyNullThinking = false
     let peakContextTokens = 0
@@ -4451,6 +4684,8 @@ export function createTokenDiagnosticsEngine(deps: {
       totalInputTokens += s.totalInputTokens
       totalOutputTokens += s.totalOutputTokens
       totalCacheReadTokens += s.cacheReadInputTokens
+      totalUncachedInputTokens += s.uncachedInputTokens
+      totalCacheWriteInputTokens += s.cacheWriteInputTokens
       if (s.thinkingTokens === null) {
         anyNullThinking = true
       } else {
@@ -4464,10 +4699,16 @@ export function createTokenDiagnosticsEngine(deps: {
       }
     }
 
+    const netUncachedInputTokens = totalUncachedInputTokens + totalCacheWriteInputTokens
+    const firstCallContextTokens = steps.length > 0 ? steps[0].totalInputTokens : 0
+    const windowNetGrowthTokens = Math.max(0, peakContextTokens - firstCallContextTokens)
+
     const thinkingTokens =
       steps.length === 0 || quality === 'estimated' || anyNullThinking ? null : thinkingSum
     const { spikeCount, maxSpikeDelta } = computeStepSpikesMeta(steps)
-    const warmStats = analyzeSessionWarmCacheAndBreakpoints(steps, candidate.nodeLabel)
+    const warmStats = analyzeSessionWarmCacheAndBreakpoints(steps, candidate.nodeLabel, {
+      hasExpectedWaitContext: candidate.hasExpectedWaitContext
+    })
 
     const summary: TokenSummaryCacheEntry = {
       cacheKey,
@@ -4482,6 +4723,14 @@ export function createTokenDiagnosticsEngine(deps: {
       totalInputTokens,
       totalOutputTokens,
       totalCacheReadTokens,
+      totalUncachedInputTokens,
+      totalCacheWriteInputTokens,
+      netUncachedInputTokens,
+      firstCallContextTokens,
+      windowNetGrowthTokens,
+      isHomeChatSliced: candidate.isHomeChat,
+      hasMultiItemWindowOverlap: Boolean(candidate.hasMultiItemWindowOverlap),
+      overlappingItemLabels: candidate.overlappingItemLabels ?? [],
       warmLlmCalls: warmStats.warmLlmCalls,
       warmInputTokens: warmStats.warmInputTokens,
       warmCacheReadTokens: warmStats.warmCacheReadTokens,
@@ -4489,7 +4738,9 @@ export function createTokenDiagnosticsEngine(deps: {
       nonTtlWarmInputTokens: warmStats.nonTtlWarmInputTokens,
       nonTtlWarmCacheReadTokens: warmStats.nonTtlWarmCacheReadTokens,
       ttlCacheDropCount: warmStats.ttlCacheDropCount,
+      expectedWaitCacheDropCount: warmStats.expectedWaitCacheDropCount,
       hotCacheBreakCount: warmStats.hotCacheBreakCount,
+      missingTimestampCacheBreakCount: warmStats.missingTimestampCacheBreakCount,
       thinkingTokens,
       peakContextTokens,
       over200kCalls,
@@ -4581,7 +4832,18 @@ export function createTokenDiagnosticsEngine(deps: {
           )
           const { stepSpikeDeltas } = computeStepSpikesMeta(ev.steps)
 
-          for (const r of rows) {
+          type ParsedToolCallRow = {
+            rowIndex: number
+            toolName: string
+            rawInput: unknown
+            selfOutputBytes: number
+            selfEstimatedTokens: number
+            tsMs: number | null
+          }
+          const parsedToolCalls: ParsedToolCallRow[] = []
+
+          for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
+            const r = rows[rowIdx]
             if (typeof r.jdoc !== 'string') {
               continue
             }
@@ -4634,36 +4896,142 @@ export function createTokenDiagnosticsEngine(deps: {
             }
 
             const explicitTokens = toPositiveInt(body.tokens ?? body.outputTokens)
-            const approxFromBytes = Math.round(Math.max(blobBytes, bodyOutputChars) / 4)
-            let estimatedTokens = Math.max(explicitTokens, approxFromBytes)
+            const selfOutputBytes = Math.max(blobBytes, bodyOutputChars)
+            const approxFromBytes = Math.round(selfOutputBytes / 4)
+            const selfEstimatedTokens = Math.max(explicitTokens, approxFromBytes)
 
-            // Correlate with nearby step spike if raw payload length is small (e.g. truncated inline)
-            if (estimatedTokens < SPIKE_THRESHOLD_TOKENS && tsMs !== null) {
-              const matchedStep = stepSpikeDeltas.find(
-                (sd) => sd.timestampMs !== null && Math.abs(sd.timestampMs - tsMs) <= 15_000
-              )
-              if (matchedStep && (blobBytes >= 2000 || bodyOutputChars >= 2000)) {
-                estimatedTokens = Math.max(estimatedTokens, matchedStep.delta)
-              }
-            }
+            parsedToolCalls.push({
+              rowIndex: rowIdx,
+              toolName,
+              rawInput: body.input ?? body.args ?? body.arguments ?? '',
+              selfOutputBytes,
+              selfEstimatedTokens,
+              tsMs
+            })
+          }
 
-            if (estimatedTokens < SPIKE_THRESHOLD_TOKENS) {
+          // Assign each tool call at most once to its nearest turn-level step spike (no cross-turn borrowing)
+          const claimedToolRowIndices = new Set<number>()
+          const toolsBySpikeIdx = new Map<number, ParsedToolCallRow[]>()
+
+          for (const tc of parsedToolCalls) {
+            if (tc.tsMs === null) {
               continue
             }
+            let bestSpikePos = -1
+            let bestDist = Infinity
+            for (let sPos = 0; sPos < stepSpikeDeltas.length; sPos++) {
+              const sd = stepSpikeDeltas[sPos]
+              if (sd.timestampMs === null) {
+                continue
+              }
+              const windowStart =
+                sd.prevTimestampMs !== null
+                  ? Math.min(sd.prevTimestampMs, sd.timestampMs - 15_000)
+                  : sd.timestampMs - 15_000
+              const windowEnd = sd.timestampMs + 15_000
+              if (tc.tsMs >= windowStart && tc.tsMs <= windowEnd) {
+                const dist = Math.abs(sd.timestampMs - tc.tsMs)
+                if (dist < bestDist) {
+                  bestDist = dist
+                  bestSpikePos = sPos
+                }
+              }
+            }
+            if (bestSpikePos >= 0) {
+              claimedToolRowIndices.add(tc.rowIndex)
+              let list = toolsBySpikeIdx.get(bestSpikePos)
+              if (!list) {
+                list = []
+                toolsBySpikeIdx.set(bestSpikePos, list)
+              }
+              list.push(tc)
+            }
+          }
 
-            metrics.redactionCalls = (metrics.redactionCalls ?? 0) + 1
-            const argsSummary = sanitizeToolArgsForPrompt(
-              body.input ?? body.args ?? body.arguments ?? '',
-              homedir
+          // Emit turn-level context surge events without falsely inflating small tools with whole-turn delta
+          for (let sPos = 0; sPos < stepSpikeDeltas.length; sPos++) {
+            const sd = stepSpikeDeltas[sPos]
+            const turnTools = toolsBySpikeIdx.get(sPos) ?? []
+            if (turnTools.length === 0) {
+              continue
+            }
+            turnTools.sort(
+              (a, b) =>
+                b.selfEstimatedTokens - a.selfEstimatedTokens ||
+                b.selfOutputBytes - a.selfOutputBytes ||
+                a.rowIndex - b.rowIndex
             )
+            if (turnTools.length === 1) {
+              const t = turnTools[0]
+              metrics.redactionCalls = (metrics.redactionCalls ?? 0) + 1
+              const cleanArgs = sanitizeToolArgsForPrompt(t.rawInput, homedir)
+              evSpikes.push({
+                nodeLabel: ev.candidate.nodeLabel,
+                toolName: t.toolName,
+                argsSummary: cleanArgs || '(无入参摘要)',
+                deltaTokens: sd.delta,
+                stepTokens: sd.currTotalInputTokens,
+                timestampMs: sd.timestampMs ?? t.tsMs,
+                turnStepIndex: sd.idx + 1,
+                isParallelGroup: false,
+                selfOutputBytes: t.selfOutputBytes,
+                selfEstimatedTokens: t.selfEstimatedTokens
+              })
+            } else {
+              const candidateTools: TokenContextSpikeCandidateTool[] = turnTools.map((t) => {
+                metrics.redactionCalls = (metrics.redactionCalls ?? 0) + 1
+                const cleanArgs = sanitizeToolArgsForPrompt(t.rawInput, homedir)
+                return {
+                  toolName: t.toolName,
+                  argsSummary: cleanArgs || '(无入参摘要)',
+                  selfOutputBytes: t.selfOutputBytes,
+                  selfEstimatedTokens: t.selfEstimatedTokens
+                }
+              })
+              const summaryParts = candidateTools
+                .slice(0, 4)
+                .map(
+                  (ct) =>
+                    `${ct.toolName} (${formatCompactBytes(ct.selfOutputBytes)} / ≈${formatCompactTokens(ct.selfEstimatedTokens)} tok)`
+                )
+              if (candidateTools.length > 4) {
+                summaryParts.push(`等 ${candidateTools.length} 个工具`)
+              }
+              evSpikes.push({
+                nodeLabel: ev.candidate.nodeLabel,
+                toolName: `同轮并行候选工具集（${candidateTools.length} 个工具合计 +${formatCompactTokens(sd.delta)}）`,
+                argsSummary: summaryParts.join(' · '),
+                deltaTokens: sd.delta,
+                stepTokens: sd.currTotalInputTokens,
+                timestampMs: sd.timestampMs ?? turnTools[0].tsMs,
+                turnStepIndex: sd.idx + 1,
+                isParallelGroup: true,
+                candidateTools
+              })
+            }
+          }
 
+          // Keep standalone oversized tool calls whose OWN measured volume >= 10k even without stepSpikeDeltas match
+          for (const tc of parsedToolCalls) {
+            if (claimedToolRowIndices.has(tc.rowIndex)) {
+              continue
+            }
+            if (tc.selfEstimatedTokens < SPIKE_THRESHOLD_TOKENS) {
+              continue
+            }
+            metrics.redactionCalls = (metrics.redactionCalls ?? 0) + 1
+            const cleanArgs = sanitizeToolArgsForPrompt(tc.rawInput, homedir)
             evSpikes.push({
               nodeLabel: ev.candidate.nodeLabel,
-              toolName,
-              argsSummary: argsSummary || '(无入参摘要)',
-              deltaTokens: estimatedTokens,
-              stepTokens: estimatedTokens,
-              timestampMs: tsMs
+              toolName: tc.toolName,
+              argsSummary: cleanArgs || '(无入参摘要)',
+              deltaTokens: tc.selfEstimatedTokens,
+              stepTokens: tc.selfEstimatedTokens,
+              timestampMs: tc.tsMs,
+              isParallelGroup: false,
+              selfOutputBytes: tc.selfOutputBytes,
+              selfEstimatedTokens: tc.selfEstimatedTokens
             })
           }
 
@@ -5759,10 +6127,23 @@ export function createTokenDiagnosticsEngine(deps: {
 
       const sourcesSet = new Set<string>()
       const degradedNodesSet = new Set<string>()
-      const callsByNode = new Map<string, { llmCalls: number; peakSessionCalls: number }>()
+      const callsByNode = new Map<
+        string,
+        { llmCalls: number; peakSessionCalls: number; peakSessionNetUncached: number; netUncachedInputTokens: number }
+      >()
       const over200kByNode = new Map<
         string,
-        { over200kCalls: number; peakContextTokens: number; isEstimated: boolean }
+        {
+          over200kCalls: number
+          peakContextTokens: number
+          firstCallBaseTokens: number
+          windowNetGrowthTokens: number
+          netUncachedInputTokens: number
+          isHomeChatSliced: boolean
+          hasMultiItemWindowOverlap: boolean
+          overlappingItemLabels: Set<string>
+          isEstimated: boolean
+        }
       >()
       const cacheBreakpoints: TokenCacheBreakpoint[] = []
       type NodeModelAccum = {
@@ -5861,36 +6242,86 @@ export function createTokenDiagnosticsEngine(deps: {
             cacheHitCount++
           }
         }
+        const evNetUncached =
+          typeof ev.summary.netUncachedInputTokens === 'number' &&
+          Number.isFinite(ev.summary.netUncachedInputTokens)
+            ? ev.summary.netUncachedInputTokens
+            : Math.max(0, ev.summary.totalInputTokens - ev.summary.totalCacheReadTokens)
         const existingCalls = callsByNode.get(ev.candidate.nodeLabel)
         if (!existingCalls) {
           callsByNode.set(ev.candidate.nodeLabel, {
             llmCalls: ev.summary.llmCalls,
-            peakSessionCalls: ev.summary.llmCalls
+            peakSessionCalls: ev.summary.llmCalls,
+            peakSessionNetUncached: evNetUncached,
+            netUncachedInputTokens: evNetUncached
           })
         } else {
           existingCalls.llmCalls += ev.summary.llmCalls
+          existingCalls.netUncachedInputTokens += evNetUncached
           if (ev.summary.llmCalls > existingCalls.peakSessionCalls) {
             existingCalls.peakSessionCalls = ev.summary.llmCalls
+            existingCalls.peakSessionNetUncached = evNetUncached
+          } else if (
+            ev.summary.llmCalls === existingCalls.peakSessionCalls &&
+            evNetUncached > existingCalls.peakSessionNetUncached
+          ) {
+            existingCalls.peakSessionNetUncached = evNetUncached
           }
         }
+        const evFirstBase =
+          typeof ev.summary.firstCallContextTokens === 'number' &&
+          Number.isFinite(ev.summary.firstCallContextTokens)
+            ? ev.summary.firstCallContextTokens
+            : 0
+        const evNetGrowth =
+          typeof ev.summary.windowNetGrowthTokens === 'number' &&
+          Number.isFinite(ev.summary.windowNetGrowthTokens)
+            ? ev.summary.windowNetGrowthTokens
+            : Math.max(0, ev.summary.peakContextTokens - evFirstBase)
         const existingOver = over200kByNode.get(ev.candidate.nodeLabel)
         if (!existingOver) {
           over200kByNode.set(ev.candidate.nodeLabel, {
             over200kCalls: ev.summary.over200kCalls,
             peakContextTokens: ev.summary.peakContextTokens,
+            firstCallBaseTokens: evFirstBase,
+            windowNetGrowthTokens: evNetGrowth,
+            netUncachedInputTokens: evNetUncached,
+            isHomeChatSliced: Boolean(ev.summary.isHomeChatSliced ?? ev.candidate.isHomeChat),
+            hasMultiItemWindowOverlap: Boolean(
+              ev.summary.hasMultiItemWindowOverlap ?? ev.candidate.hasMultiItemWindowOverlap
+            ),
+            overlappingItemLabels: new Set(
+              ev.summary.overlappingItemLabels ?? ev.candidate.overlappingItemLabels ?? []
+            ),
             isEstimated: ev.summary.quality === 'estimated'
           })
         } else {
           existingOver.over200kCalls += ev.summary.over200kCalls
+          existingOver.netUncachedInputTokens += evNetUncached
           if (ev.summary.peakContextTokens > existingOver.peakContextTokens) {
             existingOver.peakContextTokens = ev.summary.peakContextTokens
+            existingOver.firstCallBaseTokens = evFirstBase
+            existingOver.windowNetGrowthTokens = evNetGrowth
+          }
+          if (ev.summary.isHomeChatSliced || ev.candidate.isHomeChat) {
+            existingOver.isHomeChatSliced = true
+          }
+          if (ev.summary.hasMultiItemWindowOverlap || ev.candidate.hasMultiItemWindowOverlap) {
+            existingOver.hasMultiItemWindowOverlap = true
+            for (const lbl of ev.summary.overlappingItemLabels ??
+              ev.candidate.overlappingItemLabels ??
+              []) {
+              existingOver.overlappingItemLabels.add(lbl)
+            }
           }
           if (ev.summary.quality === 'estimated') {
             existingOver.isEstimated = true
           }
         }
         cacheBreakpoints.push(
-          ...computeSessionCacheBreakpoints(ev.steps, ev.candidate.nodeLabel)
+          ...computeSessionCacheBreakpoints(ev.steps, ev.candidate.nodeLabel, {
+            hasExpectedWaitContext: ev.candidate.hasExpectedWaitContext
+          })
         )
 
         const aff = ev.candidate.affiliation
@@ -6167,13 +6598,18 @@ export function createTokenDiagnosticsEngine(deps: {
       const spikes = await queryJournalToolCallSpikes(validEvaluations)
       const nodeCallsBreakdown = Array.from(callsByNode.entries())
         .map(([nodeLabel, acc]) => {
-          const callEval = evaluateNodeCallSeverity(nodeLabel, acc.peakSessionCalls)
+          const callEval = evaluateNodeCallSeverity(
+            nodeLabel,
+            acc.peakSessionCalls,
+            acc.peakSessionNetUncached
+          )
           return {
             nodeLabel,
             llmCalls: acc.llmCalls,
             peakSessionCalls: acc.peakSessionCalls,
             baselineLimit: callEval.healthyMax,
             isExperiential: callEval.isExperiential,
+            netUncachedInputTokens: acc.netUncachedInputTokens,
             tone: callEval.tone
           }
         })
@@ -6190,6 +6626,16 @@ export function createTokenDiagnosticsEngine(deps: {
           nodeLabel,
           over200kCalls: acc.over200kCalls,
           peakContextTokens: acc.peakContextTokens,
+          firstCallBaseTokens: acc.firstCallBaseTokens,
+          windowNetGrowthTokens: acc.windowNetGrowthTokens,
+          netUncachedInputTokens: acc.netUncachedInputTokens,
+          isHomeChatSliced: acc.isHomeChatSliced,
+          ...(acc.hasMultiItemWindowOverlap
+            ? {
+                hasMultiItemWindowOverlap: true,
+                overlappingItemLabels: Array.from(acc.overlappingItemLabels).slice(0, 5)
+              }
+            : {}),
           isOver200k:
             acc.over200kCalls > 0 || acc.peakContextTokens > OVER_200K_THRESHOLD,
           isEstimated: acc.isEstimated
@@ -6291,7 +6737,25 @@ export function buildOptimizationPrompt(
     b.llmCalls > 0 &&
     !b.isEstimated
   const ttlCount = b.ttlCacheDropCount ?? 0
+  const expectedWaitCount = b.expectedWaitCacheDropCount ?? 0
   const hotCount = b.hotCacheBreakCount ?? 0
+  const missingTsCount = b.missingTimestampCacheBreakCount ?? 0
+  const resolvedNetUncached =
+    typeof b.netUncachedInputTokens === 'number' && Number.isFinite(b.netUncachedInputTokens)
+      ? b.netUncachedInputTokens
+      : typeof b.totalCacheReadTokens === 'number' && Number.isFinite(b.totalCacheReadTokens)
+        ? Math.max(0, b.totalInputTokens - b.totalCacheReadTokens)
+        : null
+  const resolvedFirstBase =
+    typeof b.firstCallBaseTokens === 'number' && Number.isFinite(b.firstCallBaseTokens)
+      ? b.firstCallBaseTokens
+      : null
+  const resolvedNetGrowth =
+    typeof b.windowNetGrowthTokens === 'number' && Number.isFinite(b.windowNetGrowthTokens)
+      ? b.windowNetGrowthTokens
+      : resolvedFirstBase !== null
+        ? Math.max(0, (b.peakContextTokens ?? 0) - resolvedFirstBase)
+        : null
 
   const over200kNodeLines =
     detail.nodeOver200kBreakdown && detail.nodeOver200kBreakdown.length > 0
@@ -6299,7 +6763,24 @@ export function buildOptimizationPrompt(
           .map((n) => {
             const nApprox = n.isEstimated ? '≈ ' : ''
             const flag = n.isOver200k ? ' 🔴 [超限 >200k]' : ''
-            return `  - ${n.nodeLabel}: ${n.over200kCalls} 次${flag} · 峰值 ${nApprox}${formatCompactTokens(n.peakContextTokens)}`
+            const baseSeg =
+              typeof n.firstCallBaseTokens === 'number' && Number.isFinite(n.firstCallBaseTokens)
+                ? ` · 入窗首呼底座 ${nApprox}${formatCompactTokens(n.firstCallBaseTokens)}`
+                : ''
+            const growthSeg =
+              typeof n.windowNetGrowthTokens === 'number' &&
+              Number.isFinite(n.windowNetGrowthTokens)
+                ? ` · 本窗净增 +${nApprox}${formatCompactTokens(n.windowNetGrowthTokens)}`
+                : ''
+            const netColdSeg =
+              typeof n.netUncachedInputTokens === 'number' &&
+              Number.isFinite(n.netUncachedInputTokens)
+                ? ` · 净未缓存输入 ${nApprox}${formatCompactTokens(n.netUncachedInputTokens)}`
+                : ''
+            const overlapSeg = n.hasMultiItemWindowOverlap
+              ? ` ⚠️ [同时间窗检出多事项混切${n.overlappingItemLabels?.length ? `: ${n.overlappingItemLabels.join(', ')}` : ''}]`
+              : ''
+            return `  - ${n.nodeLabel}: ${n.over200kCalls} 次${flag} · 峰值 ${nApprox}${formatCompactTokens(n.peakContextTokens)}${baseSeg}${growthSeg}${netColdSeg}${overlapSeg}`
           })
           .join('\n')
       : null
@@ -6332,7 +6813,11 @@ export function buildOptimizationPrompt(
             const hasExplicitPeak =
               typeof nc.peakSessionCalls === 'number' && Number.isFinite(nc.peakSessionCalls)
             const ev = hasExplicitPeak
-              ? evaluateNodeCallSeverity(nc.nodeLabel, nc.peakSessionCalls!)
+              ? evaluateNodeCallSeverity(
+                  nc.nodeLabel,
+                  nc.peakSessionCalls!,
+                  nc.netUncachedInputTokens
+                )
               : null
             const nodeTone = nc.tone ?? ev?.tone ?? 'healthy'
             const limit =
@@ -6343,23 +6828,30 @@ export function buildOptimizationPrompt(
                   : REGULAR_NODE_CALLS_HEALTHY_MAX
             const flag =
               nodeTone === 'danger'
-                ? ' 🔴 [单会话超限告警]'
+                ? ' 🟠 [高于参考水位且冷输入偏高]'
                 : nodeTone === 'warning'
-                  ? ' 🟠 [单会话超基线关注]'
+                  ? ' 🟠 [参考水位关注]'
                   : ''
+            const netColdHint =
+              typeof nc.netUncachedInputTokens === 'number' &&
+              Number.isFinite(nc.netUncachedInputTokens)
+                ? ` · 净冷输入 ${formatCompactTokens(nc.netUncachedInputTokens)}`
+                : ''
             if (hasExplicitPeak && nc.llmCalls > nc.peakSessionCalls!) {
-              return `  - ${nc.nodeLabel}: 共 ${nc.llmCalls} 次（单会话峰值 ${nc.peakSessionCalls} 次，基线 <=${limit}${flag}）`
+              return `  - ${nc.nodeLabel}: 共 ${nc.llmCalls} 次（单会话峰值 ${nc.peakSessionCalls} 次 · 参考水位 ~${limit}${netColdHint}${flag}）`
             }
-            return `  - ${nc.nodeLabel}: ${nc.llmCalls} 次（基线 <=${limit}${flag}）`
+            return `  - ${nc.nodeLabel}: ${nc.llmCalls} 次（参考水位 ~${limit}${netColdHint}${flag}）`
           })
           .join('\n')
       : null
 
+  const cacheBucketSummary = `断层三分桶: 长停顿自然冷却 ${ttlCount} 次${expectedWaitCount > 0 ? `（其中 ${expectedWaitCount} 次属跨 Needs you 审批/子任务等待正常机制豁免）` : ''} · 短间隔异常掉率 ${hotCount} 次 · 时间戳缺失 ${missingTsCount} 次`
+
   const cachePromptLine = isAllSingleColdStart
-    ? `3. Prompt Cache 命中率（热轮次主口径）: 首轮冷启动（无热轮次）（含首呼全量命中率: ${overallRate !== null ? `${overallRate}%` : '0%'} | 断层二分类: TTL 自然过期 ${ttlCount} 次 · 热执行前缀击穿 ${hotCount} 次）`
+    ? `3. Prompt Cache 命中率（热轮次主口径）: 首轮冷启动（无热轮次）（含首呼全量命中率: ${overallRate !== null ? `${overallRate}%` : '0%'} | ${cacheBucketSummary}）`
     : cacheRate !== null
-      ? `3. Prompt Cache 命中率（热轮次主口径）: ${prefix}${cacheRate}%（含首呼全量命中率: ${overallRate !== null ? `${prefix}${overallRate}%` : 'N/A'} | 热轮次理想阈值: >70% | 断层二分类: TTL 自然过期 ${ttlCount} 次 · 热执行前缀击穿 ${hotCount} 次）`
-      : `3. Prompt Cache 命中率: N/A（估算账单或无调用暂无缓存命中数据 | 断层二分类: TTL 自然过期 ${ttlCount} 次 · 热执行前缀击穿 ${hotCount} 次）`
+      ? `3. Prompt Cache 命中率（热轮次主口径）: ${prefix}${cacheRate}%（含首呼全量命中率: ${overallRate !== null ? `${prefix}${overallRate}%` : 'N/A'} | 热轮次参考阈值: >70% | ${cacheBucketSummary}）`
+      : `3. Prompt Cache 命中率: N/A（估算账单或无调用暂无缓存命中数据 | ${cacheBucketSummary}）`
 
   const bpLines =
     detail.cacheBreakpoints.length > 0
@@ -6367,7 +6859,7 @@ export function buildOptimizationPrompt(
           .slice(0, 5)
           .map(
             (bp) =>
-              `  - ${bp.nodeLabel} (${bp.stepLabel}): 命中率 ${bp.prevHitRatePct}% -> ${bp.currHitRatePct}%, +${formatCompactTokens(bp.coldInputTokens)} 冷输入（${bp.reason}）`
+              `  - ${bp.nodeLabel} (${bp.stepLabel}): 命中率 ${bp.prevHitRatePct}% -> ${bp.currHitRatePct}%, 当轮未命中冷输入 +${formatCompactTokens(bp.coldInputTokens)}（${bp.reason}）`
           )
           .join('\n')
       : isAllSingleColdStart
@@ -6381,10 +6873,23 @@ export function buildOptimizationPrompt(
   const spikeLines =
     detail.spikes.length > 0
       ? detail.spikes
-          .map(
-            (s) =>
-              `  - ${s.nodeLabel} 调用 [${s.toolName}]: 单步激增 +${formatCompactTokens(s.deltaTokens)} | 入参摘要: ${s.argsSummary}`
-          )
+          .map((s) => {
+            const turnTag = s.turnStepIndex ? ` [Step #${s.turnStepIndex}]` : ''
+            if (s.isParallelGroup && s.candidateTools && s.candidateTools.length > 0) {
+              const toolDetails = s.candidateTools
+                .map(
+                  (ct) =>
+                    `${ct.toolName}(输出 ${formatCompactBytes(ct.selfOutputBytes)} / ≈${formatCompactTokens(ct.selfEstimatedTokens)} tok)`
+                )
+                .join('、')
+              return `  - ${s.nodeLabel}${turnTag} ${s.toolName}: 各工具自身体积 ${toolDetails}`
+            }
+            const selfSizeTag =
+              typeof s.selfOutputBytes === 'number' && typeof s.selfEstimatedTokens === 'number'
+                ? ` · 自身体积 ${formatCompactBytes(s.selfOutputBytes)} / ≈${formatCompactTokens(s.selfEstimatedTokens)} tok`
+                : ''
+            return `  - ${s.nodeLabel}${turnTag} 调用 [${s.toolName}]: 轮次激增 +${formatCompactTokens(s.deltaTokens)}${selfSizeTag} | 入参摘要: ${s.argsSummary}`
+          })
           .join('\n')
       : b.spikeCount > 0
         ? '  - 检测到上下文跃升，未定位到大体积工具调用记录'
@@ -6406,29 +6911,44 @@ export function buildOptimizationPrompt(
     typeof b.totalCacheReadTokens === 'number'
       ? ` | 缓存命中: ${prefix}${formatCompactTokens(b.totalCacheReadTokens)} tokens`
       : ''
+  const chainNetUncachedSegment =
+    resolvedNetUncached !== null
+      ? ` | 净未缓存输入 (uncached+cacheWrite): ${prefix}${formatCompactTokens(resolvedNetUncached)} tokens`
+      : ''
+  const baseGrowthSummary =
+    resolvedFirstBase !== null && resolvedNetGrowth !== null
+      ? `（入窗首呼底座 ${prefix}${formatCompactTokens(resolvedFirstBase)} · 本窗净增膨胀 +${prefix}${formatCompactTokens(resolvedNetGrowth)}${resolvedNetUncached !== null ? ` · 净未缓存输入 ${prefix}${formatCompactTokens(resolvedNetUncached)}` : ''}）`
+      : ''
+  const overlapWarningLine = b.hasMultiItemWindowOverlap
+    ? `  - ⚠️ 多事项混切提示：同时间窗检出并行/相邻事项重叠（${(b.overlappingItemLabels ?? []).join(', ') || '其他事项'}），入窗底座可能包含历史/并行事项上下文。`
+    : null
   const lines = [
     '# 任务链 Token 健康度冷启动复盘与工作流优化请求',
     `- 任务标识: ${idLabel}`,
     `- 数据源覆盖: ${detail.sources.length > 0 ? detail.sources.join(' / ') : '暂无'}（已按 session_id 去重 + Home Chat 时间窗切片）`,
-    `- 整链总计: ${prefix}${formatCompactTokens(chainGrandTotal)} tokens | 总输入: ${prefix}${formatCompactTokens(b.totalInputTokens)} tokens${chainCacheReadSegment} | 总输出: ${prefix}${formatCompactTokens(b.totalOutputTokens)} tokens`,
+    `- 整链总计: ${prefix}${formatCompactTokens(chainGrandTotal)} tokens | 总输入 (Gross): ${prefix}${formatCompactTokens(b.totalInputTokens)} tokens${chainCacheReadSegment}${chainNetUncachedSegment} | 总输出: ${prefix}${formatCompactTokens(b.totalOutputTokens)} tokens`,
     '',
-    '## 5 项核心诊断指标实测 vs 健康基线',
-    `1. >200k 调用次数: ${b.over200kCalls} 次 · 峰值 ${prefix}${formatCompactTokens(b.peakContextTokens)}（理想阈值: 0 次）`,
+    '## 5 项核心诊断指标实测 vs 参考水位',
+    `1. >200k 调用次数: ${b.over200kCalls} 次 · 峰值 ${prefix}${formatCompactTokens(b.peakContextTokens)}${baseGrowthSummary}（参考阈值: 0 次，须区分老会话历史底座与本窗净增膨胀）`,
+    ...(overlapWarningLine ? [overlapWarningLine] : []),
     ...(over200kNodeLines ? [over200kNodeLines] : []),
-    `2. LLM 呼叫次数: ${b.llmCalls} 次（整链共 ${b.llmCalls} 次 · 单节点峰值 ${peakCalls} 次 [${peakNodeName}]；动态健康基线: 常规单节点 <=25 次 / 实测类 <=40 次，跨站拆棒重在控制单会话步数而非限制整链总步数）`,
+    `2. LLM 呼叫次数: ${b.llmCalls} 次（整链共 ${b.llmCalls} 次 · 单节点峰值 ${peakCalls} 次 [${peakNodeName}]；按任务类型参考水位: 常规 ~25 次 / 实测类 ~40 次，须结合净冷输入综合评估，不设一刀切 25 呼硬红线）`,
     ...(callsNodeLines ? [callsNodeLines] : []),
     cachePromptLine,
     bpLines,
-    `4. 单步上下文突刺 (>=10k): ${b.spikeCount} 处（理想阈值: 单步返回 <10k）`,
+    `4. 单步上下文突刺 (>=10k): ${b.spikeCount} 处（按轮次归因；多工具并行时展示各工具自身体积，不借用整轮差值）`,
     spikeLines,
-    '5. 分节点模型档位 & 输出/思考占比:',
+    '5. 分节点模型档位 & 输出/思考占比（缺失 thinking 字段显式记为 N/A）:',
     modelLines,
     '',
-    '## 请协助输出的优化方案（不修改运行中会话，给出可审阅的变更建议）',
-    '1. 针对上述 Top 突刺工具与入参，给出具体的分页/行切片/grep 替代写法，并提炼 1~2 条防复发规则写入相关 SKILL.md 或 AGENTS.md；',
-    '2. 针对高呼叫节点与缓存断层，给出并行工具批处理（Batching）或拆棒/子代理上下文隔离建议；',
-    '3. 评估是否存在“重型推理模型处理简单确定性搬运任务”，给出模型档位分层建议；',
-    '4. 在回复末尾单独附一段可一键复制进目标仓库根级 `AGENTS.md`（`## 4. Anti-Patterns & Guardrails`，保持整文件 `<=120` 行、护栏 `<=15` 条，超限归档 `docs/harness/lessons.md`）的防复发护栏草稿（可参考下方命中基线）：',
+    '## 请按以下顺序协助复盘（不修改运行中会话，严格遵循 Script/Hook First 与常驻瘦身预算制）',
+    '1. **证据归因甄别（必做第一步）**：先核验异常究竟是「真实上下文膨胀/重复往返」，还是「常驻会话历史底座污染 / 多事项混切 / 同轮并行工具归因口径 / 跨 Needs you 审批或子任务等待的正常冷却 / 日志时间戳缺失」。**若仅属历史底座、归因口径或正常等待机制，明确给出“结论：0 条常驻规则变更”即可，严禁为凑条数硬编规则**；',
+    '2. **整改建议严格按三级优先级排序（Script/Hook First）**：',
+    '   - **优先级 1（首选，零常驻成本）**：脚本 / Hook / CLI 参数（如 `--limit`、行切片、字段投影、输出落盘）或诊断工具口径修复；',
+    '   - **优先级 2（按需加载）**：补充或修订对应按需 `SKILL.md` 操作规程，不占用常驻系统提示词；',
+    '   - **优先级 3（最后才考虑）**：仅当确属高频复发且无法用脚本/Hook/Skill 确定性卡死时，才提议修改常驻提示词，且必须遵守**等量置换预算制**（保持 `AGENTS.md` 精简）、**严禁污染共享业务仓根级 `AGENTS.md`**；',
+    '3. **模型档位与并行效率评估**：评估是否存在重型推理模型处理简单确定性搬运任务，以及是否可通过并行批处理降低净冷输入开销；',
+    '4. **可选防复发草稿参考**（仅在满足优先级 3 且结论非“0 条常驻规则变更”时参考，禁止直接盲贴进业务仓根级 `AGENTS.md`）：',
     '```markdown',
     (() => {
       const derived = Array.isArray(detail.diagnosticRules)
@@ -6436,7 +6956,7 @@ export function buildOptimizationPrompt(
         : deriveDiagnosticGuardrailRules(detail)
       return derived.length > 0
         ? formatGuardrailRulesMarkdown(derived)
-        : '- [健康基线] 当前执行链未检出异常归因病灶，无需新增防复发护栏。'
+        : '- [0 条常驻规则变更] 当前执行链未检出需写入常驻提示词的真实异常病灶（优先通过脚本/Hook/Skill 处理或保持现状）。'
     })(),
     '```'
   ]

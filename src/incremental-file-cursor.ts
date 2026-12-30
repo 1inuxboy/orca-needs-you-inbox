@@ -348,8 +348,16 @@ function parseClaudeSingleLine(rawLine: string): {
     usage.output_tokens_details && typeof usage.output_tokens_details === 'object'
       ? (usage.output_tokens_details as Record<string, unknown>)
       : null
-  const thinkingTokens = outDetails ? toPositiveInt(outDetails.thinking_tokens) : 0
-  const visibleOutputTokens = Math.max(0, totalOutputTokens - thinkingTokens)
+  const rawThinking =
+    outDetails && typeof outDetails.thinking_tokens === 'number'
+      ? outDetails.thinking_tokens
+      : null
+  const thinkingTokens =
+    rawThinking !== null && Number.isFinite(rawThinking) && rawThinking >= 0
+      ? Math.round(rawThinking)
+      : null
+  const visibleOutputTokens =
+    thinkingTokens !== null ? Math.max(0, totalOutputTokens - thinkingTokens) : null
   const totalInputTokens =
     uncachedInputTokens + cacheWriteInputTokens + cacheReadInputTokens
 
@@ -481,8 +489,16 @@ function parseCodexSingleLine(
     rawInput - cacheReadInputTokens - cacheWriteInputTokens
   )
   const totalOutputTokens = toPositiveInt(lastUsage.output_tokens)
-  const thinkingTokens = toPositiveInt(lastUsage.reasoning_output_tokens)
-  const visibleOutputTokens = Math.max(0, totalOutputTokens - thinkingTokens)
+  const rawReasoning =
+    typeof lastUsage.reasoning_output_tokens === 'number'
+      ? lastUsage.reasoning_output_tokens
+      : null
+  const thinkingTokens =
+    rawReasoning !== null && Number.isFinite(rawReasoning) && rawReasoning >= 0
+      ? Math.round(rawReasoning)
+      : null
+  const visibleOutputTokens =
+    thinkingTokens !== null ? Math.max(0, totalOutputTokens - thinkingTokens) : null
   const totalInputTokens =
     uncachedInputTokens + cacheWriteInputTokens + cacheReadInputTokens
 

@@ -1605,19 +1605,24 @@ fn parse_claude_line(
     let cache_write = to_positive_int(cache_creation_tokens);
     let cache_read = to_positive_int(cache_read_tokens);
     let total_output = to_positive_int(output_tokens);
-    let thinking = if details_present {
-        to_positive_int(thinking_tokens_opt)
+    let (thinking, visible, mut flags) = if details_present {
+        match thinking_tokens_opt {
+            Some(v) if v.is_finite() && v >= 0.0 => {
+                let t = (v + 0.5).floor();
+                let vis = (total_output - t).max(0.0);
+                (t, vis, FLAG_HAS_THINKING_TOKENS | FLAG_HAS_VISIBLE_OUTPUT_TOKENS)
+            }
+            _ => (0.0, 0.0, 0u32),
+        }
     } else {
-        0.0
+        (0.0, 0.0, 0u32)
     };
-    let visible = (total_output - thinking).max(0.0);
     let total_input = uncached + cache_write + cache_read;
 
     if total_input <= 0.0 && total_output <= 0.0 {
         return LineOutcome::Ignore;
     }
 
-    let mut flags = FLAG_HAS_THINKING_TOKENS | FLAG_HAS_VISIBLE_OUTPUT_TOKENS;
     let chosen_ts = match &top_timestamp {
         RawTimestamp::None => &msg_timestamp,
         _ => &top_timestamp,
@@ -1868,7 +1873,7 @@ fn parse_codex_line(
         return LineOutcome::Ignore;
     }
 
-    let mut flags = FLAG_HAS_THINKING_TOKENS | FLAG_HAS_VISIBLE_OUTPUT_TOKENS;
+    let mut flags: u32 = 0;
     let mut cumulative_total = 0.0;
     if total_usage_present {
         if let Some(tot) = cumulative_total_opt {
@@ -1888,8 +1893,14 @@ fn parse_codex_line(
     let cache_write = to_positive_int(cache_write_opt);
     let uncached = (raw_input - cache_read - cache_write).max(0.0);
     let total_output = to_positive_int(output_opt);
-    let thinking = to_positive_int(reasoning_opt);
-    let visible = (total_output - thinking).max(0.0);
+    let (thinking, visible) = match reasoning_opt {
+        Some(v) if v.is_finite() && v >= 0.0 => {
+            let t = (v + 0.5).floor();
+            flags |= FLAG_HAS_THINKING_TOKENS | FLAG_HAS_VISIBLE_OUTPUT_TOKENS;
+            (t, (total_output - t).max(0.0))
+        }
+        _ => (0.0, 0.0),
+    };
     let total_input = uncached + cache_write + cache_read;
 
     if total_input <= 0.0 && total_output <= 0.0 {
