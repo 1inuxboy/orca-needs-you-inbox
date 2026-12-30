@@ -1,4 +1,4 @@
-import type { RawBotChat, RawBotItem, RawBotSummary } from './domain.ts'
+import { getBotScopeKey, type RawBotChat, type RawBotItem, type RawBotSummary } from './domain.ts'
 import type { InboxSnapshot } from './protocol.ts'
 import { hashSnapshotFnv1a64 } from './pure-ts-fast-utils.ts'
 
@@ -696,11 +696,11 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     const forcedHot = getEnvForcedHotSet(envKey)
 
     // Prune deleted bots so per-environment tier map never leaks memory
-    const currentBotIds = new Set(params.bots.map((b) => b.id))
-    for (const trackedId of Array.from(botMap.keys())) {
-      if (!currentBotIds.has(trackedId)) {
-        botMap.delete(trackedId)
-        forcedHot.delete(trackedId)
+    const currentBotKeys = new Set(params.bots.map((b) => getBotScopeKey(b.id, b.server)))
+    for (const trackedKey of Array.from(botMap.keys())) {
+      if (!currentBotKeys.has(trackedKey)) {
+        botMap.delete(trackedKey)
+        forcedHot.delete(trackedKey)
       }
     }
 
@@ -709,10 +709,15 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     const coldSkippedBotIds = new Set<string>()
 
     for (const bot of params.bots) {
-      const entry = botMap.get(bot.id)
-      const isForcedHot = forcedHot.delete(bot.id)
-      const hasActiveWorker = params.activeWorkerBotIds?.has(bot.id) === true
-      const hasExternalWake = params.externalWakeBotIds?.has(bot.id) === true
+      const botKey = getBotScopeKey(bot.id, bot.server)
+      const entry = botMap.get(botKey)
+      const isForcedHot = forcedHot.delete(botKey) || (!bot.server && forcedHot.delete(bot.id))
+      const hasActiveWorker =
+        params.activeWorkerBotIds?.has(botKey) === true ||
+        (!bot.server && params.activeWorkerBotIds?.has(bot.id) === true)
+      const hasExternalWake =
+        params.externalWakeBotIds?.has(botKey) === true ||
+        (!bot.server && params.externalWakeBotIds?.has(bot.id) === true)
 
       const wouldBeColdEligible =
         entry !== undefined &&
@@ -737,7 +742,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       if (wouldBeColdEligible && entry) {
         entry.remainingSkipTicks = Math.max(0, entry.remainingSkipTicks - 1)
         metrics.coldBotSkips += 1
-        coldSkippedBotIds.add(bot.id)
+        coldSkippedBotIds.add(botKey)
         cachedBots.push({
           bot,
           items: {

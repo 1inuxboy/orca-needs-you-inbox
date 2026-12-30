@@ -43,14 +43,14 @@ function extractMarkdownTargets(markdown: string): string[] {
 }
 
 describe('REQ-31 marketplace manifest & README metadata consistency', () => {
-  test('AC-02: orca-plugin.json covers all 4 core pillars up to v0.7.11, preserves minimal capabilities, and references valid assets', async () => {
+  test('AC-02: orca-plugin.json covers all 4 core pillars up to v0.7.12, preserves minimal capabilities, and references valid assets', async () => {
     const rawManifest = await fs.readFile(path.join(REPO_ROOT, 'orca-plugin.json'), 'utf8')
     const manifest = JSON.parse(rawManifest) as Record<string, unknown>
 
     assert.equal(manifest.manifestVersion, 2)
     assert.equal(manifest.id, 'needs-you-inbox')
     assert.equal(manifest.name, 'Needs You Inbox')
-    assert.equal(manifest.version, '0.7.11')
+    assert.equal(manifest.version, '0.7.12')
     assert.equal(manifest.execution, 'trusted-worker')
     assert.equal((manifest.engines as Record<string, unknown>)?.orca, '>=1.4.248')
 
@@ -58,7 +58,7 @@ describe('REQ-31 marketplace manifest & README metadata consistency', () => {
     assert.deepEqual(capabilities, ['storage:own', 'settings:own', 'notifications:show'])
 
     const description = String(manifest.description ?? '')
-    // 4 core pillars up to v0.7.11:
+    // 4 core pillars up to v0.7.12:
     // 1) Needs You aggregation inbox & 3-zone telemetry
     assert.ok(description.includes('审批收件箱') && description.includes('三区'), 'manifest description must cover Needs You 3-zone inbox')
     // 2) Pipeline Token panoramic attribution diagnostics
@@ -112,7 +112,7 @@ describe('REQ-31 marketplace manifest & README metadata consistency', () => {
     assert.equal(targetEnvSetting.default, 'local')
   })
 
-  test('AC-01 & AC-03: README.md and docs/README.md cover all v0.7.11 capabilities, omit retired features, and have zero dead links or leaked local paths', async () => {
+  test('AC-01 & AC-03: README.md and docs/README.md cover all v0.7.12 capabilities, omit retired features, and have zero dead links or leaked local paths', async () => {
     const readmePath = path.join(REPO_ROOT, 'README.md')
     const docsReadmePath = path.join(REPO_ROOT, 'docs', 'README.md')
     const readme = await fs.readFile(readmePath, 'utf8')
@@ -142,7 +142,7 @@ describe('REQ-31 marketplace manifest & README metadata consistency', () => {
       'src/manifest-docs.test.ts',
       'orca-community-plugins'
     ]) {
-      assert.ok(readme.includes(requiredKeyword), `README.md must include core v0.7.11 capability / module reference: ${requiredKeyword}`)
+      assert.ok(readme.includes(requiredKeyword), `README.md must include core v0.7.12 capability / module reference: ${requiredKeyword}`)
     }
 
     // Zero retired "导入最佳实践" feature descriptions in README.md
@@ -235,5 +235,26 @@ describe('REQ-31 marketplace manifest & README metadata consistency', () => {
       'One Night'
     ])
     assert.equal(colorThemeSetting.title, 'Color theme')
+  })
+
+  test('REQ-68 CI Hardening: every bot/item/chats/agent-session CLI invocation in src/worker.ts must wrap args with withEnvironmentArgs', async () => {
+    const workerSrc = await fs.readFile(path.join(REPO_ROOT, 'src', 'worker.ts'), 'utf8')
+
+    // Forbid bare array literals passed directly to runOrcaJson for bot item / bot chats / agent send / agent read
+    const bareRemoteCapableCallRe =
+      /runOrcaJson<[^>]*>\(\s*cliRunner\s*,\s*\[\s*(?:'bot'\s*,\s*'(?:item|chats)'|'agent'\s*,\s*'(?:send|read)')/g
+    const bareMatches = workerSrc.match(bareRemoteCapableCallRe) ?? []
+    assert.deepEqual(
+      bareMatches,
+      [],
+      'All bot item / bot chats / agent send / agent read CLI calls in src/worker.ts must use withEnvironmentArgs(...) so paired remote Orca servers never regress to No bot named <uuid>'
+    )
+
+    // Verify all 8 remote-capable call sites in src/worker.ts are wired through withEnvironmentArgs
+    const wrappedMatches = workerSrc.match(/withEnvironmentArgs\(/g) ?? []
+    assert.ok(
+      wrappedMatches.length >= 8,
+      `Expected >= 8 withEnvironmentArgs(...) call sites in src/worker.ts (item list, item show x3, bot chats, bot chats open x2, agent send x2, agent read), found ${wrappedMatches.length}`
+    )
   })
 })

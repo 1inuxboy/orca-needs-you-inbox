@@ -81,11 +81,17 @@ export type RelayNodeItemStatus =
   | 'done'
   | 'canceled'
 
+export type BotServerInfo = {
+  name: string
+  on: string
+}
+
 export type RelayNode = {
   nodeId: string
   roleKind: RelayNodeRoleKind
   botId: string | null
   displayName: string
+  server?: BotServerInfo
   visualState: RelayNodeVisualState
   round: number
   chatId: string | null
@@ -134,6 +140,7 @@ export type WorkerPod = {
   worktreeCleaned?: boolean
   coordinatorBotId?: string | null
   coordinatorChatId?: string | null
+  coordinatorServer?: BotServerInfo
   coordinatorUnavailableReason?: 'home_chat' | 'chat_closed' | 'no_coordinator'
   workspaceKind: WorkerWorkspaceKind
   hostId: string
@@ -461,6 +468,7 @@ export type ActivePipelineItem = {
   status: ActivePipelineStatus
   currentBotId: string
   currentBotName: string
+  server?: BotServerInfo
   currentChatId: string | null
   itemNumber: number | null
   relayChain: RelayNode[]
@@ -483,6 +491,7 @@ export type CompletedPipelineItem = {
   status: CompletedPipelineStatus
   currentBotId: string
   currentBotName: string
+  server?: BotServerInfo
   currentChatId: string | null
   itemNumber: number | null
   relayChain: RelayNode[]
@@ -500,6 +509,7 @@ export type InboxItem = {
   number: number
   botId: string
   botName: string
+  server?: BotServerInfo
   chatId: string
   isHomeChat?: boolean
   title: string
@@ -553,6 +563,7 @@ export type SubmitReplyInput = {
   itemNumber: number
   botId: string
   chatId: string
+  environment?: string | null
   expectedVersion: number
   expectedAskEventId: string
   submissionId: string
@@ -570,6 +581,7 @@ export type SubmitReplyResult = {
 export type OpenChatInput = {
   botId: string
   chatId: string
+  environment?: string | null
 }
 
 export type OpenChatResult = {

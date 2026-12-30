@@ -668,6 +668,27 @@ function describeFallbackOrigin(triggerKind) {
 }
 
 /**
+ * Normalizes optional remote `server` metadata (`{ name, on }`) on a Bot / Item / RelayNode.
+ * @param {{ name?: unknown; on?: unknown } | null | undefined} server
+ * @returns {{ name: string; on: string; title: string } | null}
+ */
+function resolveRemoteServerMeta(server) {
+  if (!server || typeof server !== 'object' || Array.isArray(server)) {
+    return null
+  }
+  const rawOn = typeof server.on === 'string' ? server.on.trim() : ''
+  const rawName = typeof server.name === 'string' ? server.name.trim() : ''
+  const on = rawOn || rawName
+  if (!on || on.toLowerCase() === 'local') {
+    return null
+  }
+  const name = rawName || on
+  const title = name !== on ? `${name} (${on})` : on
+  return { name, on, title }
+}
+
+/**
+ * Ensures every Needs You card has a deterministic serial relay chain (fallback `你 ──▶ CurrentBot`).
  * @param {InboxItem} item
  * @returns {RelayNode[]}
  */
@@ -676,6 +697,7 @@ function ensureNeedsYouChain(item) {
     return item.relayChain
   }
   const origin = describeFallbackOrigin(item.triggerKind)
+  const itemRemote = resolveRemoteServerMeta(item.server)
   return [
     {
       nodeId: 'origin:0',
@@ -697,6 +719,7 @@ function ensureNeedsYouChain(item) {
       roleKind: 'bot',
       botId: item.botId,
       displayName: item.botName,
+      ...(itemRemote ? { server: { name: itemRemote.name, on: itemRemote.on } } : {}),
       visualState: 'waiting_owner',
       round: 1,
       chatId: item.chatId,
@@ -751,6 +774,11 @@ function countWorkerPods(pods) {
  */
 function doesNodeMatchApprovalItem(node, approvalItem) {
   if (!node || !approvalItem || node.roleKind !== 'bot') {
+    return false
+  }
+  const nodeEnv = resolveRemoteServerMeta(node.server)?.on ?? null
+  const itemEnv = resolveRemoteServerMeta(approvalItem.server)?.on ?? null
+  if (nodeEnv !== itemEnv) {
     return false
   }
   if (typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)) {
@@ -991,12 +1019,18 @@ function renderAvatarHtml(node, avatarsByBotId, size) {
   if (node.roleKind === 'system') {
     return `<span class="avatar-fallback avatar-system ${sizeClass}" aria-hidden="true">⚡</span>`
   }
-  const rawDataUri = node.botId ? avatarsByBotId[node.botId] : undefined
-  const safeUri = sanitizeAvatarDataUri(rawDataUri)
-  if (safeUri) {
-    return `<img class="avatar-img ${sizeClass}" src="${escapeHtml(safeUri)}" alt="" />`
+  const remoteMeta = resolveRemoteServerMeta(node.server)
+  if (!remoteMeta) {
+    const rawDataUri = node.botId ? avatarsByBotId[node.botId] : undefined
+    const safeUri = sanitizeAvatarDataUri(rawDataUri)
+    if (safeUri) {
+      return `<img class="avatar-img ${sizeClass}" src="${escapeHtml(safeUri)}" alt="" />`
+    }
   }
-  const hue = pickAvatarHue(node.botId || node.displayName || 'bot')
+  const hueSeed = remoteMeta
+    ? `${remoteMeta.on}::${node.botId || node.displayName || 'bot'}`
+    : node.botId || node.displayName || 'bot'
+  const hue = pickAvatarHue(hueSeed)
   const initial = extractAvatarInitial(node.displayName)
   return `<span class="avatar-fallback ${sizeClass}" style="--avatar-hue:${hue}" aria-hidden="true">${escapeHtml(initial)}</span>`
 }
@@ -1280,15 +1314,27 @@ export function createPanelController(options) {
     /** @type {Set<string>} */
     const ids = new Set()
     for (const item of snap.items ?? []) {
-      if (item.botId && item.botId.toLowerCase() !== 'worker') ids.add(item.botId)
+      if (!resolveRemoteServerMeta(item.server) && item.botId && item.botId.toLowerCase() !== 'worker') {
+        ids.add(item.botId)
+      }
       for (const n of item.relayChain ?? []) {
-        if (n.botId && n.botId.toLowerCase() !== 'worker') ids.add(n.botId)
+        if (!resolveRemoteServerMeta(n.server) && n.botId && n.botId.toLowerCase() !== 'worker') {
+          ids.add(n.botId)
+        }
       }
     }
     for (const pipe of snap.activePipelines ?? []) {
-      if (pipe.currentBotId && pipe.currentBotId.toLowerCase() !== 'worker') ids.add(pipe.currentBotId)
+      if (
+        !resolveRemoteServerMeta(pipe.server) &&
+        pipe.currentBotId &&
+        pipe.currentBotId.toLowerCase() !== 'worker'
+      ) {
+        ids.add(pipe.currentBotId)
+      }
       for (const n of pipe.relayChain ?? []) {
-        if (n.botId && n.botId.toLowerCase() !== 'worker') ids.add(n.botId)
+        if (!resolveRemoteServerMeta(n.server) && n.botId && n.botId.toLowerCase() !== 'worker') {
+          ids.add(n.botId)
+        }
       }
     }
     for (const pipe of snap.waitingPipelines ?? []) {
@@ -1298,9 +1344,17 @@ export function createPanelController(options) {
       }
     }
     for (const pipe of snap.completedPipelines ?? []) {
-      if (pipe.currentBotId && pipe.currentBotId.toLowerCase() !== 'worker') ids.add(pipe.currentBotId)
+      if (
+        !resolveRemoteServerMeta(pipe.server) &&
+        pipe.currentBotId &&
+        pipe.currentBotId.toLowerCase() !== 'worker'
+      ) {
+        ids.add(pipe.currentBotId)
+      }
       for (const n of pipe.relayChain ?? []) {
-        if (n.botId && n.botId.toLowerCase() !== 'worker') ids.add(n.botId)
+        if (!resolveRemoteServerMeta(n.server) && n.botId && n.botId.toLowerCase() !== 'worker') {
+          ids.add(n.botId)
+        }
       }
     }
     return Array.from(ids)
@@ -2617,8 +2671,13 @@ export function createPanelController(options) {
       const reusedBadge = node.reusedSession
         ? `<span class="node-reused-tag" title="${escapeHtml(reusedHint)}">复用会话</span>`
         : ''
+      const remoteMeta = node.roleKind === 'bot' ? resolveRemoteServerMeta(node.server) : null
+      const serverBadge = remoteMeta
+        ? `<span class="node-server-tag" title="远端 Orca 环境：${escapeHtml(remoteMeta.title)}">🌐 ${escapeHtml(remoteMeta.name)}</span>`
+        : ''
       const avatarHtml = renderAvatarHtml(node, avatarsByBotId, 'sm')
       const titleSuffix = reusedHint ? `（${escapeHtml(reusedHint)}）` : ''
+      const remoteTitleHint = remoteMeta ? ` @ ${escapeHtml(remoteMeta.name)}` : ''
 
       return `${arrow}<button
         type="button"
@@ -2627,8 +2686,8 @@ export function createPanelController(options) {
         data-card-key="${escapeHtml(cardKey)}"
         data-node-id="${escapeHtml(node.nodeId)}"
         aria-pressed="${isSelected ? 'true' : 'false'}"
-        title="点击查看第 ${idx + 1} 棒（${escapeHtml(node.displayName)}${typeof node.itemNumber === 'number' ? ` #${node.itemNumber}` : ''}）详情${titleSuffix}"
-      >${avatarHtml}<span class="node-name">${escapeHtml(node.displayName)}</span>${itemNumBadge}${roundBadge}${reusedBadge}${workerBadgeHtml}${badgeHtml}</button>`
+        title="点击查看第 ${idx + 1} 棒（${escapeHtml(node.displayName)}${remoteTitleHint}${typeof node.itemNumber === 'number' ? ` #${node.itemNumber}` : ''}）详情${titleSuffix}"
+      >${avatarHtml}<span class="node-name">${escapeHtml(node.displayName)}</span>${serverBadge}${itemNumBadge}${roundBadge}${reusedBadge}${workerBadgeHtml}${badgeHtml}</button>`
     })
     return `<div class="relay-chain" role="list">${parts.join('')}</div>`
   }
@@ -2660,7 +2719,7 @@ export function createPanelController(options) {
   /**
    * @param {readonly WorkerPod[]} pods
    * @param {number} nowMs
-   * @param {{ botId: string | null; chatId: string | null; isHomeChat?: boolean; chatAvailable?: boolean } | null} [coordinatorCtx]
+   * @param {{ botId: string | null; chatId: string | null; environment?: string | null; isHomeChat?: boolean; chatAvailable?: boolean } | null} [coordinatorCtx]
    * @param {string} [workerScopeKey]
    * @returns {string}
    */
@@ -2777,6 +2836,7 @@ export function createPanelController(options) {
 
       let coordBotId = ''
       let coordChatId = ''
+      let coordEnv = ''
       let unavailableReason = pod.coordinatorUnavailableReason ?? null
       const ctxChatMatchesPod =
         !pod.coordinatorChatId ||
@@ -2801,6 +2861,11 @@ export function createPanelController(options) {
           if (rawBotId && rawBotId.toLowerCase() !== 'worker' && rawChatId) {
             coordBotId = rawBotId
             coordChatId = rawChatId
+            coordEnv =
+              resolveRemoteServerMeta(pod.coordinatorServer)?.on ??
+              (coordinatorCtx && coordinatorCtx.chatId === rawChatId
+                ? (coordinatorCtx.environment ?? '')
+                : '')
           }
         } else if (
           coordinatorCtx &&
@@ -2811,6 +2876,7 @@ export function createPanelController(options) {
         ) {
           coordBotId = coordinatorCtx.botId
           coordChatId = coordinatorCtx.chatId
+          coordEnv = coordinatorCtx.environment ?? ''
         }
       }
       const hasCoordinatorChat = Boolean(coordBotId && coordChatId && !unavailableReason)
@@ -3174,6 +3240,10 @@ export function createPanelController(options) {
       fallbackPods: isApprovalNode ? params.fallbackPods : undefined
     })
     const avatarHtml = renderAvatarHtml(node, avatarsByBotId, 'md')
+    const remoteMeta = node.roleKind === 'bot' ? resolveRemoteServerMeta(node.server) : null
+    const inspectorServerHtml = remoteMeta
+      ? ` <span class="inspector-server-tag" title="远端 Orca 环境：${escapeHtml(remoteMeta.title)}">🌐 ${escapeHtml(remoteMeta.name)}</span>`
+      : ''
     const roundText = node.round > 1 ? ` · R${node.round}` : ''
     const itemNumHtml =
       node.roleKind === 'bot' && typeof node.itemNumber === 'number' && Number.isFinite(node.itemNumber)
@@ -3190,13 +3260,15 @@ export function createPanelController(options) {
         !hasRealBot && node.chatId
           ? '该独立任务无归属 Bot，无法通过 Bot 会话跳转'
           : '该节点暂无可跳转的具体子会话 ID'
+      const envDataAttr =
+        hasChat && remoteMeta ? `\n          data-environment="${escapeHtml(remoteMeta.on)}"` : ''
       openChatBtnHtml = `
         <button
           type="button"
           class="btn btn-xs btn-ghost open-chat-btn"
           data-action="open-chat"
           data-bot-id="${escapeHtml(hasRealBot ? node.botId ?? '' : '')}"
-          data-chat-id="${escapeHtml(node.chatId ?? '')}"
+          data-chat-id="${escapeHtml(node.chatId ?? '')}"${envDataAttr}
           ${hasChat && params.pipelineKey ? `data-pipeline-key="${escapeHtml(params.pipelineKey)}"` : ''}
           title="${hasChat ? `打开该棒具体会话${closedHint}` : disabledTitle}"
           ${hasChat ? '' : 'disabled'}
@@ -3247,6 +3319,7 @@ export function createPanelController(options) {
       ? {
           botId: node.botId,
           chatId: node.chatId,
+          environment: remoteMeta?.on ?? null,
           isHomeChat: node.isHomeChat === true,
           chatAvailable: node.chatAvailable !== false
         }
@@ -3271,7 +3344,7 @@ export function createPanelController(options) {
           <div class="inspector-identity">
             ${avatarHtml}
             <div class="inspector-meta">
-              <div class="inspector-name">${escapeHtml(node.displayName)}${escapeHtml(roundText)}${itemNumHtml}</div>
+              <div class="inspector-name">${escapeHtml(node.displayName)}${inspectorServerHtml}${escapeHtml(roundText)}${itemNumHtml}</div>
               <div class="inspector-sub">第 ${hopIndex + 1} 棒 · ${escapeHtml(stateLabel)} · ${escapeHtml(timeText)}</div>
             </div>
           </div>
@@ -5512,6 +5585,10 @@ export function createPanelController(options) {
     const taskBadge = item.taskKey
       ? `<span class="task-badge tone-amber">${escapeHtml(item.taskKey)}</span>`
       : ''
+    const itemRemote = resolveRemoteServerMeta(item.server)
+    const serverBadgeHtml = itemRemote
+      ? `<span class="server-badge" title="远端 Orca 环境：${escapeHtml(itemRemote.title)}">🌐 ${escapeHtml(itemRemote.name)}</span>`
+      : ''
     const pipelineKey = item.pipelineKey ?? item.tokenBadge?.pipelineKey ?? cardKey
     const tokenBadgeHtml = renderTokenHealthBadgeHtml(cardKey, pipelineKey, item.tokenBadge)
 
@@ -5521,6 +5598,7 @@ export function createPanelController(options) {
           <div class="card-header-top">
             <div class="card-badges">
               ${taskBadge}
+              ${serverBadgeHtml}
               <span class="item-num">#${item.number}</span>
               <span class="card-status-meta tone-amber">待拍板 · ${escapeHtml(formatRelativeTime(item.askedAt, nowMs))}</span>
             </div>
@@ -5563,6 +5641,10 @@ export function createPanelController(options) {
     const taskBadge = pipe.taskKey
       ? `<span class="task-badge tone-blue">${escapeHtml(pipe.taskKey)}</span>`
       : ''
+    const activeRemote = resolveRemoteServerMeta(pipe.server ?? selectedNode?.server)
+    const activeServerBadgeHtml = activeRemote
+      ? `<span class="server-badge" title="远端 Orca 环境：${escapeHtml(activeRemote.title)}">🌐 ${escapeHtml(activeRemote.name)}</span>`
+      : ''
     const numHtml =
       pipe.itemNumber !== null ? `<span class="item-num">#${pipe.itemNumber}</span>` : ''
 
@@ -5580,6 +5662,7 @@ export function createPanelController(options) {
           <div class="card-header-top">
             <div class="card-badges">
               ${taskBadge}
+              ${activeServerBadgeHtml}
               ${numHtml}
               <span class="card-status-meta ${statusTone}">${statusText} · ${escapeHtml(formatRelativeTime(pipe.updatedAt, nowMs))}</span>
             </div>
@@ -6147,8 +6230,10 @@ export function createPanelController(options) {
     const canExpand = canExpandCompletedDetail(pipe, cleanTitle, summaryInfo)
     const isExpanded = Boolean(expandedCompletedByKey[pipe.pipelineKey])
 
-    const envTagHtml =
-      snapshot && isRemoteEnvSnapshot(snapshot)
+    const completedRemote = resolveRemoteServerMeta(pipe.server)
+    const envTagHtml = completedRemote
+      ? `<span class="server-badge" title="远端 Orca 环境：${escapeHtml(completedRemote.title)}">🌐 ${escapeHtml(completedRemote.name)}</span>`
+      : snapshot && isRemoteEnvSnapshot(snapshot)
         ? `<span class="completed-env-tag" title="远端环境：${escapeHtml(resolveEnvDisplayName(snapshot))}">${escapeHtml(resolveEnvDisplayName(snapshot))}</span>`
         : ''
     const numHtml =
@@ -6165,13 +6250,16 @@ export function createPanelController(options) {
     const jumpTarget = resolveCompletedJumpTarget(pipe)
     let jumpControlHtml = ''
     if (jumpTarget.kind === 'open-chat') {
+      const jumpEnvAttr = completedRemote
+        ? `\n          data-environment="${escapeHtml(completedRemote.on)}"`
+        : ''
       jumpControlHtml = `
         <button
           type="button"
           class="completed-jump-btn${jumpTarget.isHomeChat ? ' is-home-chat' : ''}"
           data-action="open-chat"
           data-bot-id="${escapeHtml(jumpTarget.botId)}"
-          data-chat-id="${escapeHtml(jumpTarget.chatId)}"
+          data-chat-id="${escapeHtml(jumpTarget.chatId)}"${jumpEnvAttr}
           data-pipeline-key="${escapeHtml(pipe.pipelineKey)}"
           title="${escapeHtml(jumpTarget.title)}"
         >${escapeHtml(jumpTarget.label)}</button>
@@ -6925,11 +7013,13 @@ export function createPanelController(options) {
     notifyRender()
 
     try {
+      const itemRemote = resolveRemoteServerMeta(item.server)
       const res = await orcaApi.plugin.request('inbox.submitReply', {
         uid: item.uid,
         itemNumber: item.number,
         botId: item.botId,
         chatId: item.chatId,
+        ...(itemRemote ? { environment: itemRemote.on } : {}),
         expectedVersion: item.version,
         expectedAskEventId: item.askEventId,
         submissionId,
@@ -8217,18 +8307,39 @@ export function createPanelController(options) {
     /**
      * @param {string} botId
      * @param {string} chatId
-     * @param {{ pipelineKey?: string | null } | string} [options]
+     * @param {{ pipelineKey?: string | null; environment?: string | null } | string | null | undefined} [optionsOrEnvironment]
      */
-    async openChat(botId, chatId, options) {
+    async openChat(botId, chatId, optionsOrEnvironment) {
       actionNotice = null
-      const targetPipelineKey =
-        typeof options === 'string'
-          ? options.trim()
-          : typeof options?.pipelineKey === 'string'
-            ? options.pipelineKey.trim()
-            : ''
+      let targetPipelineKey = ''
+      let rawEnv = ''
+      if (typeof optionsOrEnvironment === 'string') {
+        const trimmed = optionsOrEnvironment.trim()
+        if (trimmed) {
+          const isCompletedPipe = Boolean(
+            snapshot?.completedPipelines?.some((p) => p.pipelineKey === trimmed)
+          )
+          if (isCompletedPipe) {
+            targetPipelineKey = trimmed
+          } else {
+            rawEnv = trimmed
+          }
+        }
+      } else if (optionsOrEnvironment && typeof optionsOrEnvironment === 'object') {
+        if (typeof optionsOrEnvironment.pipelineKey === 'string') {
+          targetPipelineKey = optionsOrEnvironment.pipelineKey.trim()
+        }
+        if (typeof optionsOrEnvironment.environment === 'string') {
+          rawEnv = optionsOrEnvironment.environment.trim()
+        }
+      }
+      const cleanEnv = rawEnv && rawEnv.toLowerCase() !== 'local' ? rawEnv : ''
       try {
-        const res = await orcaApi.plugin.request('inbox.openChat', { botId, chatId })
+        const res = await orcaApi.plugin.request('inbox.openChat', {
+          botId,
+          chatId,
+          ...(cleanEnv ? { environment: cleanEnv } : {})
+        })
         if (res?.focused === false) {
           const msg =
             res.notice || '已在远端环境恢复该会话，Orca 暂不支持跨机聚焦本地窗口。'
@@ -8249,11 +8360,17 @@ export function createPanelController(options) {
     },
 
     /**
-     * @param {{ podId?: string | null; agentName?: string | null; botId?: string | null; chatId?: string | null } | null | undefined} input
+     * @param {{ podId?: string | null; agentName?: string | null; botId?: string | null; chatId?: string | null; environment?: string | null } | null | undefined} input
      */
     async openWorkerCoordinator(input) {
       const botId = typeof input?.botId === 'string' ? input.botId.trim() : ''
       const chatId = typeof input?.chatId === 'string' ? input.chatId.trim() : ''
+      const cleanEnv =
+        typeof input?.environment === 'string' &&
+        input.environment.trim() &&
+        input.environment.trim().toLowerCase() !== 'local'
+          ? input.environment.trim()
+          : ''
       const focusKey = resolvePodFocusKey(input)
       const agentTag =
         typeof input?.agentName === 'string' && input.agentName.trim()
@@ -8275,7 +8392,11 @@ export function createPanelController(options) {
       actionNotice = null
       notifyRender()
       try {
-        await orcaApi.plugin.request('inbox.openChat', { botId, chatId })
+        await orcaApi.plugin.request('inbox.openChat', {
+          botId,
+          chatId,
+          ...(cleanEnv ? { environment: cleanEnv } : {})
+        })
         const successMsg = `✓ 已打开${agentTag} 所属协调会话`
         workerFocusFeedbackByKey[focusKey] = { tone: 'success', message: successMsg }
         showViewportToast('success', successMsg)

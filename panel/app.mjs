@@ -882,7 +882,11 @@ export function bootstrapPanel() {
       const botId = actionEl.dataset.botId ?? ''
       const chatId = actionEl.dataset.chatId ?? ''
       const pipelineKey = actionEl.dataset.pipelineKey ?? ''
-      void ctrl.openChat(botId, chatId, pipelineKey ? { pipelineKey } : undefined)
+      const environment = actionEl.dataset.environment || undefined
+      void ctrl.openChat(botId, chatId, {
+        ...(pipelineKey ? { pipelineKey } : {}),
+        ...(environment ? { environment } : {})
+      })
       return
     }
 
@@ -895,7 +899,14 @@ export function bootstrapPanel() {
       const agentName = actionEl.dataset.agentName || null
       const botId = actionEl.dataset.botId ?? ''
       const chatId = actionEl.dataset.chatId ?? ''
-      void ctrl.openWorkerCoordinator({ podId, agentName, botId, chatId })
+      const environment = actionEl.dataset.environment || undefined
+      void ctrl.openWorkerCoordinator({
+        podId,
+        agentName,
+        botId,
+        chatId,
+        ...(environment ? { environment } : {})
+      })
       return
     }
 
