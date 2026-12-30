@@ -4208,12 +4208,11 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
             },
             {
               podId: 'pod-wt-focusable',
-              status: 'completed',
+              status: 'running',
               agentName: 'review-worker',
               branch: 'feat/proj-34',
-              taskSummary: '可回退激活 Worktree 的已完成子任务',
+              taskSummary: '可回退激活 Worktree 的运行中子任务',
               startedAt: NOW - 25_000,
-              settledAt: NOW - 11_000,
               terminalHandle: null,
               worktreeId: 'id:repo::/wt/proj-34',
               workspaceKind: 'worktree',
@@ -4595,7 +4594,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.equal(
       /data-pod-id="pod-wt-focusable"[^>]*disabled/.test(html),
       false,
-      'settled pod with activatable worktreeId must remain enabled'
+      'running pod with activatable worktreeId must remain enabled'
     )
 
     // REQ-48 AC-01: Node Inspector keeps clean business view without per-node Token block (.inspector-token-*)
@@ -7174,6 +7173,695 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     // Inspecting the automation 1st hop shows its trigger summary and NO open-chat button
     ctrl.selectNode('needs:uid-auto-fallback', 'origin:0')
     assert.ok(html.includes('触发定时巡检/自动调度'), 'Selecting automation origin:0 must display automation trigger summary')
+
+    ctrl.dispose()
+  })
+
+  test('REQ-64 (AC-1 & AC-2): running structworker focus feedback, settled/cleaned-worktree coordinator chat fallback, explicit botless degraded reason, and draft preservation', async () => {
+    const NOW = 1_776_900_000_000
+    const openChatCalls: Array<{ botId: string; chatId: string }> = []
+    const focusCalls: Array<Record<string, unknown>> = []
+    let nextFocusMethod: 'terminal' | 'worktree' = 'terminal'
+
+    const approvalItem = makeItem({
+      uid: 'uid-req64-draft',
+      number: 64,
+      botId: 'bot-dev',
+      botName: 'dev-bot',
+      chatId: 'chat-coord-64',
+      title: '[ORCA-NEEDS-YOU-INBOX-REQ-64] 优化聚焦与降级体验',
+      relayChain: [
+        {
+          nodeId: 'origin:0',
+          roleKind: 'owner',
+          botId: null,
+          displayName: '你',
+          visualState: 'completed',
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 40_000,
+          handoffSummary: '发起优化',
+          outputMarkdown: null,
+          links: []
+        },
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: 'chat-coord-64',
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: null,
+          outputMarkdown: '请确认方案',
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-running-struct',
+              status: 'running',
+              agentName: 'codex-builder',
+              branch: 'feat/req-64',
+              taskSummary: '运行中带 structworker 句柄',
+              startedAt: NOW - 12_000,
+              terminalHandle: 'structworker_11111111-2222-3333-4444-555555555555',
+              worktreeId: 'repo-inbox::/tmp/ws/orca-needs-you-inbox/task-req-64',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            },
+            {
+              podId: 'pod-running-wt-only',
+              status: 'running',
+              agentName: 'claude-reviewer',
+              branch: 'feat/req-64',
+              taskSummary: '运行中无独立终端句柄',
+              startedAt: NOW - 11_000,
+              terminalHandle: null,
+              worktreeId: 'repo-inbox::/tmp/ws/orca-needs-you-inbox/task-req-64',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            },
+            {
+              podId: 'pod-cleaned-with-coord',
+              status: 'running',
+              agentName: 'cleaned-wt-worker',
+              branch: 'feat/req-64-old',
+              taskSummary: 'Worktree 已清理但有协调会话',
+              startedAt: NOW - 25_000,
+              terminalHandle: null,
+              worktreeId: 'repo-inbox::/tmp/ws/orca-needs-you-inbox/task-req-64-old',
+              worktreeCleaned: true,
+              coordinatorBotId: 'bot-dev',
+              coordinatorChatId: 'chat-coord-64',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            },
+            {
+              podId: 'pod-settled-with-coord',
+              status: 'completed',
+              agentName: 'qa-verifier',
+              branch: 'feat/req-64',
+              taskSummary: '已完成回归校验',
+              startedAt: NOW - 35_000,
+              settledAt: NOW - 15_000,
+              terminalHandle: null,
+              worktreeId: 'repo-inbox::/tmp/ws/orca-needs-you-inbox/task-req-64',
+              worktreeCleaned: true,
+              coordinatorBotId: 'bot-dev',
+              coordinatorChatId: 'chat-coord-64',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            }
+          ]
+        }
+      ]
+    })
+
+    const botlessCompletedPipe = {
+      pipelineKey: 'completed:standalone-64',
+      taskKey: 'PROJ-640',
+      title: '独立无归属 Bot 任务',
+      status: 'done' as const,
+      currentBotId: '',
+      currentBotName: 'codex',
+      currentChatId: null,
+      itemNumber: null,
+      closeNote: '已完成独立处理',
+      externalLinks: [],
+      completedAt: NOW - 5_000,
+      updatedAt: NOW - 5_000,
+      relayChain: [
+        {
+          nodeId: 'standalone:1',
+          roleKind: 'bot' as const,
+          botId: null,
+          displayName: 'codex',
+          visualState: 'completed' as const,
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 20_000,
+          handoffSummary: null,
+          outputMarkdown: '已完成独立处理',
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-settled-no-coord',
+              status: 'completed' as const,
+              agentName: 'codex',
+              branch: 'fix/standalone',
+              taskSummary: '已结束且无协调会话',
+              startedAt: NOW - 20_000,
+              settledAt: NOW - 5_000,
+              terminalHandle: null,
+              worktreeId: 'repo-x::/tmp/ws/x/task-1',
+              worktreeCleaned: true,
+              coordinatorBotId: null,
+              coordinatorChatId: null,
+              workspaceKind: 'worktree' as const,
+              hostId: 'local'
+            },
+            {
+              podId: 'pod-cleaned-no-coord',
+              status: 'waiting' as const,
+              agentName: 'helper-worker',
+              branch: 'fix/standalone',
+              taskSummary: 'Worktree 已清理且无协调会话',
+              startedAt: NOW - 18_000,
+              terminalHandle: null,
+              worktreeId: 'repo-x::/tmp/ws/x/task-2',
+              worktreeCleaned: true,
+              coordinatorBotId: null,
+              coordinatorChatId: null,
+              workspaceKind: 'worktree' as const,
+              hostId: 'local'
+            }
+          ]
+        }
+      ]
+    }
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [approvalItem],
+            activePipelines: [],
+            completedPipelines: [botlessCompletedPipe]
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} }),
+        'inbox.focusWorker': (input) => {
+          focusCalls.push(input as Record<string, unknown>)
+          return { ok: true, method: nextFocusMethod }
+        },
+        'inbox.openChat': (input) => {
+          openChatCalls.push(input as { botId: string; chatId: string })
+          return { ok: true }
+        }
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // Save an owner draft to verify 100% draft preservation across focus & coordinator fallback actions
+    ctrl.setDraft('uid-req64-draft', '保留这段审批草稿不丢失')
+
+    // 1. Running pods render real `focus-worker` buttons; settled/cleaned pods NEVER render fake `focus-worker` buttons
+    assert.match(
+      html,
+      /data-action="focus-worker"[^>]*data-pod-id="pod-running-struct"/s,
+      'Running structworker pod must render focus-worker button'
+    )
+    assert.equal(
+      /data-action="focus-worker"[^>]*data-pod-id="pod-cleaned-with-coord"/s.test(html),
+      false,
+      'Cleaned-worktree pod must NOT render fake focus-worker button'
+    )
+    assert.equal(
+      /data-action="focus-worker"[^>]*data-pod-id="pod-settled-with-coord"/s.test(html),
+      false,
+      'Settled pod must NOT render fake focus-worker button'
+    )
+    assert.match(
+      html,
+      /data-action="open-worker-coordinator"[^>]*data-pod-id="pod-cleaned-with-coord"[^>]*>↗ 协调会话<\/button>/s,
+      'Cleaned-worktree pod with coordinator session must degrade to ↗ 协调会话 button'
+    )
+    assert.match(
+      html,
+      /data-action="open-worker-coordinator"[^>]*data-pod-id="pod-settled-with-coord"[^>]*>↗ 协调会话<\/button>/s,
+      'Settled pod with coordinator session must degrade to ↗ 协调会话 button'
+    )
+
+    // 2. AC-1: Running structworker focus -> terminal switch direct hit vs worktree fallback status messages
+    nextFocusMethod = 'terminal'
+    await ctrl.focusWorker({
+      podId: 'pod-running-struct',
+      agentName: 'codex-builder',
+      terminalHandle: 'structworker_11111111-2222-3333-4444-555555555555',
+      worktreeId: 'repo-inbox::/tmp/ws/orca-needs-you-inbox/task-req-64',
+      workspaceKind: 'worktree'
+    })
+    assert.equal(focusCalls.length, 1)
+    assert.equal(
+      focusCalls[0].terminalHandle,
+      'structworker_11111111-2222-3333-4444-555555555555'
+    )
+    assert.ok(html.includes('已聚焦到 Worker · codex-builder 终端'))
+
+    nextFocusMethod = 'worktree'
+    await ctrl.focusWorker({
+      podId: 'pod-running-struct',
+      agentName: 'codex-builder',
+      terminalHandle: 'structworker_11111111-2222-3333-4444-555555555555',
+      worktreeId: 'repo-inbox::/tmp/ws/orca-needs-you-inbox/task-req-64',
+      workspaceKind: 'worktree'
+    })
+    assert.ok(
+      html.includes('终端直达未就绪，已回退激活 Worker · codex-builder 所在 Worktree'),
+      'Fallback from structworker handle to worktree activate must display explicit fallback status message'
+    )
+
+    await ctrl.focusWorker({
+      podId: 'pod-running-wt-only',
+      agentName: 'claude-reviewer',
+      terminalHandle: null,
+      worktreeId: 'repo-inbox::/tmp/ws/orca-needs-you-inbox/task-req-64',
+      workspaceKind: 'worktree'
+    })
+    assert.ok(
+      html.includes('已激活 Worker · claude-reviewer 所在 Worktree（无独立终端句柄）'),
+      'Worktree activation without terminal handle must display explicit status message'
+    )
+
+    // 3. AC-2: Clicking degraded `↗ 协调会话` invokes `inbox.openChat` and shows explicit feedback
+    await ctrl.openWorkerCoordinator({
+      podId: 'pod-settled-with-coord',
+      agentName: 'qa-verifier',
+      botId: 'bot-dev',
+      chatId: 'chat-coord-64'
+    })
+    assert.deepEqual(openChatCalls, [{ botId: 'bot-dev', chatId: 'chat-coord-64' }])
+    assert.ok(html.includes('已打开 Worker · qa-verifier 所属协调会话'))
+
+    // 4. AC-2 (negative / botless): Expand completed zone and verify explicit reason badge when no coordinator chat exists
+    if (ctrl.getState().collapsedZones.completed) {
+      ctrl.toggleZone('completed')
+    }
+    assert.equal(
+      /data-action="focus-worker"[^>]*data-pod-id="pod-settled-no-coord"/s.test(html),
+      false,
+      'Botless settled pod must NOT render focus-worker button'
+    )
+    assert.match(
+      html,
+      /class="pod-degraded-reason"[^>]*data-pod-id="pod-settled-no-coord"[^>]*title="[^"]*无关联的 Bot 协调会话[^"]*"[^>]*>Worktree 已清理 · 无协调会话<\/span>/s,
+      'Botless settled/cleaned pod must display explicit reason badge and tooltip'
+    )
+    assert.match(
+      html,
+      /class="pod-degraded-reason"[^>]*data-pod-id="pod-cleaned-no-coord"/s,
+      'Botless cleaned-worktree pod must display explicit degraded reason'
+    )
+
+    // 5. Verify draft zero-loss constraint
+    assert.ok(html.includes('保留这段审批草稿不丢失'), 'Approval form draft must remain 100% intact')
+
+    ctrl.dispose()
+  })
+
+  test('REQ-64 QA Round 1 Regression (P1-3): blocks coordinator fallback to Home Chat or closed sessions and renders explicit reason badges instead of broken jump buttons', async () => {
+    const NOW = 1_776_930_000_000
+    const homeCard = makeItem({
+      uid: 'uid-req64-home-guard',
+      number: 641,
+      botId: 'bot-dev',
+      botName: 'dev-bot',
+      chatId: 'chat-home-dev',
+      isHomeChat: true,
+      title: '[PROJ-641] Home 会话派生子任务',
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: 'chat-home-dev',
+          isHomeChat: true,
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: null,
+          outputMarkdown: '主会话下子 Worker 已结束',
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-home-settled',
+              status: 'completed',
+              agentName: 'codex-home-worker',
+              branch: 'fix/proj-641',
+              taskSummary: '主会话派生已完成任务',
+              startedAt: NOW - 30_000,
+              settledAt: NOW - 5_000,
+              terminalHandle: null,
+              worktreeId: 'repo-1::/tmp/ws/proj-641',
+              worktreeCleaned: true,
+              coordinatorBotId: null,
+              coordinatorChatId: null,
+              coordinatorUnavailableReason: 'home_chat',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            }
+          ]
+        }
+      ]
+    })
+
+    const closedCoordPipe = {
+      pipelineKey: 'active:closed-coord-642',
+      taskKey: 'PROJ-642',
+      title: '协调会话已关闭的子任务',
+      status: 'waiting' as const,
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-closed-642',
+      itemNumber: 642,
+      workerPods: [],
+      waitingNote: null,
+      externalLinks: [],
+      updatedAt: NOW - 4_000,
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot' as const,
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'waiting' as const,
+          round: 1,
+          chatId: 'chat-closed-642',
+          chatAvailable: false,
+          handedOffAt: NOW - 20_000,
+          handoffSummary: null,
+          outputMarkdown: '所属协调会话已关闭',
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-closed-coord-cleaned',
+              status: 'waiting' as const,
+              agentName: 'claude-worker',
+              branch: 'fix/proj-642',
+              taskSummary: 'Worktree 已清理且协调会话已关闭',
+              startedAt: NOW - 15_000,
+              terminalHandle: null,
+              worktreeId: 'repo-1::/tmp/ws/proj-642',
+              worktreeCleaned: true,
+              workspaceKind: 'worktree' as const,
+              hostId: 'local'
+            }
+          ]
+        }
+      ]
+    }
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [homeCard],
+            activePipelines: [closedCoordPipe],
+            completedPipelines: []
+          }),
+        'inbox.getBotAvatars': () => ({ avatars: {} })
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    assert.equal(
+      /data-action="open-worker-coordinator"[^>]*data-pod-id="pod-home-settled"/s.test(html),
+      false,
+      'Home Chat pod must NOT render ↗ 协调会话 fallback button (forbid fallback to Home)'
+    )
+    assert.match(
+      html,
+      /class="pod-degraded-reason"[^>]*data-pod-id="pod-home-settled"[^>]*>Worktree 已清理 · 禁回退主会话<\/span>/s,
+      'Home Chat pod must render explicit 禁回退主会话 reason badge'
+    )
+
+    assert.equal(
+      /data-action="open-worker-coordinator"[^>]*data-pod-id="pod-closed-coord-cleaned"/s.test(html),
+      false,
+      'Closed coordinator chat pod must NOT render broken ↗ 协调会话 button'
+    )
+    assert.match(
+      html,
+      /class="pod-degraded-reason"[^>]*data-pod-id="pod-closed-coord-cleaned"[^>]*>Worktree 已清理 · 协调会话已关闭<\/span>/s,
+      'Closed coordinator chat pod must render explicit 协调会话已关闭 reason badge'
+    )
+
+    ctrl.dispose()
+  })
+})
+
+describe('REQ-68 remote Bot display differentiation, avatar isolation & environment action passthrough', () => {
+  test('AC-03 & AC-04: panel renders remote server badges, isolates remote avatars from same-ID local bots, and forwards environment on openChat / openWorkerCoordinator / submitReply', async () => {
+    const REMOTE_CHAT_ID = '00000000-0000-4000-8000-000000000488'
+    const LOCAL_CHAT_ID = '00000000-0000-4000-8000-000000000188'
+    const REMOTE_COORD_CHAT_ID = '00000000-0000-4000-8000-000000000499'
+
+    const localItem = makeItem({
+      uid: 'uid-local-shared',
+      number: 1,
+      botId: 'shared-bot-id',
+      botName: 'dev-bot',
+      chatId: LOCAL_CHAT_ID,
+      taskKey: 'PROJ-10',
+      title: '[PROJ-10] 本机审批卡片',
+      relayChain: undefined
+    })
+
+    const remoteItem = makeItem({
+      uid: 'uid-remote-shared',
+      number: 1,
+      botId: 'shared-bot-id',
+      botName: 'dev-bot',
+      server: { name: 'Win-Server', on: 'env-win-server' },
+      chatId: REMOTE_CHAT_ID,
+      taskKey: 'PROJ-40',
+      title: '[PROJ-40] 远端审批卡片',
+      relayChain: [
+        {
+          nodeId: 'origin:0',
+          roleKind: 'owner',
+          botId: null,
+          displayName: '你',
+          visualState: 'completed',
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 60_000,
+          handoffSummary: '发起跨机任务',
+          links: []
+        },
+        {
+          nodeId: 'shared-bot-id:1',
+          roleKind: 'bot',
+          botId: 'shared-bot-id',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: LOCAL_CHAT_ID,
+          chatAvailable: true,
+          handedOffAt: NOW - 40_000,
+          handoffSummary: '本机首棒处理',
+          itemNumber: 1,
+          itemStatus: 'done',
+          links: []
+        },
+        {
+          nodeId: 'shared-bot-id:2',
+          roleKind: 'bot',
+          botId: 'shared-bot-id',
+          displayName: 'dev-bot',
+          server: { name: 'Win-Server', on: 'env-win-server' },
+          visualState: 'waiting_owner',
+          round: 1,
+          chatId: REMOTE_CHAT_ID,
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: '远端等待拍板',
+          itemNumber: 1,
+          itemStatus: 'needs_you',
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-remote-settled',
+              status: 'completed',
+              agentName: 'codex-worker',
+              branch: 'feat/proj-40',
+              taskSummary: '远端已完结子任务',
+              startedAt: NOW - 20_000,
+              settledAt: NOW - 12_000,
+              terminalHandle: null,
+              worktreeId: 'repo-1::C:/ws/proj-40',
+              worktreeCleaned: true,
+              workspaceKind: 'worktree',
+              hostId: 'env-win-server'
+            }
+          ]
+        }
+      ]
+    })
+
+    const remoteOnlyItem = makeItem({
+      uid: 'uid-remote-only',
+      number: 9,
+      botId: 'only-remote-bot',
+      botName: 'qa-bot',
+      server: { name: 'QA-Box', on: 'env-qa-box' },
+      chatId: REMOTE_COORD_CHAT_ID,
+      taskKey: 'PROJ-49',
+      title: '[PROJ-49] 纯远端无预构建链卡片',
+      relayChain: undefined
+    })
+
+    const openChatPayloads: Array<Record<string, unknown>> = []
+    const submitPayloads: Array<Record<string, unknown>> = []
+    const avatarRequests: Array<string[]> = []
+
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () =>
+          makeSnapshot({
+            items: [localItem, remoteItem, remoteOnlyItem],
+            activePipelines: [],
+            completedPipelines: []
+          }),
+        'inbox.getBotAvatars': (input) => {
+          const req = (input as { botIds?: string[] } | undefined)?.botIds ?? []
+          avatarRequests.push(req)
+          return {
+            avatars: {
+              'shared-bot-id': SAMPLE_PNG_DATA_URI
+            }
+          }
+        },
+        'inbox.openChat': (input) => {
+          openChatPayloads.push(input as Record<string, unknown>)
+          return { ok: true }
+        },
+        'inbox.submitReply': (input) => {
+          submitPayloads.push(input as Record<string, unknown>)
+          const repliedUid = (input as { uid?: string }).uid
+          return {
+            ok: true,
+            snapshot: makeSnapshot({
+              items: [localItem, remoteItem, remoteOnlyItem].filter((it) => it.uid !== repliedUid)
+            })
+          }
+        }
+      }
+    })
+
+    let html = ''
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    // 1. Remote-only botIds are NOT sent to local filesystem avatar lookup
+    assert.deepEqual(avatarRequests, [['shared-bot-id']])
+
+    // 2. Remote card displays server-badge, node-server-tag, inspector-server-tag, and data-environment
+    assert.equal(html.includes('🌐 Win-Server'), true, 'Remote card must display 🌐 Win-Server badge')
+    assert.equal(html.includes('🌐 QA-Box'), true, 'Fallback remote chain must display 🌐 QA-Box badge')
+    assert.match(
+      html,
+      /data-action="open-chat"[^>]*data-chat-id="00000000-0000-4000-8000-000000000488"[^>]*data-environment="env-win-server"/s,
+      'Remote inspector open-chat button must carry data-environment="env-win-server"'
+    )
+    assert.match(
+      html,
+      /data-action="open-worker-coordinator"[^>]*data-pod-id="pod-remote-settled"[^>]*data-environment="env-win-server"/s,
+      'Settled worker coordinator button on remote node must carry data-environment="env-win-server"'
+    )
+
+    // Local card open-chat button must NOT carry data-environment
+    assert.equal(
+      /data-action="open-chat"[^>]*data-chat-id="00000000-0000-4000-8000-000000000188"[^>]*data-environment=/s.test(
+        html
+      ),
+      false,
+      'Local open-chat button must omit data-environment'
+    )
+
+    // Remote node sharing `shared-bot-id` with local bot must use fallback initial avatar instead of local avatar PNG
+    let remoteCardStart = html.indexOf('data-card-key="needs:uid-remote-shared"')
+    assert.ok(remoteCardStart >= 0, 'Remote card must exist in rendered HTML')
+    let remoteCardEnd = html.indexOf('</article>', remoteCardStart)
+    let remoteCardHtml = html.slice(remoteCardStart, remoteCardEnd)
+    assert.equal(
+      remoteCardHtml.includes('data-action="quick-reply"'),
+      true,
+      'Default focus on remote #1 hop must render approval quick-reply actions'
+    )
+    const remoteInspectorIdx = remoteCardHtml.indexOf('class="node-inspector"')
+    const remoteInspectorHtml = remoteCardHtml.slice(remoteInspectorIdx)
+    assert.equal(
+      remoteInspectorHtml.includes('class="avatar-img'),
+      false,
+      'Remote inspector must not reuse local bot avatar.png for same-ID remote bot'
+    )
+
+    // Selecting hop 1 (local #1 on the same cross-host chain) must NOT falsely match remote approvalItem #1
+    ctrl.selectNode('needs:uid-remote-shared', 'shared-bot-id:1')
+    remoteCardStart = html.indexOf('data-card-key="needs:uid-remote-shared"')
+    remoteCardEnd = html.indexOf('</article>', remoteCardStart)
+    remoteCardHtml = html.slice(remoteCardStart, remoteCardEnd)
+    assert.equal(
+      remoteCardHtml.includes('data-action="quick-reply"'),
+      false,
+      'Cross-host same itemNumber #1 on local hop must NOT render remote approval form'
+    )
+    ctrl.selectNode('needs:uid-remote-shared', 'shared-bot-id:2')
+
+    // 3. Action passthrough: openChat (local vs remote) & openWorkerCoordinator (remote)
+    await ctrl.openChat('shared-bot-id', LOCAL_CHAT_ID, undefined)
+    await ctrl.openChat('shared-bot-id', REMOTE_CHAT_ID, 'env-win-server')
+    await ctrl.openWorkerCoordinator({
+      podId: 'pod-remote-settled',
+      agentName: 'codex-worker',
+      botId: 'shared-bot-id',
+      chatId: REMOTE_CHAT_ID,
+      environment: 'env-win-server'
+    })
+    assert.deepEqual(openChatPayloads, [
+      { botId: 'shared-bot-id', chatId: LOCAL_CHAT_ID },
+      { botId: 'shared-bot-id', chatId: REMOTE_CHAT_ID, environment: 'env-win-server' },
+      { botId: 'shared-bot-id', chatId: REMOTE_CHAT_ID, environment: 'env-win-server' }
+    ])
+
+    // 4. Submit reply on remote card passes environment; local card omits environment
+    await ctrl.quickReplyByIndex('uid-local-shared', 0)
+    await ctrl.quickReplyByIndex('uid-remote-shared', 0)
+
+    assert.equal(submitPayloads.length, 2)
+    assert.equal(
+      'environment' in submitPayloads[0]!,
+      false,
+      'Local submitReply payload must omit environment field'
+    )
+    assert.equal(
+      submitPayloads[1]?.environment,
+      'env-win-server',
+      'Remote submitReply payload must pass environment: server.on'
+    )
 
     ctrl.dispose()
   })

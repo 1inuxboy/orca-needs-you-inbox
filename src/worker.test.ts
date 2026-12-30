@@ -10,29 +10,38 @@ import {
   aggregateDualZoneState,
   aggregateThreeZoneState,
   annotateSharedSessionsAcrossPipelines,
+  areTaskKeysSuffixCompatible,
   buildItemContext,
   buildRelayChain,
   classifyLinkKind,
   computeStatusBarState,
+  doRepoIdentitiesConflict,
   ensureSafeInboxSnapshot,
   extractBranchTaskKey,
   extractCanonicalBusinessUrlKey,
   extractCanonicalBusinessUrlKeys,
   extractExternalLinks,
+  extractFullTaskKeyNamespaceSlug,
   extractOrchestrationRecords,
+  extractRepoIdentityKeys,
   extractTaskKey,
   hasForeignTaskReferenceOnly,
   mapAskEventQuestions,
   mapDecisionsToQuestions,
   mapRawItemToInboxItem,
   mergeQuestionDetails,
+  normalizeBotServer,
+  normalizeEnvironmentSelector,
   normalizeLocalWorktrees,
   parseSettings,
   parseTitleBotPrefix,
+  pickCanonicalTaskKey,
   pruneNotifiedKeys,
   sanitizeExternalUrl,
   sanitizeJsonValue,
   truncateSnapshotForCache,
+  withEnvironmentArgs,
+  getBotScopeKey,
   type RawBotChat,
   type RawBotSummary,
   type RawWorktreeEntry
@@ -3572,6 +3581,7 @@ describe('worker & domain behavior', () => {
         }
       } finally {
         await worker.deactivate()
+        workerModule.setWorkerTestDeps(undefined)
       }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true })
@@ -5387,6 +5397,7 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
         assert.equal(calls.some((c) => c.args[0] === 'orchestration' && c.args[1] === 'send'), false)
       } finally {
         await worker.deactivate()
+        workerModule.setWorkerTestDeps(undefined)
       }
     } finally {
       await env.cleanup()
@@ -5563,6 +5574,7 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
         assert.equal(launchCall.args.includes('--worktree'), false, 'must omit --worktree when path deleted')
       } finally {
         await worker.deactivate()
+        workerModule.setWorkerTestDeps(undefined)
       }
     } finally {
       await env.cleanup()
@@ -6101,6 +6113,7 @@ describe('v0.6.0 token diagnostics engine & worker RPCs', () => {
         assert.equal(launchCallsArgs.length, 2)
       } finally {
         await worker.deactivate()
+        workerModule.setWorkerTestDeps(undefined)
       }
     } finally {
       await env.cleanup()
@@ -16103,6 +16116,1821 @@ if (args[0] === 'bot' && args[1] === 'list') {
       )
     } finally {
       await env.cleanup()
+    }
+  })
+
+  test('REQ-64 AC-1 & AC-2: active structworker terminal binding from SQLite, terminal switch navigated:false fallback to worktree activate, and cleaned-worktree + coordinator metadata decoration', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nyi-req64-'))
+    try {
+      const orchDbPath = path.join(tmpDir, 'orchestration.db')
+      const sessDbPath = path.join(tmpDir, 'agent-session-domain.db')
+      const nowMs = 1_776_910_000_000
+
+      const orchDb = new DatabaseSync(orchDbPath)
+      try {
+        orchDb.exec(`
+          CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            task_title TEXT,
+            display_name TEXT,
+            status TEXT,
+            result TEXT
+          );
+          CREATE TABLE runs (
+            id TEXT PRIMARY KEY,
+            objective TEXT,
+            coordinator_orca_session_id TEXT
+          );
+          CREATE TABLE dispatch_contexts (
+            id TEXT PRIMARY KEY,
+            run_id TEXT,
+            task_id TEXT,
+            status TEXT,
+            termination_reason TEXT,
+            assignee_handle TEXT,
+            assignee_pane_key TEXT,
+            assignee_orca_session_id TEXT,
+            creator_orca_session_id TEXT,
+            dispatched_at INTEGER,
+            completed_at INTEGER,
+            follow_up_of_dispatch_id TEXT,
+            creator_dispatch_id TEXT,
+            host_scope TEXT
+          );
+          CREATE TABLE worker_terminal_resources (
+            id TEXT PRIMARY KEY,
+            origin_dispatch_id TEXT,
+            owner_dispatch_id TEXT,
+            worktree_id TEXT,
+            terminal_handle TEXT,
+            pane_key TEXT,
+            host_scope TEXT,
+            ownership_state TEXT,
+            release_state TEXT
+          );
+        `)
+        // 1) Running supervised worker with active structworker handle (note: pane_key suffix differs from worktree ps, matching real Orca runtime)
+        orchDb
+          .prepare(
+            `INSERT INTO dispatch_contexts (id, run_id, task_id, status, assignee_handle, assignee_pane_key, assignee_orca_session_id, creator_orca_session_id, dispatched_at, completed_at, host_scope)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            'ctx_live_64',
+            'run_64',
+            'task_live_64',
+            'dispatched',
+            'structworker_live_handle_64',
+            'structured-agent-session-sess-worker-64:db-suffix-1',
+            'sess-worker-64',
+            'chat-coord-64',
+            nowMs - 20_000,
+            null,
+            '{"kind":"local","hostId":"local"}'
+          )
+        orchDb
+          .prepare(
+            `INSERT INTO worker_terminal_resources (id, origin_dispatch_id, owner_dispatch_id, worktree_id, terminal_handle, pane_key, host_scope, ownership_state, release_state)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            'wtr_live_64',
+            'ctx_live_64',
+            'ctx_live_64',
+            'repo-inbox::/tmp/nonexistent-live-in-ps-64',
+            'structworker_live_handle_64',
+            'structured-agent-session-sess-worker-64:db-suffix-1',
+            '{"kind":"local","hostId":"local"}',
+            'owned',
+            'not_requested'
+          )
+
+        // 2) Settled worker whose terminal was released and worktree was cleaned (missing from worktree ps and disk)
+        orchDb
+          .prepare(`INSERT INTO tasks (id, task_title, display_name, status, result) VALUES (?, ?, ?, ?, ?)`)
+          .run('task_done_64', '[ORCA-NEEDS-YOU-INBOX-REQ-60] 历史已完成任务', '历史任务', 'succeeded', '已完成交付')
+        orchDb
+          .prepare(
+            `INSERT INTO dispatch_contexts (id, run_id, task_id, status, assignee_handle, assignee_pane_key, assignee_orca_session_id, creator_orca_session_id, dispatched_at, completed_at, host_scope)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            'ctx_done_64',
+            'run_done_64',
+            'task_done_64',
+            'completed',
+            'structworker_released_handle_60',
+            'structured-agent-session-sess-done-60:db-suffix-2',
+            'sess-done-60',
+            'chat-coord-done-60',
+            nowMs - 90_000,
+            nowMs - 30_000,
+            '{"kind":"local","hostId":"local"}'
+          )
+        orchDb
+          .prepare(
+            `INSERT INTO worker_terminal_resources (id, origin_dispatch_id, owner_dispatch_id, worktree_id, terminal_handle, pane_key, host_scope, ownership_state, release_state)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            'wtr_done_64',
+            'ctx_done_64',
+            'ctx_done_64',
+            'repo-inbox::/tmp/nonexistent-cleaned-wt-60',
+            'structworker_released_handle_60',
+            'structured-agent-session-sess-done-60:db-suffix-2',
+            '{"kind":"local","hostId":"local"}',
+            'released',
+            'released'
+          )
+      } finally {
+        orchDb.close()
+      }
+
+      const sessDb = new DatabaseSync(sessDbPath)
+      try {
+        sessDb.exec(`CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT);`)
+        sessDb
+          .prepare(`INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)`)
+          .run(
+            'sess-done-60',
+            JSON.stringify({
+              provider: 'codex',
+              location: { workspaceId: 'repo-inbox::/tmp/nonexistent-cleaned-wt-60' }
+            })
+          )
+        sessDb
+          .prepare(`INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)`)
+          .run(
+            'chat-coord-done-60',
+            JSON.stringify({
+              provider: 'antigravity',
+              conversationName: 'REQ-60 协调会话'
+            })
+          )
+      } finally {
+        sessDb.close()
+      }
+
+      let switchResponseMode: 'navigated_true' | 'navigated_false' | 'stale_err' = 'navigated_true'
+      let worktreeActivateOk = true
+      const switchCalls: string[] = []
+      const activateCalls: string[] = []
+
+      const { runner } = createFakeRunner((args) => {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return okJson({ bots: [{ id: 'bot-dev', name: 'dev-bot', state: 'active' }] })
+        }
+        if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+          return okJson({ items: [], nextCursor: null })
+        }
+        if (args[0] === 'bot' && args[1] === 'chats') {
+          return okJson({
+            chats: [
+              { id: 'chat-coord-64', title: '[ORCA-NEEDS-YOU-INBOX-REQ-64] 开发协调', home: false, closed: false },
+              { id: 'chat-coord-done-60', title: '[ORCA-NEEDS-YOU-INBOX-REQ-60] 历史协调', home: false, closed: true }
+            ]
+          })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return okJson({ messages: [] })
+        }
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          return okJson({
+            worktrees: [
+              {
+                worktreeId: 'repo-inbox::/tmp/nonexistent-live-in-ps-64',
+                workspaceKind: 'git',
+                hostId: 'local',
+                bot: 'bot-dev',
+                branch: 'refs/heads/feat/task-orca-needs-you-inbox-req-64',
+                agents: [
+                  {
+                    paneKey: 'structured-agent-session-sess-worker-64:ps-suffix-9',
+                    orcaSessionId: 'sess-worker-64',
+                    parentPaneKey: 'structured-agent-session-chat-coord-64:coord-1',
+                    state: 'working',
+                    agentType: 'antigravity',
+                    prompt: 'Your task ID is: task_live_64\n--dispatch-id ctx_live_64\n=== TASK ===\nBuilder REQ-64',
+                    stateStartedAt: nowMs - 20_000,
+                    updatedAt: nowMs - 1_000
+                  }
+                ]
+              }
+            ]
+          })
+        }
+        if (args[0] === 'terminal' && args[1] === 'list') {
+          // `terminal list` only returns regular PTYs, NOT `structworker_*`
+          return okJson({ terminals: [] })
+        }
+        if (args[0] === 'terminal' && args[1] === 'switch') {
+          const handle = args[args.indexOf('--terminal') + 1] ?? ''
+          switchCalls.push(handle)
+          if (switchResponseMode === 'stale_err') {
+            return errJson('terminal_handle_stale', 'No live terminal matches')
+          }
+          return okJson({
+            focus: { navigated: switchResponseMode === 'navigated_true' }
+          })
+        }
+        if (args[0] === 'worktree' && args[1] === 'activate') {
+          const wt = args[args.indexOf('--worktree') + 1] ?? ''
+          activateCalls.push(wt)
+          return worktreeActivateOk
+            ? okJson({ activated: true })
+            : errJson('worktree_not_found', 'Worktree removed')
+        }
+        return okJson({})
+      })
+
+      workerModule.setWorkerTestDeps({
+        cliRunner: runner,
+        now: () => nowMs,
+        orcaDataDir: tmpDir
+      })
+      const host = mockHost()
+      const worker = await mountWorker(workerModule, { host })
+
+      try {
+        const snap = (await worker.request('inbox.refresh')) as InboxSnapshot
+        assert.equal(snap.activePipelines.length, 1)
+        const livePod = snap.activePipelines[0].workerPods[0]
+        assert.equal(
+          livePod.terminalHandle,
+          'structworker_live_handle_64',
+          'Running worker must bind active structworker_* handle from SQLite even when paneKey suffix differs'
+        )
+        assert.equal(
+          livePod.worktreeCleaned,
+          undefined,
+          'Worktree present in worktree ps must NOT be marked cleaned'
+        )
+        assert.equal(livePod.coordinatorBotId, 'bot-dev')
+        assert.equal(livePod.coordinatorChatId, 'chat-coord-64')
+
+        assert.equal(snap.completedPipelines?.length, 1)
+        const settledPod = snap.completedPipelines![0].relayChain.flatMap((n) => n.workerPods ?? [])[0]
+        assert.equal(
+          settledPod.terminalHandle,
+          null,
+          'Released structworker_* handle must NOT bind to completed worker'
+        )
+        assert.equal(
+          settledPod.worktreeCleaned,
+          true,
+          'Worktree absent from worktree ps and missing on disk must be marked worktreeCleaned: true'
+        )
+        assert.equal(
+          settledPod.coordinatorBotId,
+          null,
+          'Closed coordinator session (closed: true) must NOT be exposed as an openable coordinator fallback'
+        )
+        assert.equal(settledPod.coordinatorChatId, null)
+        assert.equal(settledPod.coordinatorUnavailableReason, 'chat_closed')
+
+        // Focus strategy 1: structworker switch succeeds with navigated: true -> method: 'terminal'
+        switchResponseMode = 'navigated_true'
+        const r1 = await worker.request('inbox.focusWorker', {
+          terminalHandle: livePod.terminalHandle,
+          worktreeId: livePod.worktreeId,
+          workspaceKind: 'worktree'
+        })
+        assert.deepEqual(r1, { ok: true, method: 'terminal' })
+        assert.deepEqual(switchCalls, ['structworker_live_handle_64'])
+        assert.deepEqual(activateCalls, [])
+
+        // Focus strategy 2: structworker switch returns ok:true with focus.navigated:false -> falls back to worktree activate
+        switchResponseMode = 'navigated_false'
+        const r2 = await worker.request('inbox.focusWorker', {
+          terminalHandle: livePod.terminalHandle,
+          worktreeId: livePod.worktreeId,
+          workspaceKind: 'worktree'
+        })
+        assert.deepEqual(r2, { ok: true, method: 'worktree' })
+        assert.equal(switchCalls.length, 2)
+        assert.deepEqual(activateCalls, ['repo-inbox::/tmp/nonexistent-live-in-ps-64'])
+
+        // Focus strategy 3: structworker switch returns terminal_handle_stale AND worktree activate fails -> explicit cleaned error
+        switchResponseMode = 'stale_err'
+        worktreeActivateOk = false
+        await assert.rejects(
+          () =>
+            worker.request('inbox.focusWorker', {
+              terminalHandle: livePod.terminalHandle,
+              worktreeId: 'repo-inbox::/tmp/nonexistent-cleaned-wt-60',
+              workspaceKind: 'worktree'
+            }),
+          (err: unknown) =>
+            (err as { code?: string }).code === 'unavailable' &&
+            /已清理或不可用/.test(String((err as { message?: string }).message))
+        )
+      } finally {
+        await worker.deactivate()
+        workerModule.setWorkerTestDeps(undefined)
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('REQ-64 AC-3: canonicalizes short and full taskKeys (e.g. REQ-56 <-> ORCA-NEEDS-YOU-INBOX-REQ-56) within same coordinator session or same repo without false cross-repo/cross-ticket merges', () => {
+    const nowMs = 1_776_920_000_000
+    const bots: RawBotSummary[] = [
+      { id: 'bot-pm', name: 'pm-bot' },
+      { id: 'bot-dev', name: 'dev-bot' }
+    ]
+
+    // 1. Pure helper boundary & negative checks
+    assert.equal(areTaskKeysSuffixCompatible('REQ-56', 'ORCA-NEEDS-YOU-INBOX-REQ-56'), true)
+    assert.equal(areTaskKeysSuffixCompatible('ORCA-NEEDS-YOU-INBOX-REQ-56', 'REQ-56'), true)
+    assert.equal(areTaskKeysSuffixCompatible('INBOX-REQ-56', 'ORCA-NEEDS-YOU-INBOX-REQ-56'), true)
+    assert.equal(areTaskKeysSuffixCompatible('REQ-56', 'ORCA-NEEDS-YOU-INBOX-REQ-57'), false)
+    assert.equal(areTaskKeysSuffixCompatible('REQ-6', 'ORCA-NEEDS-YOU-INBOX-REQ-56'), false)
+    assert.equal(areTaskKeysSuffixCompatible('BUG-56', 'ORCA-NEEDS-YOU-INBOX-REQ-56'), false)
+    assert.equal(areTaskKeysSuffixCompatible('OTHER-APP-REQ-56', 'ORCA-NEEDS-YOU-INBOX-REQ-56'), false)
+    assert.equal(
+      pickCanonicalTaskKey('REQ-56', 'ORCA-NEEDS-YOU-INBOX-REQ-56'),
+      'ORCA-NEEDS-YOU-INBOX-REQ-56'
+    )
+    assert.equal(
+      extractFullTaskKeyNamespaceSlug('ORCA-NEEDS-YOU-INBOX-REQ-56'),
+      'orca-needs-you-inbox'
+    )
+    assert.equal(extractFullTaskKeyNamespaceSlug('REQ-56'), null)
+    assert.ok(
+      extractRepoIdentityKeys({
+        worktreeId: 'repo-uuid-1::/Users/tester/orca/workspaces/orca-needs-you-inbox/task-req-56'
+      }).includes('repo-slug:orca-needs-you-inbox')
+    )
+
+    // 2. Positive Case A: Same coordinator session (and upstream handoff chain) merges short `[REQ-56]` item with full `ORCA-NEEDS-YOU-INBOX-REQ-56` worker
+    const chatsSameCoord = new Map<string, readonly RawBotChat[]>([
+      ['bot-pm', [{ id: 'chat-pm-56', title: '[REQ-56] 需求立项', home: false, closed: false }]],
+      ['bot-dev', [{ id: 'chat-dev-56', title: '[REQ-56] 开发实现', home: false, closed: false }]]
+    ])
+    const aggSameCoord = aggregateThreeZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: bots[1],
+          rawItem: {
+            uid: 'uid-dev-56',
+            number: 56,
+            title: '[REQ-56] 开发聚焦降级与单号归一',
+            status: 'in_progress',
+            chat: { id: 'chat-dev-56', kind: 'chat', title: '[REQ-56] 开发实现' },
+            updatedAt: nowMs - 5_000
+          }
+        }
+      ],
+      closedItems: [
+        {
+          bot: bots[0],
+          rawItem: {
+            uid: 'uid-pm-56',
+            number: 12,
+            title: '[REQ-56] 需求拆解',
+            status: 'done',
+            chat: { id: 'chat-pm-56', kind: 'chat', title: '[REQ-56] 需求立项' },
+            updatedAt: nowMs - 30_000,
+            closedAt: nowMs - 25_000
+          }
+        }
+      ],
+      messages: [
+        {
+          id: 'm-handoff-56',
+          type: 'handoff',
+          from_handle: 'orca_session_id:chat-pm-56',
+          to_handle: 'orca_session_id:chat-dev-56',
+          subject: '[REQ-56] 移交开发',
+          body: '请按规格实现',
+          created_at: new Date(nowMs - 24_000).toISOString()
+        }
+      ],
+      worktrees: [
+        {
+          worktreeId: 'repo-inbox::/tmp/orca/workspaces/orca-needs-you-inbox/task-orca-needs-you-inbox-req-56',
+          workspaceKind: 'git',
+          hostId: 'local',
+          bot: 'bot-dev',
+          branch: 'refs/heads/feat/task-orca-needs-you-inbox-req-56',
+          agents: [
+            {
+              paneKey: 'structured-agent-session-worker-56:1',
+              orcaSessionId: 'worker-56',
+              parentPaneKey: 'structured-agent-session-chat-dev-56:1',
+              state: 'working',
+              agentType: 'codex',
+              taskTitle: 'Builder: ORCA-NEEDS-YOU-INBOX-REQ-56',
+              stateStartedAt: nowMs - 10_000,
+              updatedAt: nowMs - 1_000
+            }
+          ]
+        }
+      ],
+      chatsByBotId: chatsSameCoord,
+      completedDispatches: [
+        {
+          dispatchId: 'ctx_r1_short_56',
+          taskId: 'task_r1_56',
+          status: 'done',
+          taskTitle: '[REQ-56] 第一轮实现',
+          botId: 'bot-dev',
+          botName: 'dev-bot',
+          coordinatorChatId: 'chat-dev-56',
+          assigneeSessionId: 'worker-56-r1',
+          agentName: 'claude',
+          worktreeId: 'repo-inbox::/tmp/orca/workspaces/orca-needs-you-inbox/task-req-56',
+          dispatchedAt: nowMs - 50_000,
+          completedAt: nowMs - 20_000
+        }
+      ],
+      nowMs
+    })
+
+    assert.equal(aggSameCoord.activePipelines.length, 1, 'Short & full taskKeys in same session must merge into 1 active card')
+    assert.equal(aggSameCoord.completedPipelines.length, 0, 'Prior short-key round must not leak as a 2nd card in completed zone')
+    assert.equal(aggSameCoord.activePipelines[0].taskKey, 'ORCA-NEEDS-YOU-INBOX-REQ-56')
+    assert.equal(aggSameCoord.activePipelines[0].workerPods.length, 2, 'Both R1 short-key pod and R2 full-key pod attach to the single card')
+
+    // 3. Positive Case B: Cross-session within the SAME repository merges short `REQ-56` and full `ORCA-NEEDS-YOU-INBOX-REQ-56`
+    const chatsCrossSessionSameRepo = new Map<string, readonly RawBotChat[]>([
+      [
+        'bot-dev',
+        [
+          { id: 'chat-old-56', title: '[REQ-56] 历史会话', home: false, closed: true },
+          { id: 'chat-new-56', title: '[ORCA-NEEDS-YOU-INBOX-REQ-56] 新调度会话', home: false, closed: false }
+        ]
+      ]
+    ])
+    const aggSameRepo = aggregateThreeZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: bots[1],
+          rawItem: {
+            uid: 'uid-new-56',
+            number: 58,
+            title: '[ORCA-NEEDS-YOU-INBOX-REQ-56] 第二棒推进',
+            description: '关联 PR: https://github.com/acme/orca-needs-you-inbox/pull/56',
+            status: 'in_progress',
+            chat: { id: 'chat-new-56', kind: 'chat', title: '[ORCA-NEEDS-YOU-INBOX-REQ-56] 新调度会话' },
+            updatedAt: nowMs - 2_000
+          }
+        }
+      ],
+      closedItems: [
+        {
+          bot: bots[1],
+          rawItem: {
+            uid: 'uid-old-56',
+            number: 55,
+            title: '[REQ-56] 第一棒已完成',
+            description: '首轮 PR: https://github.com/acme/orca-needs-you-inbox/pull/55',
+            status: 'done',
+            chat: { id: 'chat-old-56', kind: 'chat', title: '[REQ-56] 历史会话' },
+            updatedAt: nowMs - 40_000,
+            closedAt: nowMs - 35_000
+          }
+        }
+      ],
+      messages: [],
+      worktrees: [],
+      chatsByBotId: chatsCrossSessionSameRepo,
+      completedDispatches: [
+        {
+          dispatchId: 'ctx_old_wt_56',
+          taskId: 'task_old_wt_56',
+          status: 'done',
+          taskTitle: '[REQ-56] 旧会话独立派单',
+          botId: 'bot-dev',
+          botName: 'dev-bot',
+          coordinatorChatId: 'chat-old-standalone-56',
+          assigneeSessionId: 'sess-old-standalone-56',
+          agentName: 'codex',
+          worktreeId: 'repo-inbox::/tmp/orca/workspaces/orca-needs-you-inbox/task-req-56',
+          dispatchedAt: nowMs - 60_000,
+          completedAt: nowMs - 45_000
+        }
+      ],
+      nowMs
+    })
+    assert.equal(aggSameRepo.activePipelines.length, 1, 'Same-repo short & full taskKeys across sessions must merge into 1 card')
+    assert.equal(aggSameRepo.completedPipelines.length, 0, 'Same-repo historical short-key card must not split into a 2nd completed card')
+    assert.equal(aggSameRepo.activePipelines[0].taskKey, 'ORCA-NEEDS-YOU-INBOX-REQ-56')
+
+    // 4. Negative Cases:
+    // (a) Different repository `other-app` `[REQ-56]` vs `orca-needs-you-inbox` `[ORCA-NEEDS-YOU-INBOX-REQ-56]` -> MUST NOT MERGE
+    // (b) Unrelated isolated `[REQ-56]` without repo or shared chat -> MUST NOT MERGE
+    // (c) Different ticket number/type in same repo/session (`[REQ-57]` & `[BUG-56]`) -> MUST NOT MERGE
+    const chatsNeg = new Map<string, readonly RawBotChat[]>([
+      [
+        'bot-dev',
+        [
+          { id: 'chat-inbox-56', title: '[ORCA-NEEDS-YOU-INBOX-REQ-56] 收件箱任务', home: false, closed: false },
+          { id: 'chat-other-repo-56', title: '[REQ-56] 另一仓库同编号任务', home: false, closed: false },
+          { id: 'chat-inbox-58', title: '[ORCA-NEEDS-YOU-INBOX-REQ-58] 收件箱任务58', home: false, closed: false },
+          { id: 'chat-orphan-58', title: '[REQ-58] 无仓库关联任务58', home: false, closed: false },
+          { id: 'chat-inbox-57', title: '[REQ-57] 同仓异号任务', home: false, closed: false },
+          { id: 'chat-inbox-bug56', title: '[BUG-56] 同仓异类型任务', home: false, closed: false }
+        ]
+      ]
+    ])
+    const aggNeg = aggregateThreeZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: bots[1],
+          rawItem: {
+            uid: 'uid-neg-inbox-56',
+            number: 101,
+            title: '[ORCA-NEEDS-YOU-INBOX-REQ-56] 收件箱主单',
+            description: 'https://github.com/acme/orca-needs-you-inbox/pull/101',
+            status: 'in_progress',
+            chat: { id: 'chat-inbox-56', kind: 'chat', title: '[ORCA-NEEDS-YOU-INBOX-REQ-56] 收件箱任务' },
+            updatedAt: nowMs - 1_000
+          }
+        },
+        {
+          bot: bots[1],
+          rawItem: {
+            uid: 'uid-neg-other-56',
+            number: 102,
+            title: '[REQ-56] 另一仓库任务',
+            description: 'https://github.com/acme/other-app/pull/56',
+            status: 'in_progress',
+            chat: { id: 'chat-other-repo-56', kind: 'chat', title: '[REQ-56] 另一仓库同编号任务' },
+            updatedAt: nowMs - 2_000
+          }
+        },
+        {
+          bot: bots[1],
+          rawItem: {
+            uid: 'uid-neg-inbox-58',
+            number: 106,
+            title: '[ORCA-NEEDS-YOU-INBOX-REQ-58] 收件箱主单58',
+            description: 'https://github.com/acme/orca-needs-you-inbox/pull/106',
+            status: 'in_progress',
+            chat: { id: 'chat-inbox-58', kind: 'chat', title: '[ORCA-NEEDS-YOU-INBOX-REQ-58] 收件箱任务58' },
+            updatedAt: nowMs - 2_500
+          }
+        },
+        {
+          bot: bots[1],
+          rawItem: {
+            uid: 'uid-neg-orphan-58',
+            number: 103,
+            title: '[REQ-58] 无仓无共享会话孤立单',
+            status: 'in_progress',
+            chat: { id: 'chat-orphan-58', kind: 'chat', title: '[REQ-58] 无仓库关联任务58' },
+            updatedAt: nowMs - 3_000
+          }
+        },
+        {
+          bot: bots[1],
+          rawItem: {
+            uid: 'uid-neg-inbox-57',
+            number: 104,
+            title: '[REQ-57] 同仓不同编号',
+            description: 'https://github.com/acme/orca-needs-you-inbox/pull/104',
+            status: 'in_progress',
+            chat: { id: 'chat-inbox-57', kind: 'chat', title: '[REQ-57] 同仓异号任务' },
+            updatedAt: nowMs - 4_000
+          }
+        },
+        {
+          bot: bots[1],
+          rawItem: {
+            uid: 'uid-neg-inbox-bug56',
+            number: 105,
+            title: '[BUG-56] 同仓不同类型',
+            description: 'https://github.com/acme/orca-needs-you-inbox/pull/105',
+            status: 'in_progress',
+            chat: { id: 'chat-inbox-bug56', kind: 'chat', title: '[BUG-56] 同仓异类型任务' },
+            updatedAt: nowMs - 5_000
+          }
+        }
+      ],
+      closedItems: [],
+      messages: [],
+      worktrees: [],
+      chatsByBotId: chatsNeg,
+      nowMs
+    })
+
+    assert.equal(
+      aggNeg.activePipelines.length,
+      6,
+      'Cross-repo REQ-56, repo-less isolated REQ-58, REQ-57, and BUG-56 must remain 6 distinct cards without false merging'
+    )
+  })
+
+  test('REQ-64 QA Round 1 Regression (P1-1, P1-2, P1-3 & P2-1~3): isolates cross-repo identical short taskKeys with disambiguated pipelineKeys, preserves R1 Token + item_links across merged short/full rounds, blocks resurrected dead structworker handles & Home/closed coordinator fallbacks, and guards remote hostId + folder-workspace focus', async () => {
+    const nowMs = 1_776_940_000_000
+    const bots: RawBotSummary[] = [
+      { id: 'bot-dev', name: 'dev-bot' },
+      { id: 'bot-ops', name: 'ops-bot' }
+    ]
+
+    // 1. [P1-1] Two different repositories both using identical bare short key `REQ-56` MUST NOT merge in Active or Completed zones
+    assert.equal(
+      doRepoIdentitiesConflict(
+        new Set(['repo-full:github.com/acme/repo-alpha', 'repo-slug:repo-alpha']),
+        new Set(['repo-full:github.com/acme/repo-beta', 'repo-slug:repo-beta'])
+      ),
+      true
+    )
+    const aggCrossRepoShort = aggregateThreeZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: bots[0],
+          rawItem: {
+            uid: 'u-alpha-56',
+            number: 10,
+            title: '[REQ-56] Repo Alpha feature',
+            description: 'https://github.com/acme/repo-alpha/pull/10',
+            status: 'in_progress',
+            chat: { id: 'c-alpha-56', kind: 'chat', title: '[REQ-56] Repo Alpha' },
+            updatedAt: nowMs - 2_000
+          }
+        },
+        {
+          bot: bots[1],
+          rawItem: {
+            uid: 'u-beta-56',
+            number: 20,
+            title: '[REQ-56] Repo Beta feature',
+            description: 'https://github.com/acme/repo-beta/pull/20',
+            status: 'in_progress',
+            chat: { id: 'c-beta-56', kind: 'chat', title: '[REQ-56] Repo Beta' },
+            updatedAt: nowMs - 1_000
+          }
+        }
+      ],
+      closedItems: [],
+      messages: [],
+      worktrees: [
+        // [P2-1] Remote host worktree must NOT be marked `worktreeCleaned` by local `isWorktreeCleaned`
+        {
+          worktreeId: 'repo-alpha::/tmp/ws/repo-alpha/task-req-56',
+          workspaceKind: 'git',
+          hostId: 'local',
+          bot: 'bot-dev',
+          branch: 'feat/task-req-56',
+          agents: [
+            {
+              paneKey: 'structured-agent-session-w-alpha:1',
+              orcaSessionId: 'w-alpha',
+              parentPaneKey: 'structured-agent-session-c-alpha-56:1',
+              state: 'working',
+              agentType: 'codex',
+              taskTitle: '[REQ-56] Alpha worker',
+              stateStartedAt: nowMs - 5_000,
+              updatedAt: nowMs - 1_000
+            }
+          ]
+        }
+      ],
+      completedDispatches: [
+        // A third repo `repo-gamma` with settled standalone `REQ-56` must NOT be swallowed by active `repo-alpha`/`repo-beta` `REQ-56`
+        {
+          dispatchId: 'ctx_gamma_56',
+          taskId: 'task_gamma_56',
+          status: 'done',
+          taskTitle: '[REQ-56] Repo Gamma standalone done',
+          resultMarkdown: 'Merged https://github.com/acme/repo-gamma/pull/30',
+          botId: 'bot-dev',
+          botName: 'dev-bot',
+          coordinatorChatId: 'c-home-dev',
+          assigneeSessionId: 's-gamma-56',
+          agentName: 'claude',
+          worktreeId: 'repo-gamma::/tmp/orca/workspaces/repo-gamma/task-req-56',
+          dispatchedAt: nowMs - 30_000,
+          completedAt: nowMs - 10_000
+        }
+      ],
+      chatsByBotId: new Map<string, readonly RawBotChat[]>([
+        [
+          'bot-dev',
+          [
+            { id: 'c-alpha-56', title: '[REQ-56] Repo Alpha', home: false, closed: false },
+            { id: 'c-home-dev', title: 'Home', home: true, closed: false }
+          ]
+        ],
+        ['bot-ops', [{ id: 'c-beta-56', title: '[REQ-56] Repo Beta', home: false, closed: false }]]
+      ]),
+      isWorktreeCleaned: (wtId) => wtId.includes('repo-gamma'),
+      nowMs
+    })
+
+    assert.equal(
+      aggCrossRepoShort.activePipelines.length,
+      2,
+      'Two different repositories both using short key REQ-56 must stay 2 distinct active cards'
+    )
+    assert.notEqual(
+      aggCrossRepoShort.activePipelines[0].pipelineKey,
+      aggCrossRepoShort.activePipelines[1].pipelineKey,
+      'Cross-repo REQ-56 cards must have disambiguated distinct pipelineKeys'
+    )
+    assert.equal(
+      aggCrossRepoShort.completedPipelines.length,
+      1,
+      'Repo Gamma settled standalone REQ-56 must not be swallowed by Repo Alpha/Beta active REQ-56'
+    )
+    const gammaPod = aggCrossRepoShort.completedPipelines[0].relayChain.flatMap((n) => n.workerPods ?? [])[0]
+    assert.equal(
+      gammaPod.coordinatorChatId,
+      null,
+      'Home Chat coordinator must NOT be exposed as coordinator fallback target'
+    )
+    assert.equal(gammaPod.coordinatorUnavailableReason, 'home_chat')
+
+    // [P2-1] Remote host pod check
+    const aggRemotePod = aggregateThreeZoneState({
+      bots: [bots[0]],
+      needsYouItems: [
+        {
+          uid: 'u-remote-pod',
+          number: 77,
+          botId: 'bot-dev',
+          botName: 'dev-bot',
+          chatId: 'c-remote-77',
+          isHomeChat: false,
+          title: '[PROJ-77] Remote worker check',
+          context: '',
+          questions: [],
+          externalLinks: [],
+          askedAt: nowMs - 5_000,
+          updatedAt: nowMs - 1_000,
+          version: 1,
+          askEventId: 'ask-77',
+          staleReplyWarning: null,
+          workerPods: [
+            {
+              podId: 'pod-remote-1',
+              status: 'running',
+              agentName: 'codex',
+              branch: 'feat/remote',
+              taskSummary: 'Remote pod',
+              startedAt: nowMs - 5_000,
+              terminalHandle: null,
+              worktreeId: 'remote-repo::/remote/path/wt',
+              workspaceKind: 'worktree',
+              hostId: 'runtime:paired-remote'
+            }
+          ]
+        }
+      ],
+      activeItems: [],
+      closedItems: [],
+      messages: [],
+      worktrees: [],
+      chatsByBotId: new Map([['bot-dev', [{ id: 'c-remote-77', title: '[PROJ-77]', home: false, closed: false }]]]),
+      isWorktreeCleaned: () => true,
+      nowMs
+    })
+    assert.equal(
+      aggRemotePod.items[0].workerPods?.[0]?.worktreeCleaned,
+      undefined,
+      'Non-local hostId pod must NOT be falsely marked worktreeCleaned by local worktree check'
+    )
+
+    // [P2-2] Full key with only `repo-id:` + `fullNamespaceSlug` matches short key with `repo-slug:`
+    const aggIdPlusNs = aggregateThreeZoneState({
+      bots: [bots[0]],
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: bots[0],
+          rawItem: {
+            uid: 'u-short-slug',
+            number: 81,
+            title: '[REQ-81] Short key with GitHub URL',
+            description: 'https://github.com/acme/orca-needs-you-inbox/pull/81',
+            status: 'in_progress',
+            chat: { id: 'c-81-a', kind: 'chat', title: '[REQ-81] Step 1' },
+            updatedAt: nowMs - 2_000
+          }
+        }
+      ],
+      closedItems: [],
+      messages: [],
+      worktrees: [],
+      completedDispatches: [
+        {
+          dispatchId: 'ctx_81_full_id_only',
+          taskId: 'task_81',
+          status: 'done',
+          taskTitle: 'Builder: ORCA-NEEDS-YOU-INBOX-REQ-81',
+          botId: 'bot-dev',
+          botName: 'dev-bot',
+          coordinatorChatId: 'c-81-b',
+          assigneeSessionId: 's-81-b',
+          agentName: 'codex',
+          worktreeId: 'uuid-custom-repo::/tmp/custom-flat-dir',
+          dispatchedAt: nowMs - 20_000,
+          completedAt: nowMs - 10_000
+        }
+      ],
+      chatsByBotId: new Map([
+        [
+          'bot-dev',
+          [
+            { id: 'c-81-a', title: '[REQ-81] Step 1', home: false, closed: false },
+            { id: 'c-81-b', title: '[ORCA-NEEDS-YOU-INBOX-REQ-81] Step 0', home: false, closed: true }
+          ]
+        ]
+      ]),
+      nowMs
+    })
+    assert.equal(aggIdPlusNs.activePipelines.length, 1)
+    assert.equal(aggIdPlusNs.activePipelines[0].taskKey, 'ORCA-NEEDS-YOU-INBOX-REQ-81')
+    assert.equal(aggIdPlusNs.completedPipelines.length, 0)
+
+    // 2. [P1-2, P1-3 & P2-3] Merged short+full Token preservation (including R1 item_links), dead structworker handle blocking, and folder-workspace stale terminal error copy
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nyi-req64-r1-'))
+    try {
+      const claudeDir = path.join(tmpDir, 'claude', 'proj')
+      await fs.mkdir(claudeDir, { recursive: true })
+      const coordClaudeId = '11111111-2222-4222-8222-aaaaaaaaaaaa'
+      const subClaudeId = '11111111-2222-4222-8222-bbbbbbbbbbbb'
+      await fs.writeFile(
+        path.join(claudeDir, `${coordClaudeId}.jsonl`),
+        [
+          JSON.stringify({
+            timestamp: new Date(nowMs - 40_000).toISOString(),
+            message: { id: 'm-r1', model: 'claude-sonnet-4-6', usage: { input_tokens: 10_000, output_tokens: 1_000 } }
+          }),
+          JSON.stringify({
+            timestamp: new Date(nowMs - 5_000).toISOString(),
+            message: { id: 'm-r2', model: 'claude-sonnet-4-6', usage: { input_tokens: 20_000, output_tokens: 2_000 } }
+          })
+        ].join('\n'),
+        'utf8'
+      )
+      await fs.writeFile(
+        path.join(claudeDir, `${subClaudeId}.jsonl`),
+        JSON.stringify({
+          timestamp: new Date(nowMs - 35_000).toISOString(),
+          message: { id: 'm-sub', model: 'claude-sonnet-4-6', usage: { input_tokens: 5_000, output_tokens: 500 } }
+        }),
+        'utf8'
+      )
+
+      const botDb = new DatabaseSync(path.join(tmpDir, 'bot-items.sqlite'))
+      try {
+        botDb.exec(`
+          CREATE TABLE items (uid TEXT PRIMARY KEY, number INT, owner_bot_id TEXT, chat_id TEXT, title TEXT, status TEXT, created_at INT, updated_at INT, closed_at INT);
+          CREATE TABLE item_links (item_uid TEXT, kind TEXT, ref TEXT);
+        `)
+        botDb.prepare('INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?)').run(
+          'u-r1',
+          55,
+          'bot-dev',
+          'c-merged-56',
+          '[REQ-56] R1 short key round',
+          'done',
+          nowMs - 50_000,
+          nowMs - 25_000,
+          nowMs - 25_000
+        )
+        botDb.prepare('INSERT INTO item_links VALUES (?,?,?)').run('u-r1', 'dispatch', 'ctx_r1_sub')
+        botDb.prepare('INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?)').run(
+          'u-r2',
+          56,
+          'bot-dev',
+          'c-merged-56',
+          '[ORCA-NEEDS-YOU-INBOX-REQ-56] R2 full key round',
+          'in_progress',
+          nowMs - 15_000,
+          nowMs - 2_000,
+          null
+        )
+      } finally {
+        botDb.close()
+      }
+
+      const orchDb = new DatabaseSync(path.join(tmpDir, 'orchestration.db'))
+      try {
+        orchDb.exec(`
+          CREATE TABLE dispatch_contexts (id TEXT PRIMARY KEY, assignee_orca_session_id TEXT, assignee_handle TEXT, assignee_pane_key TEXT, status TEXT, dispatched_at TEXT, created_at TEXT, completed_at TEXT, follow_up_of_dispatch_id TEXT, host_scope TEXT);
+          CREATE TABLE worker_terminal_resources (terminal_handle TEXT, pane_key TEXT, worktree_id TEXT, owner_dispatch_id TEXT, origin_dispatch_id TEXT, ownership_state TEXT, release_state TEXT, host_scope TEXT);
+        `)
+        // R1 child dispatch linked to u-r1
+        orchDb.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?)').run(
+          'ctx_r1_sub',
+          'sess-r1-sub',
+          'structworker_r1_done',
+          'structured-agent-session-sess-r1-sub:1',
+          'completed',
+          new Date(nowMs - 45_000).toISOString(),
+          new Date(nowMs - 45_000).toISOString(),
+          new Date(nowMs - 30_000).toISOString(),
+          null,
+          'local'
+        )
+        // Dead handle 1: released in worker_terminal_resources, but stale in_progress with null completed_at in dispatch_contexts
+        orchDb.prepare('INSERT INTO worker_terminal_resources VALUES (?,?,?,?,?,?,?,?)').run(
+          'structworker_dead_released',
+          'structured-agent-session-d1:1',
+          'r::/tmp/m1',
+          'ctx_dead_1',
+          'ctx_dead_1',
+          'released',
+          'released',
+          'local'
+        )
+        orchDb.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?)').run(
+          'ctx_dead_1',
+          's-d1',
+          'structworker_dead_released',
+          'structured-agent-session-d1:1',
+          'in_progress',
+          new Date(nowMs - 9_000).toISOString(),
+          new Date(nowMs - 9_000).toISOString(),
+          null,
+          null,
+          'local'
+        )
+        // Dead handle 2: canceled / failed with null completed_at in dispatch_contexts
+        orchDb.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?)').run(
+          'ctx_dead_2',
+          's-d2',
+          'structworker_dead_canceled',
+          'structured-agent-session-d2:1',
+          'canceled',
+          new Date(nowMs - 8_000).toISOString(),
+          new Date(nowMs - 8_000).toISOString(),
+          null,
+          null,
+          'local'
+        )
+        orchDb.prepare('INSERT INTO dispatch_contexts VALUES (?,?,?,?,?,?,?,?,?,?)').run(
+          'ctx_dead_3',
+          's-d3',
+          'structworker_dead_failed',
+          'structured-agent-session-d3:1',
+          'failed',
+          new Date(nowMs - 7_000).toISOString(),
+          new Date(nowMs - 7_000).toISOString(),
+          null,
+          null,
+          'local'
+        )
+      } finally {
+        orchDb.close()
+      }
+
+      const sessDb = new DatabaseSync(path.join(tmpDir, 'agent-session-domain.db'))
+      try {
+        sessDb.exec('CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT);')
+        sessDb.prepare('INSERT INTO agent_session_records VALUES (?,?)').run(
+          'c-merged-56',
+          JSON.stringify({
+            provider: 'claude',
+            providerHandleChain: [{ handle: { provider: 'claude', sessionId: coordClaudeId } }]
+          })
+        )
+        sessDb.prepare('INSERT INTO agent_session_records VALUES (?,?)').run(
+          'sess-r1-sub',
+          JSON.stringify({
+            provider: 'claude',
+            providerHandleChain: [{ handle: { provider: 'claude', sessionId: subClaudeId } }]
+          })
+        )
+      } finally {
+        sessDb.close()
+      }
+
+      const aggMerged = aggregateThreeZoneState({
+        bots: [bots[0]],
+        needsYouItems: [],
+        messages: [],
+        worktrees: [],
+        activeItems: [
+          {
+            bot: bots[0],
+            rawItem: {
+              uid: 'u-r2',
+              number: 56,
+              title: '[ORCA-NEEDS-YOU-INBOX-REQ-56] R2 full key round',
+              status: 'in_progress',
+              chat: { id: 'c-merged-56', kind: 'chat', title: '[REQ-56] Dev' },
+              createdAt: nowMs - 15_000,
+              updatedAt: nowMs - 2_000
+            }
+          }
+        ],
+        closedItems: [
+          {
+            bot: bots[0],
+            rawItem: {
+              uid: 'u-r1',
+              number: 55,
+              title: '[REQ-56] R1 short key round',
+              status: 'done',
+              chat: { id: 'c-merged-56', kind: 'chat', title: '[REQ-56] Dev' },
+              createdAt: nowMs - 50_000,
+              updatedAt: nowMs - 25_000,
+              closedAt: nowMs - 25_000
+            }
+          }
+        ],
+        chatsByBotId: new Map([['bot-dev', [{ id: 'c-merged-56', title: '[REQ-56] Dev', home: false, closed: false }]]]),
+        nowMs
+      })
+
+      const eng = createTokenDiagnosticsEngine({
+        sources: {
+          orcaDataDir: tmpDir,
+          claudeProjectsDir: path.join(tmpDir, 'claude'),
+          codexSessionsDir: path.join(tmpDir, 'no-codex')
+        },
+        homedir: tmpDir,
+        now: () => nowMs
+      })
+      const mergedPipe = aggMerged.activePipelines[0]!
+      const diag = await eng.diagnosePipeline({
+        pipelineKey: mergedPipe.pipelineKey,
+        taskKey: mergedPipe.taskKey,
+        title: mergedPipe.title,
+        isCompleted: false,
+        relayChain: mergedPipe.relayChain,
+        workerPods: mergedPipe.workerPods,
+        updatedAt: mergedPipe.updatedAt
+      })
+      assert.equal(
+        diag.badge.totalInputTokens,
+        35_000,
+        'Merged short+full rounds must retain R1 parent tokens (10k) + R2 parent tokens (20k) + R1 item_links child tokens (5k)'
+      )
+
+      const liveTerms = await eng.readActiveWorkerTerminals()
+      assert.deepEqual(
+        liveTerms,
+        [],
+        'Released, canceled, and failed structworker_* handles must NEVER be resurrected'
+      )
+
+      // [P2-3] folder-workspace with stale terminal handle gets distinct error copy
+      const { runner } = createFakeRunner((args) => {
+        if (args[0] === 'terminal' && args[1] === 'switch') {
+          return errJson('terminal_handle_stale', 'stale')
+        }
+        return okJson({ bots: [], items: [], messages: [], worktrees: [] })
+      })
+      workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => nowMs })
+      const host = mockHost()
+      const worker = await mountWorker(workerModule, { host })
+      try {
+        await assert.rejects(
+          () =>
+            worker.request('inbox.focusWorker', {
+              terminalHandle: 'term_stale_folder',
+              worktreeId: 'folder:ws-1',
+              workspaceKind: 'folder-workspace'
+            }),
+          (err: unknown) =>
+            (err as { code?: string }).code === 'unavailable' &&
+            /文件夹工作区.*终端句柄已失效或未就绪/.test(String((err as { message?: string }).message))
+        )
+      } finally {
+        await worker.deactivate()
+        workerModule.setWorkerTestDeps(undefined)
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('REQ-68 paired remote Orca server Bot polling, environment passthrough & collision isolation', () => {
+  test('AC-01 & AC-04: normalizeBotServer, withEnvironmentArgs, and aggregateThreeZoneState isolate same-ID/same-number local vs remote bots without local regression', () => {
+    assert.deepEqual(normalizeBotServer({ name: 'win-remote', on: 'env-win-01' }), {
+      name: 'win-remote',
+      on: 'env-win-01'
+    })
+    assert.deepEqual(normalizeBotServer({ name: 'win-fallback', on: '  ' }), {
+      name: 'win-fallback',
+      on: 'win-fallback'
+    })
+    assert.equal(normalizeBotServer(undefined), null)
+    assert.equal(normalizeBotServer(null), null)
+    assert.equal(normalizeBotServer({ name: 'local', on: 'local' }), null)
+    assert.equal(normalizeEnvironmentSelector('  env-win-01 '), 'env-win-01')
+    assert.equal(normalizeEnvironmentSelector('local'), null)
+    assert.equal(getBotScopeKey('dev-bot', null), 'dev-bot')
+    assert.equal(getBotScopeKey('dev-bot', { name: 'win', on: 'env-win' }), 'env-win::dev-bot')
+
+    assert.deepEqual(withEnvironmentArgs(['bot', 'item', 'list', '--bot', 'b1', '--json'], null), [
+      'bot',
+      'item',
+      'list',
+      '--bot',
+      'b1',
+      '--json'
+    ])
+    assert.deepEqual(
+      withEnvironmentArgs(['bot', 'item', 'list', '--bot', 'b1', '--json'], {
+        name: 'win-remote',
+        on: 'env-win-01'
+      }),
+      ['bot', 'item', 'list', '--bot', 'b1', '--environment', 'env-win-01', '--json']
+    )
+
+    const nowMs = 1_700_500_000_000
+    const localBot: RawBotSummary = { id: 'dev-bot', name: 'dev-bot' }
+    const remoteCloneBot: RawBotSummary = {
+      id: 'dev-bot',
+      name: 'dev-bot',
+      server: { name: 'win-remote', on: 'env-win-01' }
+    }
+
+    const localNeed = mapRawItemToInboxItem(
+      {
+        uid: 'uid-local-1',
+        number: 1,
+        title: '[PROJ-40] 本机审批事项',
+        status: 'needs_you',
+        chat: { id: 'chat-local-1', kind: 'chat', title: '[PROJ-40] Local' },
+        question: {
+          eventId: 'ev-local-1',
+          text: '确认本机发布？',
+          decisions: [{ question: '确认本机发布？', replies: [{ label: '确认' }] }]
+        },
+        version: 1,
+        updatedAt: nowMs - 1000
+      },
+      localBot,
+      null,
+      nowMs
+    )!
+    assert.equal('server' in localNeed, false, 'Local InboxItem must omit server field (zero regression)')
+
+    const remoteNeed = mapRawItemToInboxItem(
+      {
+        uid: 'uid-remote-1',
+        number: 1,
+        title: '[PROJ-41] 远端审批事项',
+        status: 'needs_you',
+        chat: { id: 'chat-remote-1', kind: 'chat', title: '[PROJ-41] Remote' },
+        question: {
+          eventId: 'ev-remote-1',
+          text: '确认远端发布？',
+          decisions: [{ question: '确认远端发布？', replies: [{ label: '批准' }] }]
+        },
+        version: 2,
+        updatedAt: nowMs - 500
+      },
+      remoteCloneBot,
+      null,
+      nowMs
+    )!
+    assert.deepEqual(remoteNeed.server, { name: 'win-remote', on: 'env-win-01' })
+
+    const agg = aggregateThreeZoneState({
+      bots: [localBot, remoteCloneBot],
+      needsYouItems: [localNeed, remoteNeed],
+      activeItems: [
+        {
+          bot: remoteCloneBot,
+          rawItem: {
+            uid: 'uid-remote-active-1',
+            number: 1,
+            title: '[PROJ-42] 远端同号 #1 在途任务',
+            status: 'in_progress',
+            chat: { id: 'chat-remote-2', kind: 'chat', title: '[PROJ-42] Active' },
+            updatedAt: nowMs - 200
+          }
+        }
+      ],
+      closedItems: [
+        {
+          bot: remoteCloneBot,
+          rawItem: {
+            uid: 'uid-remote-done-3',
+            number: 3,
+            title: '[PROJ-43] 远端已结案任务',
+            status: 'done',
+            closeNote: '远端验证通过',
+            chat: { id: 'chat-remote-3', kind: 'chat', title: '[PROJ-43] Done' },
+            closedAt: nowMs - 100,
+            updatedAt: nowMs - 100
+          }
+        }
+      ],
+      messages: [],
+      worktrees: [],
+      chatsByBotId: new Map([
+        ['dev-bot', [{ id: 'chat-local-1', title: '[PROJ-40] Local', home: false, closed: false }]],
+        [
+          'env-win-01::dev-bot',
+          [
+            { id: 'chat-remote-1', title: '[PROJ-41] Remote', home: false, closed: false },
+            { id: 'chat-remote-2', title: '[PROJ-42] Active', home: false, closed: false },
+            { id: 'chat-remote-3', title: '[PROJ-43] Done', home: false, closed: true }
+          ]
+        ]
+      ]),
+      nowMs
+    })
+
+    assert.equal(agg.items.length, 2, 'Both local #1 and remote #1 Needs You items must coexist')
+    assert.equal(
+      agg.activePipelines.length,
+      1,
+      'Remote active #1 must NOT be swallowed by local Needs You #1 sharing the same botId'
+    )
+    assert.deepEqual(agg.activePipelines[0]?.server, { name: 'win-remote', on: 'env-win-01' })
+    assert.deepEqual(agg.completedPipelines[0]?.server, { name: 'win-remote', on: 'env-win-01' })
+
+    const remoteItemOut = agg.items.find((it) => it.uid === 'uid-remote-1')!
+    const localItemOut = agg.items.find((it) => it.uid === 'uid-local-1')!
+    assert.equal('server' in localItemOut, false)
+    assert.deepEqual(remoteItemOut.server, { name: 'win-remote', on: 'env-win-01' })
+    const remoteBotHop = remoteItemOut.relayChain?.find((n) => n.roleKind === 'bot')
+    assert.deepEqual(remoteBotHop?.server, { name: 'win-remote', on: 'env-win-01' })
+    assert.equal(remoteBotHop?.chatAvailable, true)
+  })
+
+  test('AC-02 & AC-03: worker polls remote bots, opens remote chats, and reconciles/submits remote replies with --environment <server.on> while keeping local bots untouched', async () => {
+    const nowMs = 1_700_510_000_000
+    const REMOTE_BOT_UUID = '00000000-0000-4000-8000-000000000040'
+    const REMOTE_ENV = 'win-paired-host'
+    const REMOTE_CHAT_ID = '00000000-0000-4000-8000-000000000401'
+    const LOCAL_CHAT_ID = '00000000-0000-4000-8000-000000000101'
+
+    const extractEnvFlag = (args: readonly string[]): string | null => {
+      const idx = args.indexOf('--environment')
+      return idx >= 0 ? (args[idx + 1] ?? null) : null
+    }
+
+    let remoteSendAttempts = 0
+    const recordedCalls: string[][] = []
+
+    const { runner } = createFakeRunner((args) => {
+      recordedCalls.push([...args])
+      const envFlag = extractEnvFlag(args)
+
+      if (args[0] === 'bot' && args[1] === 'list') {
+        assert.equal(envFlag, null, 'bot list must run globally without --environment')
+        return okJson({
+          bots: [
+            { id: 'local-dev-bot', name: 'dev-bot' },
+            {
+              id: REMOTE_BOT_UUID,
+              name: 'remote-qa-bot',
+              server: { name: 'Windows QA Host', on: REMOTE_ENV }
+            }
+          ]
+        })
+      }
+
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return okJson({ messages: [] })
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return okJson({ worktrees: [] })
+      }
+
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        const botIdx = args.indexOf('--bot')
+        const targetBot = botIdx >= 0 ? args[botIdx + 1] : ''
+        if (targetBot === REMOTE_BOT_UUID) {
+          if (envFlag !== REMOTE_ENV) {
+            return errJson('not_found', `No bot named ${REMOTE_BOT_UUID}`)
+          }
+          return okJson({
+            items: [
+              {
+                uid: 'uid-remote-40',
+                number: 7,
+                title: '[PROJ-40] 远端验收回归拍板',
+                status: 'needs_you',
+                version: 3,
+                lastEventId: 'e12',
+                chat: { id: REMOTE_CHAT_ID, kind: 'chat', title: '[PROJ-40] Remote QA' },
+                question: {
+                  eventId: 'e12',
+                  text: '是否通过远端回归？',
+                  decisions: [
+                    {
+                      question: '是否通过远端回归？',
+                      replies: [{ label: '通过' }, { label: '打回' }]
+                    }
+                  ]
+                },
+                updatedAt: nowMs - 1000
+              }
+            ]
+          })
+        }
+        if (targetBot === 'local-dev-bot') {
+          if (envFlag !== null) {
+            return errJson('invalid_environment', `Unexpected --environment ${envFlag} for local bot`)
+          }
+          return okJson({
+            items: [
+              {
+                uid: 'uid-local-10',
+                number: 7,
+                title: '[PROJ-10] 本机事项',
+                status: 'needs_you',
+                version: 1,
+                lastEventId: 'e1',
+                chat: { id: LOCAL_CHAT_ID, kind: 'chat', title: '[PROJ-10] Local Dev' },
+                question: {
+                  eventId: 'e1',
+                  text: '确认本机动作？',
+                  decisions: [{ question: '确认本机动作？', replies: [{ label: '继续' }] }]
+                },
+                updatedAt: nowMs - 2000
+              }
+            ]
+          })
+        }
+      }
+
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+        const itemNum = args[3]
+        if (envFlag === REMOTE_ENV && itemNum === '7') {
+          return okJson({
+            item: {
+              uid: 'uid-remote-40',
+              number: 7,
+              title: '[PROJ-40] 远端验收回归拍板',
+              status: 'needs_you',
+              version: 3,
+              lastEventId: 'e12',
+              chat: { id: REMOTE_CHAT_ID, kind: 'chat', title: '[PROJ-40] Remote QA' }
+            },
+            events: [
+              {
+                id: 'e12',
+                kind: 'ask',
+                at: nowMs - 1000,
+                data: {
+                  ask: {
+                    context: '远端 Windows 节点测试报告已出',
+                    questions: [
+                      {
+                        question: '是否通过远端回归？',
+                        options: [{ label: '通过', detail: '准予合入' }, { label: '打回' }]
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
+          })
+        }
+        if (envFlag === null && itemNum === '7') {
+          return okJson({
+            item: {
+              uid: 'uid-local-10',
+              number: 7,
+              title: '[PROJ-10] 本机事项',
+              status: 'needs_you',
+              version: 1,
+              lastEventId: 'e1',
+              chat: { id: LOCAL_CHAT_ID, kind: 'chat', title: '[PROJ-10] Local Dev' }
+            },
+            events: [
+              {
+                id: 'e1',
+                kind: 'ask',
+                at: nowMs - 2000,
+                data: {
+                  ask: {
+                    context: '本机上下文',
+                    questions: [{ question: '确认本机动作？', options: [{ label: '继续' }] }]
+                  }
+                }
+              }
+            ]
+          })
+        }
+        return errJson('not_found', `Item #${itemNum} not found on env=${String(envFlag)}`)
+      }
+
+      if (args[0] === 'bot' && args[1] === 'chats' && args[2] !== 'open') {
+        const botIdx = args.indexOf('--bot')
+        const targetBot = botIdx >= 0 ? args[botIdx + 1] : ''
+        if (targetBot === REMOTE_BOT_UUID) {
+          if (envFlag !== REMOTE_ENV) {
+            return errJson('not_found', `No bot named ${REMOTE_BOT_UUID}`)
+          }
+          return okJson({
+            chats: [{ id: REMOTE_CHAT_ID, title: '[PROJ-40] Remote QA', home: false, closed: false }]
+          })
+        }
+        if (targetBot === 'local-dev-bot' && envFlag === null) {
+          return okJson({
+            chats: [{ id: LOCAL_CHAT_ID, title: '[PROJ-10] Local Dev', home: false, closed: false }]
+          })
+        }
+        return errJson('not_found', `Unexpected chats call bot=${targetBot} env=${String(envFlag)}`)
+      }
+
+      if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
+        const botIdx = args.indexOf('--bot')
+        const targetBot = botIdx >= 0 ? args[botIdx + 1] : ''
+        if (targetBot === REMOTE_BOT_UUID) {
+          if (envFlag !== REMOTE_ENV) {
+            return errJson('not_found', `No bot named ${REMOTE_BOT_UUID}`)
+          }
+          return okJson({ opened: true })
+        }
+        if (targetBot === 'local-dev-bot' && envFlag === null) {
+          return okJson({ opened: true })
+        }
+        return errJson('not_found', `Unexpected open call bot=${targetBot} env=${String(envFlag)}`)
+      }
+
+      if (args[0] === 'agent' && args[1] === 'send') {
+        const targetSession = args[2]
+        if (targetSession === `orca_session_id:${REMOTE_CHAT_ID}`) {
+          if (envFlag !== REMOTE_ENV) {
+            return errJson('agent_unknown', `Unknown session ${targetSession} on local host`)
+          }
+          remoteSendAttempts++
+          // Simulate sleeping remote chat on first attempt to verify reopen (`bot chats open`) also carries --environment!
+          if (remoteSendAttempts === 1) {
+            return errJson('agent_unknown', 'Remote chat tab is sleeping')
+          }
+          return okJson({ accepted: true })
+        }
+        if (targetSession === `orca_session_id:${LOCAL_CHAT_ID}` && envFlag === null) {
+          return okJson({ accepted: true })
+        }
+        return errJson('agent_unknown', `Unexpected agent send ${targetSession} env=${String(envFlag)}`)
+      }
+
+      return okJson({})
+    })
+
+    workerModule.setWorkerTestDeps({
+      cliRunner: runner,
+      now: () => nowMs
+    })
+    const host = mockHost()
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      const snap = (await worker.request('inbox.refresh')) as InboxSnapshot
+      assert.equal(snap.pollError, null, 'Polling paired remote bots must succeed with zero No bot named <uuid> errors')
+      assert.equal(snap.items.length, 2)
+
+      const remoteItem = snap.items.find((it) => it.uid === 'uid-remote-40')!
+      const localItem = snap.items.find((it) => it.uid === 'uid-local-10')!
+      assert.deepEqual(remoteItem.server, { name: 'Windows QA Host', on: REMOTE_ENV })
+      assert.equal(remoteItem.context.includes('远端 Windows 节点测试报告已出'), true)
+      assert.equal('server' in localItem, false)
+
+      // Open remote chat explicitly with environment AND implicitly via snapshot lookup fallback
+      await worker.request('inbox.openChat', {
+        botId: REMOTE_BOT_UUID,
+        chatId: REMOTE_CHAT_ID,
+        environment: REMOTE_ENV
+      })
+      await worker.request('inbox.openChat', {
+        botId: REMOTE_BOT_UUID,
+        chatId: REMOTE_CHAT_ID
+      })
+      // Open local chat without environment
+      await worker.request('inbox.openChat', {
+        botId: 'local-dev-bot',
+        chatId: LOCAL_CHAT_ID
+      })
+
+      // Submit reply to remote item (exercises `bot item show` + `agent send` -> `agent_unknown` -> `bot chats open` -> `agent send`)
+      const replyRes = (await worker.request('inbox.submitReply', {
+        uid: remoteItem.uid,
+        itemNumber: remoteItem.number,
+        botId: remoteItem.botId,
+        chatId: remoteItem.chatId,
+        environment: REMOTE_ENV,
+        expectedVersion: remoteItem.version,
+        expectedAskEventId: remoteItem.askEventId,
+        submissionId: 'sub-remote-40',
+        answers: [{ prompt: '是否通过远端回归？', selectedLabels: ['通过'] }]
+      })) as { ok: boolean; snapshot: InboxSnapshot }
+      assert.equal(replyRes.ok, true)
+      assert.equal(
+        replyRes.snapshot.items.some((it) => it.uid === 'uid-remote-40'),
+        false,
+        'Accepted remote reply must optimistically remove item into Pending-Ack'
+      )
+      assert.equal(remoteSendAttempts, 2, 'Should reopen sleeping remote chat and deliver reply on retry')
+
+      const remoteOpenCalls = recordedCalls.filter(
+        (c) => c[0] === 'bot' && c[1] === 'chats' && c[2] === 'open' && c.includes(REMOTE_BOT_UUID)
+      )
+      assert.equal(remoteOpenCalls.length, 3, '2 explicit/fallback openChat + 1 submitReply wakeup reopen')
+      for (const call of remoteOpenCalls) {
+        assert.equal(extractEnvFlag(call), REMOTE_ENV)
+      }
+    } finally {
+      await worker.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
+    }
+  })
+
+  test('QA Round-1 Regression: scopes byItemNum, itemCountByBot, singleBotScopeKey, botHomeSignals & unanchoredActiveBotIds so remote items never hijack local pods or pollute same-ID local attribution', async () => {
+    const t = 1_700_520_000_000
+    const localBotA: RawBotSummary = { id: 'loc-b', name: 'loc-b' }
+    const remoteBotB: RawBotSummary = {
+      id: 'rem-b',
+      name: 'rem-b',
+      server: { name: 'Win', on: 'win' }
+    }
+    const sharedLocalBot: RawBotSummary = { id: 'shared-bot', name: 'shared-bot' }
+    const sharedRemoteBot: RawBotSummary = {
+      id: 'shared-bot',
+      name: 'shared-bot',
+      server: { name: 'Win', on: 'win' }
+    }
+
+    // Scenario 1: Remote Needs You #1 must NEVER hijack a local running worktree pod bound to local #1
+    const remoteNeed1 = mapRawItemToInboxItem(
+      {
+        uid: 'uid-rem-1',
+        number: 1,
+        title: 'Remote approval #1',
+        status: 'needs_you',
+        chat: { id: 'chat-rem-1', kind: 'chat' },
+        question: {
+          eventId: 'ev-rem-1',
+          text: 'Approve remote?',
+          decisions: [{ question: 'Approve remote?', replies: [{ label: 'Yes' }] }]
+        },
+        version: 1,
+        updatedAt: t
+      },
+      remoteBotB,
+      null,
+      t
+    )!
+
+    const res1 = aggregateThreeZoneState({
+      bots: [localBotA, remoteBotB],
+      needsYouItems: [remoteNeed1],
+      activeItems: [
+        {
+          bot: localBotA,
+          rawItem: {
+            uid: 'uid-loc-1',
+            number: 1,
+            title: 'Local active #1',
+            status: 'in_progress',
+            chat: { id: 'chat-loc-1', kind: 'chat' },
+            updatedAt: t
+          }
+        }
+      ],
+      closedItems: [],
+      messages: [],
+      worktrees: [
+        {
+          worktreeId: 'repo::/tmp/wt-1',
+          status: 'working',
+          hostId: 'local',
+          bot: 'loc-b',
+          linkedItems: [{ number: 1, bot: 'loc-b' }],
+          agents: [
+            {
+              agentType: 'codex',
+              state: 'working',
+              structuredHostOwned: true,
+              stateStartedAt: t
+            }
+          ]
+        }
+      ],
+      chatsByBotId: new Map(),
+      nowMs: t
+    })
+    assert.equal(
+      res1.items[0]?.workerPods?.length ?? 0,
+      0,
+      'Remote Needs You #1 must not steal local running pod via unscoped byItemNum'
+    )
+    assert.equal(
+      res1.activePipelines[0]?.workerPods.length,
+      1,
+      'Local In Progress #1 must retain its local running worktree pod'
+    )
+
+    // Scenario 2: Same-ID remote bot item must NOT inflate local itemCountByBot or break local single-bot pod attribution
+    const res2 = aggregateThreeZoneState({
+      bots: [sharedLocalBot, sharedRemoteBot],
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: sharedLocalBot,
+          rawItem: {
+            uid: 'uid-loc-shared',
+            number: 1,
+            title: 'Local shared task',
+            status: 'in_progress',
+            chat: { id: 'chat-loc-shared', kind: 'chat' },
+            updatedAt: t
+          }
+        },
+        {
+          bot: sharedRemoteBot,
+          rawItem: {
+            uid: 'uid-rem-shared',
+            number: 1,
+            title: 'Remote shared task',
+            status: 'in_progress',
+            chat: { id: 'chat-rem-shared', kind: 'chat' },
+            updatedAt: t
+          }
+        }
+      ],
+      closedItems: [],
+      messages: [],
+      worktrees: [
+        {
+          worktreeId: 'repo::/tmp/wt-shared',
+          status: 'working',
+          hostId: 'local',
+          bot: 'shared-bot',
+          agents: [
+            {
+              agentType: 'claude',
+              state: 'working',
+              structuredHostOwned: true,
+              stateStartedAt: t
+            }
+          ]
+        }
+      ],
+      chatsByBotId: new Map(),
+      nowMs: t
+    })
+    assert.equal(
+      res2.activePipelines.length,
+      2,
+      'Local pod must attach to local single-task pipeline rather than spawning a 3rd orphan pipeline'
+    )
+    const localSharedPipe = res2.activePipelines.find((p) => !p.server)!
+    const remoteSharedPipe = res2.activePipelines.find((p) => Boolean(p.server))!
+    assert.equal(localSharedPipe.workerPods.length, 1)
+    assert.equal(remoteSharedPipe.workerPods.length, 0)
+
+    // Scenario 3: When local shared-bot has 0 items and remote shared-bot has 1 item, local pod & local botHomeSignals must NEVER bind to remote cluster
+    const res3 = aggregateThreeZoneState({
+      bots: [sharedLocalBot, sharedRemoteBot],
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: sharedRemoteBot,
+          rawItem: {
+            uid: 'uid-rem-waiting',
+            number: 1,
+            title: 'Remote waiting task',
+            status: 'waiting',
+            wait: 'Waiting on remote CI',
+            chat: { id: 'chat-rem-wait', kind: 'chat' },
+            updatedAt: t - 5000
+          }
+        }
+      ],
+      closedItems: [],
+      messages: [],
+      worktrees: [
+        {
+          worktreeId: 'repo::/tmp/wt-local-only',
+          status: 'working',
+          hostId: 'local',
+          bot: 'shared-bot',
+          linkedIssue: 1,
+          agents: [
+            {
+              agentType: 'codex',
+              state: 'working',
+              structuredHostOwned: true,
+              stateStartedAt: t
+            }
+          ]
+        },
+        {
+          worktreeId: 'bot-home-shared',
+          botHome: true,
+          hostId: 'local',
+          bot: 'shared-bot',
+          agents: [
+            {
+              agentType: 'claude',
+              state: 'working',
+              orcaSessionId: 'chat-local-home-live',
+              lastAsked: 'Local home question',
+              stateStartedAt: t
+            }
+          ]
+        }
+      ],
+      chatsByBotId: new Map([
+        ['shared-bot', [{ id: 'chat-local-home-live', title: 'Home', home: true, closed: false }]]
+      ]),
+      nowMs: t
+    })
+    const remoteWaitPipe = res3.activePipelines.find((p) => p.server?.on === 'win')!
+    assert.ok(remoteWaitPipe, 'Remote waiting pipeline must exist')
+    assert.equal(
+      remoteWaitPipe.workerPods.length,
+      0,
+      'Local pod with bare linkedIssue=1 & same botId must NEVER attach to remote cluster'
+    )
+    assert.equal(
+      remoteWaitPipe.status,
+      'waiting',
+      'Local botHome working signal must NEVER mark remote same-ID pipeline as working'
+    )
+    const localStandalonePipes = res3.activePipelines.filter((p) => !p.server)
+    assert.equal(
+      localStandalonePipes.length,
+      2,
+      'Local unlinked pod and local botHome conversation must remain independent local active pipelines'
+    )
+
+    // Scenario 4: Worker unanchoredActiveBotIds & botsByScopeMap strictly isolate local vs remote same-ID bot chat fetches
+    const chatsFetchedForEnv: Array<string | null> = []
+    const { runner } = createFakeRunner((args) => {
+      const envIdx = args.indexOf('--environment')
+      const envVal = envIdx >= 0 ? (args[envIdx + 1] ?? null) : null
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({
+          bots: [
+            { id: 'shared-bot', name: 'shared-bot' },
+            { id: 'shared-bot', name: 'shared-bot', server: { name: 'Win', on: 'win' } }
+          ]
+        })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        if (envVal === 'win') {
+          return okJson({
+            items: [
+              {
+                uid: 'uid-rem-unanchored',
+                number: 5,
+                title: '远端无单号无会话锚点在途项',
+                status: 'in_progress',
+                updatedAt: t
+              }
+            ]
+          })
+        }
+        return okJson({ items: [] })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return okJson({
+          messages: [
+            {
+              id: 'msg_1',
+              type: 'handoff',
+              from: 'owner',
+              to: 'bot:shared-bot',
+              chatId: 'chat-local-msg',
+              subject: '本机无单号派单',
+              created_at: t - 1000
+            }
+          ]
+        })
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return okJson({ worktrees: [] })
+      }
+      if (args[0] === 'bot' && args[1] === 'chats') {
+        chatsFetchedForEnv.push(envVal)
+        return okJson({ chats: [] })
+      }
+      return okJson({})
+    })
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => t })
+    const host = mockHost()
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      const snap = (await worker.request('inbox.refresh')) as InboxSnapshot
+      assert.equal(snap.pollError, null)
+      assert.deepEqual(
+        chatsFetchedForEnv,
+        ['win'],
+        'Remote unanchored bot must NOT match local same-ID orchestration actor or trigger local bot chats fetch'
+      )
+    } finally {
+      await worker.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
     }
   })
 })

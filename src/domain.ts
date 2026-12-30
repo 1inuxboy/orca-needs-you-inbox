@@ -18,6 +18,7 @@ import {
   VALID_POLL_INTERVALS,
   type ActivePipelineItem,
   type ActivePipelineStatus,
+  type BotServerInfo,
   type CompletedPipelineItem,
   type CompletedPipelineStatus,
   type InboxExternalLink,
@@ -268,6 +269,111 @@ export type RawBotSummary = {
   id: string
   name: string
   paused?: boolean
+  server?: BotServerInfo | null
+}
+
+export function normalizeEnvironmentSelector(raw: unknown): string | null {
+  if (typeof raw === 'string') {
+    const clean = raw.trim()
+    if (!clean || clean.toLowerCase() === 'local') {
+      return null
+    }
+    return clean
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const rec = raw as Record<string, unknown>
+    const rawOn = typeof rec.on === 'string' ? rec.on.trim() : ''
+    const rawName = typeof rec.name === 'string' ? rec.name.trim() : ''
+    const selector = rawOn || rawName
+    if (!selector || selector.toLowerCase() === 'local') {
+      return null
+    }
+    return selector
+  }
+  return null
+}
+
+export function normalizeBotServer(raw: unknown): BotServerInfo | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null
+  }
+  const rec = raw as Record<string, unknown>
+  const rawOn = typeof rec.on === 'string' ? rec.on.trim() : ''
+  const rawName = typeof rec.name === 'string' ? rec.name.trim() : ''
+  const on = rawOn || rawName
+  if (!on || on.toLowerCase() === 'local') {
+    return null
+  }
+  const name = rawName || on
+  return { name, on }
+}
+
+export function getBotScopeKey(
+  botId: string,
+  serverOrEnv?: BotServerInfo | string | null
+): string {
+  const cleanId = typeof botId === 'string' ? botId.trim() : ''
+  const env = normalizeEnvironmentSelector(serverOrEnv)
+  return env ? `${env}::${cleanId}` : cleanId
+}
+
+export function withEnvironmentArgs(
+  args: readonly string[],
+  serverOrEnv?: BotServerInfo | string | null
+): string[] {
+  const env = normalizeEnvironmentSelector(serverOrEnv)
+  if (!env) {
+    return [...args]
+  }
+  const out = [...args]
+  for (let i = 0; i < out.length; i++) {
+    if (out[i] === '--environment') {
+      return out
+    }
+  }
+  const jsonIdx = out.lastIndexOf('--json')
+  if (jsonIdx >= 0) {
+    out.splice(jsonIdx, 0, '--environment', env)
+  } else {
+    out.push('--environment', env)
+  }
+  return out
+}
+
+function buildBotLookupMaps(bots: readonly RawBotSummary[]): {
+  botsByScopeKey: Map<string, RawBotSummary>
+  botsById: Map<string, RawBotSummary>
+  botsByNameLower: Map<string, RawBotSummary>
+} {
+  const botsByScopeKey = new Map<string, RawBotSummary>()
+  const botsById = new Map<string, RawBotSummary>()
+  const botsByNameLower = new Map<string, RawBotSummary>()
+
+  for (const rawBot of bots) {
+    const server = normalizeBotServer(rawBot.server)
+    const bot: RawBotSummary = server
+      ? { ...rawBot, server }
+      : rawBot.server !== undefined
+        ? { id: rawBot.id, name: rawBot.name, ...(rawBot.paused !== undefined ? { paused: rawBot.paused } : {}) }
+        : rawBot
+    const scopeKey = getBotScopeKey(bot.id, server)
+    botsByScopeKey.set(scopeKey, bot)
+
+    const prevById = botsById.get(bot.id)
+    if (!prevById || (normalizeBotServer(prevById.server) && !server)) {
+      botsById.set(bot.id, bot)
+    }
+
+    const lowerName = bot.name.trim().toLowerCase()
+    if (lowerName) {
+      const prevByName = botsByNameLower.get(lowerName)
+      if (!prevByName || (normalizeBotServer(prevByName.server) && !server)) {
+        botsByNameLower.set(lowerName, bot)
+      }
+    }
+  }
+
+  return { botsByScopeKey, botsById, botsByNameLower }
 }
 
 export type RawQuestionReply = {
@@ -414,6 +520,8 @@ export type RawWorktreeAgent = {
   address?: unknown
   orcaSessionId?: unknown
   parentPaneKey?: unknown
+  terminalHandle?: unknown
+  terminal?: unknown
   state?: unknown
   interrupted?: unknown
   outcome?: unknown
@@ -434,6 +542,7 @@ export type RawWorktreeAgent = {
 export type RawWorktreeEntry = {
   workspaceKind?: unknown
   worktreeId?: unknown
+  worktreeCleaned?: unknown
   hostId?: unknown
   bot?: unknown
   botHome?: unknown
@@ -471,6 +580,7 @@ export type RawCompletedDispatchRecord = {
   agentName?: string | null
   branch?: string | null
   worktreeId?: string | null
+  worktreeCleaned?: boolean
   workspaceKind?: WorkerWorkspaceKind | null
   dispatchedAt?: number | string | null
   completedAt: number | string
@@ -490,6 +600,8 @@ export type RawTerminalEntry = {
   orphaned?: unknown
   recordedPaneKey?: unknown
   worktreeId?: unknown
+  dispatchId?: unknown
+  sessionId?: unknown
   branch?: unknown
   connected?: unknown
   writable?: unknown
@@ -1020,7 +1132,7 @@ export function buildItemContext(parts: {
 
 export function mapRawItemToInboxItem(
   rawItem: RawBotItem,
-  bot: { id: string; name: string },
+  bot: { id: string; name: string; server?: BotServerInfo | null },
   showResult?: RawItemShowResult | null,
   nowMs = Date.now()
 ): InboxItem | null {
@@ -1080,12 +1192,14 @@ export function mapRawItemToInboxItem(
   const rawTriggerKind = detectRawItemTriggerKind(rawItem)
   const triggerKind =
     rawTriggerKind === 'automation' || rawTriggerKind === 'system' ? rawTriggerKind : undefined
+  const botServer = normalizeBotServer(bot.server)
 
   return {
     uid,
     number,
     botId: bot.id,
     botName: bot.name,
+    ...(botServer ? { server: botServer } : {}),
     chatId,
     ...(rawItem.chat?.kind === 'home' ? { isHomeChat: true } : {}),
     ...(triggerKind ? { triggerKind } : {}),
@@ -1312,7 +1426,13 @@ export function computeStatusBarState(snapshot: InboxSnapshot): StatusBarState {
       tooltip: '全员待命，暂无待拍板与在途任务'
     }
   }
-  const botNames = Array.from(new Set(snapshot.items.map((item) => item.botName)))
+  const botNames = Array.from(
+    new Set(
+      snapshot.items.map((item) =>
+        item.server?.name ? `${item.botName} (${item.server.name})` : item.botName
+      )
+    )
+  )
   const activeSuffix = activeCount > 0 ? ` · Active Pipelines: ${activeCount}` : ''
   return {
     id: STATUS_BAR_ITEM_ID,
@@ -1599,6 +1719,240 @@ export function extractTaskNamespace(taskKey: string | null | undefined): string
   return match?.[1] ?? null
 }
 
+const AGILE_TASK_SUFFIX_RE =
+  /^(?:[A-Z][A-Z0-9_]*-)*?(?:REQ|BUG|TASK|FEAT|EPIC|STORY|ISSUE|TICKET|HOTFIX|INC|PROJ)-\d+$/
+const MULTI_AGILE_NAMESPACE_RE =
+  /^([A-Z][A-Z0-9_]*(?:-[A-Z][A-Z0-9_]*)*)-(?:REQ|BUG|TASK|FEAT|EPIC|STORY|ISSUE|TICKET|HOTFIX|INC|PROJ)-\d+$/
+const GIT_HOST_REPO_URL_RE =
+  /https?:\/\/(github\.com|gitlab\.[a-z0-9.-]+|gitee\.com|bitbucket\.org)\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?=$|[/?#)\s"'>])/gi
+const EXPLICIT_REPO_DECL_RE =
+  /(?:仓库|repo(?:sitory)?)\s*[:：]\s*`?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)`?(?=$|[\s,，。;；)`"'])/gi
+
+/**
+ * Checks whether two task keys are identical or represent a short agile suffix and its
+ * prefixed full task key (e.g. `REQ-56` vs `ORCA-NEEDS-YOU-INBOX-REQ-56`).
+ * Rejects different numbers, different agile types, or distinct conflicting project prefixes.
+ */
+export function areTaskKeysSuffixCompatible(
+  keyA: string | null | undefined,
+  keyB: string | null | undefined
+): boolean {
+  const a = typeof keyA === 'string' ? keyA.trim().toUpperCase() : ''
+  const b = typeof keyB === 'string' ? keyB.trim().toUpperCase() : ''
+  if (!a || !b) return false
+  if (a === b) return true
+  const [shortKey, fullKey] = a.length <= b.length ? [a, b] : [b, a]
+  if (fullKey.length === shortKey.length) return false
+  if (!fullKey.endsWith(`-${shortKey}`)) return false
+  return AGILE_TASK_SUFFIX_RE.test(shortKey)
+}
+
+export function pickCanonicalTaskKey(keyA: string, keyB: string): string {
+  const a = keyA.trim().toUpperCase()
+  const b = keyB.trim().toUpperCase()
+  if (!areTaskKeysSuffixCompatible(a, b)) return a
+  return b.length > a.length ? b : a
+}
+
+export function extractFullTaskKeyNamespaceSlug(
+  taskKey: string | null | undefined
+): string | null {
+  if (typeof taskKey !== 'string' || !taskKey.trim()) return null
+  const m = MULTI_AGILE_NAMESPACE_RE.exec(taskKey.trim().toUpperCase())
+  if (!m?.[1]) return null
+  return m[1].toLowerCase().replace(/_/g, '-')
+}
+
+export function extractRepoIdentityKeys(input: {
+  worktreeId?: string | null
+  isMainWorktree?: boolean
+  links?: ReadonlyArray<{ url?: string | null }> | null
+  texts?: ReadonlyArray<string | null | undefined> | null
+}): string[] {
+  const out = new Set<string>()
+  const rawWt = typeof input.worktreeId === 'string' ? input.worktreeId.trim() : ''
+  if (rawWt && !rawWt.startsWith('wt:') && !rawWt.startsWith('folder:')) {
+    const sepIdx = rawWt.indexOf('::')
+    let rawPath = ''
+    if (sepIdx > 0) {
+      const rawPrefix = rawWt
+        .slice(0, sepIdx)
+        .trim()
+        .replace(/^id:/i, '')
+        .toLowerCase()
+      if (
+        rawPrefix &&
+        rawPrefix !== 'repo' &&
+        rawPrefix !== 'path' &&
+        rawPrefix !== 'wt' &&
+        rawPrefix !== 'folder' &&
+        rawPrefix !== 'local'
+      ) {
+        out.add(`repo-id:${rawPrefix}`)
+      }
+      rawPath = rawWt.slice(sepIdx + 2).trim()
+    } else if (/^path:/i.test(rawWt)) {
+      rawPath = rawWt.slice(5).trim()
+    }
+    if (rawPath) {
+      const normPath = rawPath.replace(/\\/g, '/').replace(/\/+$/, '')
+      const wsMatch = /\/workspaces\/([^/]+)\/[^/]+$/i.exec(normPath)
+      if (wsMatch?.[1]) {
+        out.add(`repo-slug:${wsMatch[1].toLowerCase()}`)
+      } else if (input.isMainWorktree === true) {
+        const parts = normPath.split('/').filter(Boolean)
+        const base = parts[parts.length - 1]
+        if (base) {
+          out.add(`repo-slug:${base.toLowerCase()}`)
+        }
+      }
+    }
+  }
+
+  const scanGitUrls = (text: string): void => {
+    GIT_HOST_REPO_URL_RE.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = GIT_HOST_REPO_URL_RE.exec(text)) !== null) {
+      const host = m[1].toLowerCase()
+      const owner = m[2].toLowerCase()
+      const repo = m[3].replace(/\.git$/i, '').toLowerCase()
+      if (repo) {
+        out.add(`repo-full:${host}/${owner}/${repo}`)
+        out.add(`repo-slug:${repo}`)
+      }
+    }
+  }
+
+  for (const link of input.links ?? []) {
+    if (link && typeof link.url === 'string' && link.url) {
+      scanGitUrls(link.url)
+    }
+  }
+  for (const txt of input.texts ?? []) {
+    if (typeof txt !== 'string' || !txt) continue
+    scanGitUrls(txt)
+    EXPLICIT_REPO_DECL_RE.lastIndex = 0
+    let dm: RegExpExecArray | null
+    while ((dm = EXPLICIT_REPO_DECL_RE.exec(txt)) !== null) {
+      const owner = dm[1].toLowerCase()
+      const repo = dm[2].replace(/\.git$/i, '').toLowerCase()
+      if (repo) {
+        out.add(`repo-owner:${owner}/${repo}`)
+        out.add(`repo-slug:${repo}`)
+      }
+    }
+  }
+  return Array.from(out)
+}
+
+function pickUniqueLongestCompatibleTaskKey(
+  rawKey: string,
+  candidates: Iterable<string>
+): string | null {
+  const compatibles = new Set<string>()
+  for (const cand of candidates) {
+    if (cand && cand.length > rawKey.length && areTaskKeysSuffixCompatible(rawKey, cand)) {
+      compatibles.add(cand)
+    }
+  }
+  if (compatibles.size === 0) return null
+  let longest = ''
+  for (const c of compatibles) {
+    if (c.length > longest.length) {
+      longest = c
+    }
+  }
+  for (const c of compatibles) {
+    if (c !== longest && !areTaskKeysSuffixCompatible(c, longest)) {
+      return null
+    }
+  }
+  return longest
+}
+
+function extractRepoDimensionSet(keys: ReadonlySet<string>, prefix: string): Set<string> {
+  const out = new Set<string>()
+  for (const k of keys) {
+    if (k.startsWith(prefix)) {
+      out.add(k.slice(prefix.length))
+    }
+  }
+  return out
+}
+
+function doRepoIdentitiesMatchForTaskKey(
+  shortRepos: ReadonlySet<string>,
+  fullExplicitRepos: ReadonlySet<string>,
+  fullNamespaceSlug: string | null
+): boolean {
+  if (shortRepos.size === 0) return false
+  if (doRepoIdentitiesConflict(shortRepos, fullExplicitRepos)) {
+    return false
+  }
+  if (fullExplicitRepos.size > 0) {
+    if (Array.from(shortRepos).some((k) => fullExplicitRepos.has(k))) {
+      return true
+    }
+    const fullSlugs = extractRepoDimensionSet(fullExplicitRepos, 'repo-slug:')
+    if (fullSlugs.size === 0 && fullNamespaceSlug) {
+      return shortRepos.has(`repo-slug:${fullNamespaceSlug}`)
+    }
+    return false
+  }
+  if (fullNamespaceSlug) {
+    return shortRepos.has(`repo-slug:${fullNamespaceSlug}`)
+  }
+  return false
+}
+
+export function doRepoIdentitiesConflict(
+  reposA: ReadonlySet<string>,
+  reposB: ReadonlySet<string>
+): boolean {
+  if (reposA.size === 0 || reposB.size === 0) {
+    return false
+  }
+  const fullsA = extractRepoDimensionSet(reposA, 'repo-full:')
+  const fullsB = extractRepoDimensionSet(reposB, 'repo-full:')
+  if (fullsA.size > 0 && fullsB.size > 0) {
+    if (!Array.from(fullsA).some((f) => fullsB.has(f))) return true
+  }
+  const ownersA = extractRepoDimensionSet(reposA, 'repo-owner:')
+  const ownersB = extractRepoDimensionSet(reposB, 'repo-owner:')
+  if (ownersA.size > 0 && ownersB.size > 0) {
+    if (!Array.from(ownersA).some((o) => ownersB.has(o))) return true
+  }
+  const slugsA = extractRepoDimensionSet(reposA, 'repo-slug:')
+  const slugsB = extractRepoDimensionSet(reposB, 'repo-slug:')
+  if (slugsA.size > 0 && slugsB.size > 0) {
+    if (!Array.from(slugsA).some((s) => slugsB.has(s))) return true
+  }
+  const idsA = extractRepoDimensionSet(reposA, 'repo-id:')
+  const idsB = extractRepoDimensionSet(reposB, 'repo-id:')
+  if (idsA.size > 0 && idsB.size > 0 && !Array.from(idsA).some((id) => idsB.has(id))) {
+    const shareAnyHigherDim =
+      (fullsA.size > 0 && Array.from(fullsA).some((f) => fullsB.has(f))) ||
+      (ownersA.size > 0 && Array.from(ownersA).some((o) => ownersB.has(o))) ||
+      (slugsA.size > 0 && Array.from(slugsA).some((s) => slugsB.has(s)))
+    if (!shareAnyHigherDim) {
+      return true
+    }
+  }
+  return false
+}
+
+function pickPrimaryRepoDisambiguator(repoKeys: ReadonlySet<string>): string | null {
+  for (const prefix of ['repo-full:', 'repo-owner:', 'repo-slug:', 'repo-id:']) {
+    const vals = Array.from(extractRepoDimensionSet(repoKeys, prefix)).sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0
+    )
+    if (vals.length > 0) {
+      return vals[0]
+    }
+  }
+  return null
+}
+
 const NON_TASK_TECH_PREFIXES = new Set([
   'UTF',
   'SHA',
@@ -1835,6 +2189,7 @@ type ActorRef = {
   roleKind: RelayNodeRoleKind
   botId: string | null
   displayName: string
+  server?: BotServerInfo | null
   chatId: string | null
 }
 
@@ -2070,6 +2425,7 @@ export type NormalizedDispatchEvent = {
 export type ChatLookupEntry = {
   botId: string
   botName: string
+  server?: BotServerInfo | null
   chat: RawBotChat
 }
 
@@ -2165,10 +2521,12 @@ function resolveActor(
   if (chatId) {
     const chatHit = chatLookup.get(chatId)
     if (chatHit) {
+      const hitServer = normalizeBotServer(chatHit.server)
       return {
         roleKind: 'bot',
         botId: chatHit.botId,
         displayName: truncateSingleLine(chatHit.botName, MAX_DISPLAY_NAME_CHARS),
+        ...(hitServer ? { server: hitServer } : {}),
         chatId
       }
     }
@@ -2181,10 +2539,12 @@ function resolveActor(
     }
     const matched = botsById.get(botSelector) ?? botsByNameLower.get(botSelector.toLowerCase())
     if (matched) {
+      const matchedServer = normalizeBotServer(matched.server)
       return {
         roleKind: 'bot',
         botId: matched.id,
         displayName: truncateSingleLine(matched.name, MAX_DISPLAY_NAME_CHARS),
+        ...(matchedServer ? { server: matchedServer } : {}),
         chatId
       }
     }
@@ -2198,10 +2558,12 @@ function resolveActor(
 
   const directBot = botsById.get(cleanHandle) ?? botsByNameLower.get(cleanHandle.toLowerCase())
   if (directBot) {
+    const directServer = normalizeBotServer(directBot.server)
     return {
       roleKind: 'bot',
       botId: directBot.id,
       displayName: truncateSingleLine(directBot.name, MAX_DISPLAY_NAME_CHARS),
+      ...(directServer ? { server: directServer } : {}),
       chatId: chatId && chatId !== cleanHandle ? chatId : null
     }
   }
@@ -2217,10 +2579,12 @@ function resolveActor(
     }
     const hintedBot = botsById.get(cleanHint) ?? botsByNameLower.get(lowerHint)
     if (hintedBot) {
+      const hintedServer = normalizeBotServer(hintedBot.server)
       return {
         roleKind: 'bot',
         botId: hintedBot.id,
         displayName: truncateSingleLine(hintedBot.name, MAX_DISPLAY_NAME_CHARS),
+        ...(hintedServer ? { server: hintedServer } : {}),
         chatId
       }
     }
@@ -2241,8 +2605,7 @@ export function extractOrchestrationRecords(
   chatLookup: ReadonlyMap<string, ChatLookupEntry>,
   nowMs: number
 ): NormalizedDispatchEvent[] {
-  const botsById = new Map(bots.map((b) => [b.id, b]))
-  const botsByNameLower = new Map(bots.map((b) => [b.name.trim().toLowerCase(), b]))
+  const { botsById, botsByNameLower } = buildBotLookupMaps(bots)
   const events: NormalizedDispatchEvent[] = []
 
   for (let i = 0; i < rawMessages.length; i++) {
@@ -2607,6 +2970,8 @@ type NormalizedTerminalEntry = {
   handle: string
   recordedPaneKey: string | null
   worktreeId: string | null
+  dispatchId: string | null
+  sessionId: string | null
   orphaned: boolean
 }
 
@@ -2637,11 +3002,19 @@ function normalizeTerminalEntries(rawTerminals: readonly RawTerminalEntry[]): No
         : null
     const worktreeId =
       typeof raw.worktreeId === 'string' && raw.worktreeId.trim() ? raw.worktreeId.trim() : null
+    const dispatchId = normalizeDispatchRef(raw.dispatchId)
+    const explicitSessionId =
+      typeof raw.sessionId === 'string' && raw.sessionId.trim()
+        ? normalizeChatId(raw.sessionId)
+        : null
+    const sessionId = explicitSessionId ?? extractChatIdFromPaneKey(recordedPaneKey)
     const isOrphaned = raw.orphaned === true
     const entry: NormalizedTerminalEntry = {
       handle,
       recordedPaneKey,
       worktreeId,
+      dispatchId,
+      sessionId,
       orphaned: isOrphaned
     }
     if (isOrphaned) {
@@ -2667,8 +3040,8 @@ export function normalizeLocalWorktrees(
   nowMs: number,
   rawTerminals: readonly RawTerminalEntry[] = []
 ): WorktreePodRecord[] {
-  const botsById = new Map(bots.map((b) => [b.id, b]))
-  const botsByNameLower = new Map(bots.map((b) => [b.name.trim().toLowerCase(), b]))
+  const localBots = bots.filter((b) => !normalizeBotServer(b.server))
+  const { botsById, botsByNameLower } = buildBotLookupMaps(localBots)
   const validTerminals = normalizeTerminalEntries(rawTerminals)
   const claimedTerminalHandles = new Set<string>()
 
@@ -2683,6 +3056,7 @@ export function normalizeLocalWorktrees(
     taskSummary: string
     startedAt: number
     worktreeId: string | null
+    worktreeCleaned: boolean
     workspaceKind: WorkerWorkspaceKind
     hostId: string
     botId: string | null
@@ -2825,13 +3199,26 @@ export function normalizeLocalWorktrees(
         wIdx,
         aIdx,
         paneKey,
-        terminalHandle: null,
+        terminalHandle: (() => {
+          const directHandle =
+            typeof agent.terminalHandle === 'string' && agent.terminalHandle.trim()
+              ? agent.terminalHandle.trim()
+              : typeof agent.terminal === 'string' && agent.terminal.trim()
+                ? agent.terminal.trim()
+                : ''
+          if (directHandle && !claimedTerminalHandles.has(directHandle)) {
+            claimedTerminalHandles.add(directHandle)
+            return directHandle
+          }
+          return null
+        })(),
         status: podStatus,
         agentName,
         branch,
         taskSummary,
         startedAt,
         worktreeId,
+        worktreeCleaned: entry.worktreeCleaned === true,
         workspaceKind,
         hostId,
         botId,
@@ -2851,7 +3238,7 @@ export function normalizeLocalWorktrees(
 
   // Pass 1: Bind terminal handles by exact recordedPaneKey === agent.paneKey
   for (const draft of drafts) {
-    if (!draft.paneKey) {
+    if (draft.terminalHandle || !draft.paneKey) {
       continue
     }
     const exactMatch = validTerminals.find(
@@ -2860,6 +3247,32 @@ export function normalizeLocalWorktrees(
     if (exactMatch) {
       claimedTerminalHandles.add(exactMatch.handle)
       draft.terminalHandle = exactMatch.handle
+    }
+  }
+
+  // Pass 1b: Bind structured worker handles (e.g. `structworker_*`) by exact dispatchRef or agent sessionId
+  for (const draft of drafts) {
+    if (draft.terminalHandle || !draft.dispatchRef) {
+      continue
+    }
+    const byDispatch = validTerminals.find(
+      (t) => !claimedTerminalHandles.has(t.handle) && t.dispatchId === draft.dispatchRef
+    )
+    if (byDispatch) {
+      claimedTerminalHandles.add(byDispatch.handle)
+      draft.terminalHandle = byDispatch.handle
+    }
+  }
+  for (const draft of drafts) {
+    if (draft.terminalHandle || !draft.agentChatId) {
+      continue
+    }
+    const bySession = validTerminals.find(
+      (t) => !claimedTerminalHandles.has(t.handle) && t.sessionId === draft.agentChatId
+    )
+    if (bySession) {
+      claimedTerminalHandles.add(bySession.handle)
+      draft.terminalHandle = bySession.handle
     }
   }
 
@@ -2911,6 +3324,7 @@ export function normalizeLocalWorktrees(
         ...(draft.agentChatId ? { sessionId: draft.agentChatId } : {}),
         terminalHandle: draft.terminalHandle,
         worktreeId: draft.worktreeId,
+        ...(draft.worktreeCleaned ? { worktreeCleaned: true } : {}),
         workspaceKind: draft.workspaceKind,
         hostId: draft.hostId
       },
@@ -2962,8 +3376,8 @@ export function extractBotHomeWorkingSignals(
   chatLookup: ReadonlyMap<string, ChatLookupEntry>,
   nowMs: number
 ): BotHomeWorkingSignal[] {
-  const botsById = new Map(bots.map((b) => [b.id, b]))
-  const botsByNameLower = new Map(bots.map((b) => [b.name.trim().toLowerCase(), b]))
+  const localBots = bots.filter((b) => !normalizeBotServer(b.server))
+  const { botsById, botsByNameLower } = buildBotLookupMaps(localBots)
   const signals: BotHomeWorkingSignal[] = []
   const seenKeys = new Set<string>()
 
@@ -2998,6 +3412,9 @@ export function extractBotHomeWorkingSignals(
           ? normalizeChatId(agent.orcaSessionId)
           : extractChatIdFromPaneKey(agent.paneKey)
       const chatHit = chatId ? chatLookup.get(chatId) ?? null : null
+      if (chatHit && normalizeBotServer(chatHit.server)) {
+        continue
+      }
       const botId = matchedFromEntry?.id ?? chatHit?.botId ?? (rawBot || null)
       const botName = matchedFromEntry?.name ?? chatHit?.botName ?? (rawBot || null)
       if (!botId || !botName) {
@@ -3069,6 +3486,7 @@ type HopDraft = {
   roleKind: RelayNodeRoleKind
   botId: string | null
   displayName: string
+  server?: BotServerInfo | null
   round: number
   chatId: string | null
   handedOffAt: number | null
@@ -3092,7 +3510,10 @@ function sameActor(a: HopDraft | ActorRef, b: ActorRef): boolean {
   if (isOriginRoleKind(a.roleKind)) {
     return true
   }
-  return (a.botId ?? a.displayName) === (b.botId ?? b.displayName)
+  if ((a.botId ?? a.displayName) !== (b.botId ?? b.displayName)) {
+    return false
+  }
+  return normalizeEnvironmentSelector(a.server) === normalizeEnvironmentSelector(b.server)
 }
 
 function mergeLinks(
@@ -3326,7 +3747,8 @@ function mergeNodeWorkerPods(
   const hasTaskConflict = (
     lp: (typeof liveMetas)[number],
     dp: ActiveDispatchCandidate
-  ): boolean => Boolean(lp.taskKey && dp.taskKey && lp.taskKey !== dp.taskKey)
+  ): boolean =>
+    Boolean(lp.taskKey && dp.taskKey && !areTaskKeysSuffixCompatible(lp.taskKey, dp.taskKey))
 
   const tryPairPass = (
     predicate: (lp: (typeof liveMetas)[number], dp: ActiveDispatchCandidate) => boolean
@@ -3348,17 +3770,19 @@ function mergeNodeWorkerPods(
   // Pass 1: Exact dispatchRef match across all active dispatches
   tryPairPass((lp, dp) => Boolean(dp.ref && lp.ref === dp.ref))
 
-  // Pass 2a: Exact taskKey + compatible agentName without dispatchRef conflict
+  // Pass 2a: Exact/suffix-compatible taskKey + compatible agentName without dispatchRef conflict
   tryPairPass(
     (lp, dp) =>
-      Boolean(dp.taskKey && lp.taskKey === dp.taskKey) &&
+      Boolean(dp.taskKey && areTaskKeysSuffixCompatible(lp.taskKey, dp.taskKey)) &&
       !hasRefConflict(lp, dp) &&
       (lp.agentLower === dp.agentLower || dp.agentLower === 'worker' || lp.agentLower === 'worker')
   )
 
-  // Pass 2b: Exact taskKey without dispatchRef conflict
+  // Pass 2b: Exact/suffix-compatible taskKey without dispatchRef conflict
   tryPairPass(
-    (lp, dp) => Boolean(dp.taskKey && lp.taskKey === dp.taskKey) && !hasRefConflict(lp, dp)
+    (lp, dp) =>
+      Boolean(dp.taskKey && areTaskKeysSuffixCompatible(lp.taskKey, dp.taskKey)) &&
+      !hasRefConflict(lp, dp)
   )
 
   // Pass 3: Fuzzy same agentName ONLY when neither dispatchRef nor taskKey conflicts
@@ -3378,6 +3802,9 @@ function mergeNodeWorkerPods(
       const target = merged[liveIdx]
       if (!target.dispatchRef && dp.dPod.dispatchRef) {
         target.dispatchRef = dp.dPod.dispatchRef
+      }
+      if (!target.terminalHandle && dp.dPod.terminalHandle) {
+        target.terminalHandle = dp.dPod.terminalHandle
       }
       if ((!target.taskSummary || target.taskSummary === '运行中') && dp.dPod.taskSummary) {
         target.taskSummary = dp.dPod.taskSummary
@@ -3429,7 +3856,7 @@ function itemStageOrderRank(rawStatus: unknown): number {
 }
 
 export function buildRelayChain(params: {
-  currentBot: { id: string | null; name: string }
+  currentBot: { id: string | null; name: string; server?: BotServerInfo | null }
   currentChatId: string | null
   isWaitingOwner: boolean
   isTailWorking?: boolean
@@ -3519,15 +3946,17 @@ export function buildRelayChain(params: {
         incomingSubject: meta.incomingSubject && !tail.incomingSubject ? meta.incomingSubject : undefined
       })
     }
+    const actorServer = normalizeBotServer(actor.server)
     const actorKey = isOriginRoleKind(actor.roleKind)
       ? actor.roleKind
-      : `bot:${actor.botId ?? actor.displayName}`
+      : `bot:${getBotScopeKey(actor.botId ?? actor.displayName, actorServer)}`
     const round = (roundsByActor.get(actorKey) ?? 0) + 1
     roundsByActor.set(actorKey, round)
     const next: HopDraft = {
       roleKind: actor.roleKind,
       botId: actor.botId,
       displayName: truncateSingleLine(actor.displayName, MAX_DISPLAY_NAME_CHARS) || 'Bot',
+      ...(actorServer ? { server: actorServer } : {}),
       round,
       chatId: actor.chatId,
       handedOffAt: meta.handedOffAt ?? null,
@@ -3540,10 +3969,12 @@ export function buildRelayChain(params: {
     return next
   }
 
+  const currentBotServer = normalizeBotServer(params.currentBot.server)
   const currentActor: ActorRef = {
     roleKind: 'bot',
     botId: params.currentBot.id,
     displayName: params.currentBot.name,
+    ...(currentBotServer ? { server: currentBotServer } : {}),
     chatId: params.currentChatId
   }
 
@@ -3825,18 +4256,22 @@ export function buildRelayChain(params: {
         }
       )
       if (originBot) {
+        const originServer = normalizeBotServer(originBot.server)
         pushOrRefreshHop({
           roleKind: 'bot',
           botId: originBot.id,
           displayName: originBot.name,
+          ...(originServer ? { server: originServer } : {}),
           chatId: null
         })
       }
     } else if (originBot) {
+      const originServer = normalizeBotServer(originBot.server)
       pushOrRefreshHop({
         roleKind: 'bot',
         botId: originBot.id,
         displayName: originBot.name,
+        ...(originServer ? { server: originServer } : {}),
         chatId: null
       })
     } else {
@@ -3864,10 +4299,12 @@ export function buildRelayChain(params: {
   }
 
   for (const ci of sortedClusterItems) {
+    const ciServer = normalizeBotServer(ci.bot.server)
     const actor: ActorRef = {
       roleKind: 'bot',
       botId: ci.bot.id,
       displayName: ci.bot.name,
+      ...(ciServer ? { server: ciServer } : {}),
       chatId: ci.isHome ? null : ci.chatId
     }
     const existingIdx = findLatestActorHopIdx(actor)
@@ -3928,7 +4365,7 @@ export function buildRelayChain(params: {
   for (let i = 0; i < hops.length; i++) {
     const hBotId = hops[i].botId
     if (hBotId) {
-      latestHopIdxByBotId.set(hBotId, i)
+      latestHopIdxByBotId.set(getBotScopeKey(hBotId, hops[i].server), i)
     }
     const hChat = hops[i].chatId
     if (hChat) {
@@ -3945,7 +4382,7 @@ export function buildRelayChain(params: {
     if (ci.chatId && !ci.isHome) {
       clusterItemsByChatId.set(ci.chatId, ci.rawItem)
     }
-    clusterItemsByBotId.set(ci.bot.id, ci.rawItem)
+    clusterItemsByBotId.set(getBotScopeKey(ci.bot.id, ci.bot.server), ci.rawItem)
   }
   if (params.currentRawItem) {
     const hopChatEntry =
@@ -3959,7 +4396,10 @@ export function buildRelayChain(params: {
       clusterItemsByChatId.set(params.currentChatId, params.currentRawItem)
     }
     if (params.currentBot.id) {
-      clusterItemsByBotId.set(params.currentBot.id, params.currentRawItem)
+      clusterItemsByBotId.set(
+        getBotScopeKey(params.currentBot.id, params.currentBot.server),
+        params.currentRawItem
+      )
     }
   }
 
@@ -4008,7 +4448,8 @@ export function buildRelayChain(params: {
     if (hop.roleKind !== 'bot') {
       continue
     }
-    const isLatestForBot = !hop.botId || latestHopIdxByBotId.get(hop.botId) === idx
+    const hopScopeKey = hop.botId ? getBotScopeKey(hop.botId, hop.server) : ''
+    const isLatestForBot = !hop.botId || latestHopIdxByBotId.get(hopScopeKey) === idx
     let hopItem: RawBotItem | undefined
     let rejectedForeignChatItem = false
     if (hop.chatId) {
@@ -4037,9 +4478,9 @@ export function buildRelayChain(params: {
     }
     if (!hopItem && isLatestForBot && hop.botId) {
       hopItem =
-        clusterItemsByBotId.get(hop.botId) ??
+        clusterItemsByBotId.get(hopScopeKey) ??
         (params.taskKey && params.itemsByBotTaskKey
-          ? params.itemsByBotTaskKey.get(`${hop.botId}::${params.taskKey}`)
+          ? params.itemsByBotTaskKey.get(`${hopScopeKey}::${params.taskKey}`)
           : undefined)
     }
     if (hopItem) {
@@ -4066,6 +4507,10 @@ export function buildRelayChain(params: {
   const podsByHopIdx = new Map<number, WorkerPod[]>()
   const podLinksByHopIdx = new Map<number, InboxExternalLink[]>()
   for (const rec of params.podRecords ?? []) {
+    const isLocalPod = !rec.pod.hostId || rec.pod.hostId === 'local'
+    const recScopeKey = rec.botId
+      ? getBotScopeKey(rec.botId, isLocalPod ? null : rec.pod.hostId)
+      : null
     let targetIdx = -1
     if (rec.linkedItemNumbers.length > 0 || rec.linkedItemUids.length > 0) {
       for (let i = hops.length - 1; i >= 0; i--) {
@@ -4073,11 +4518,13 @@ export function buildRelayChain(params: {
         if (!bItem) {
           continue
         }
+        const hopIsRemote = Boolean(normalizeBotServer(hops[i].server))
         const bNum = typeof bItem.number === 'number' ? bItem.number : null
         const bUid = typeof bItem.uid === 'string' ? bItem.uid.trim() : ''
+        const canMatchLocalNum = !isLocalPod || !hopIsRemote
         if (
-          (bNum !== null && rec.linkedItemNumbers.includes(bNum)) ||
-          (bUid && rec.linkedItemUids.includes(bUid))
+          (bUid && rec.linkedItemUids.includes(bUid)) ||
+          (canMatchLocalNum && bNum !== null && rec.linkedItemNumbers.includes(bNum))
         ) {
           targetIdx = i
           break
@@ -4094,9 +4541,11 @@ export function buildRelayChain(params: {
       if (!bItem) {
         return false
       }
+      const hopIsRemote = Boolean(normalizeBotServer(hops[hopIdx].server))
       const bNum = typeof bItem.number === 'number' ? bItem.number : null
       const bUid = typeof bItem.uid === 'string' ? bItem.uid.trim() : ''
-      const matchesNum = bNum !== null && rec.linkedItemNumbers.includes(bNum)
+      const matchesNum =
+        (!isLocalPod || !hopIsRemote) && bNum !== null && rec.linkedItemNumbers.includes(bNum)
       const matchesUid = Boolean(bUid && rec.linkedItemUids.includes(bUid))
       return !matchesNum && !matchesUid
     }
@@ -4113,9 +4562,11 @@ export function buildRelayChain(params: {
         }
       }
     }
-    if (targetIdx < 0 && rec.botId) {
+    if (targetIdx < 0 && recScopeKey) {
       for (let i = hops.length - 1; i >= 0; i--) {
-        if (hops[i].botId === rec.botId && !isHopBoundToConflictingItem(i)) {
+        const hopBotId = hops[i].botId
+        const hopScope = hopBotId ? getBotScopeKey(hopBotId, hops[i].server) : null
+        if (hopScope === recScopeKey && !isHopBoundToConflictingItem(i)) {
           targetIdx = i
           break
         }
@@ -4123,7 +4574,12 @@ export function buildRelayChain(params: {
     }
     if (targetIdx < 0) {
       for (let i = hops.length - 1; i >= 0; i--) {
-        if (hops[i].roleKind === 'bot' && !isHopBoundToConflictingItem(i)) {
+        const hopIsRemote = Boolean(normalizeBotServer(hops[i].server))
+        if (
+          hops[i].roleKind === 'bot' &&
+          (!isLocalPod || !hopIsRemote) &&
+          !isHopBoundToConflictingItem(i)
+        ) {
           targetIdx = i
           break
         }
@@ -4142,12 +4598,18 @@ export function buildRelayChain(params: {
 
   const nodes: RelayNode[] = hops.map((hop, idx) => {
     const isLastHop = idx === hops.length - 1
+    const hopScopeKey = hop.botId ? getBotScopeKey(hop.botId, hop.server) : ''
     const isLatestForBot =
-      hop.roleKind !== 'bot' || !hop.botId || latestHopIdxByBotId.get(hop.botId) === idx
+      hop.roleKind !== 'bot' || !hop.botId || latestHopIdxByBotId.get(hopScopeKey) === idx
     let chatAvailable = false
     if (hop.roleKind === 'bot' && hop.botId && hop.chatId) {
-      if (params.fetchedChatsBotIds.has(hop.botId)) {
-        chatAvailable = params.openChatIdsByBotId.get(hop.botId)?.has(hop.chatId) ?? false
+      const hasScopedChats = params.fetchedChatsBotIds.has(hopScopeKey)
+      const hasLegacyChats = !hop.server && params.fetchedChatsBotIds.has(hop.botId)
+      if (hasScopedChats || hasLegacyChats) {
+        const openSet = hasScopedChats
+          ? params.openChatIdsByBotId.get(hopScopeKey)
+          : params.openChatIdsByBotId.get(hop.botId)
+        chatAvailable = openSet?.has(hop.chatId) ?? false
       } else {
         chatAvailable = Boolean(params.currentChatId && hop.chatId === params.currentChatId)
       }
@@ -4168,16 +4630,21 @@ export function buildRelayChain(params: {
 
     const hasRunningPod = hopPods.some((p) => p.status === 'running')
     const isLatestHopForChat = Boolean(hop.chatId && latestHopIdxByChatId.get(hop.chatId) === idx)
+    const currentBotScopeKey = params.currentBot.id
+      ? getBotScopeKey(params.currentBot.id, params.currentBot.server)
+      : ''
     const isCurrentBotLatestHop = Boolean(
       hop.roleKind === 'bot' &&
         isLatestForBot &&
-        (params.currentBot.id ? hop.botId === params.currentBot.id : !hop.botId && isLastHop)
+        (params.currentBot.id ? hopScopeKey === currentBotScopeKey : !hop.botId && isLastHop)
     )
     const hasWorkingSession = Boolean(
       hop.roleKind === 'bot' &&
         isLatestForBot &&
         ((isLatestHopForChat && hop.chatId && params.workingChatIds?.has(hop.chatId)) ||
-          (hop.botId && params.workingBotIds?.has(hop.botId)))
+          (hop.botId &&
+            (params.workingBotIds?.has(hopScopeKey) ||
+              (!hop.server && params.workingBotIds?.has(hop.botId)))))
     )
 
     let visualState: RelayNodeVisualState
@@ -4333,11 +4800,14 @@ export function buildRelayChain(params: {
     const delegatedFrom = idx > 0 ? hops[idx - 1].displayName : null
     const delegatedTo = idx < hops.length - 1 ? hops[idx + 1].displayName : null
 
+    const hopServer = normalizeBotServer(hop.server)
+
     return {
       nodeId: `${isOriginRoleKind(hop.roleKind) ? 'origin' : (hop.botId ?? 'worker')}:${idx}`,
       roleKind: hop.roleKind,
       botId: hop.botId,
       displayName: hop.displayName,
+      ...(hopServer ? { server: hopServer } : {}),
       visualState,
       round: hop.round,
       chatId: hop.chatId,
@@ -4377,14 +4847,44 @@ function isChatHome(
 function collectChainEvents(params: {
   taskKey: string | null
   seedChatIds?: ReadonlySet<string>
+  seedRepoKeys?: ReadonlySet<string>
   chatId: string | null
   isHomeChat?: boolean
   allEvents: readonly NormalizedDispatchEvent[]
   chatLookup: ReadonlyMap<string, ChatLookupEntry>
   chatTaskKeyByChatId?: ReadonlyMap<string, string>
+  eventRepoKeys?: WeakMap<NormalizedDispatchEvent, ReadonlySet<string>>
+  chatRepoKeysByChatId?: ReadonlyMap<string, ReadonlySet<string>>
 }): { events: NormalizedDispatchEvent[]; discoveredTaskKey: string | null } {
   let resolvedTaskKey = params.taskKey
   let resolvedThreadId: string | null = null
+  const activeRepoKeys = new Set<string>(params.seedRepoKeys ?? [])
+  const hasEventRepoConflict = (
+    ev: NormalizedDispatchEvent,
+    evFromChatId: string | null,
+    evToChatId: string | null
+  ): boolean => {
+    if (activeRepoKeys.size === 0) return false
+    const evRepos = params.eventRepoKeys?.get(ev)
+    if (evRepos && doRepoIdentitiesConflict(activeRepoKeys, evRepos)) {
+      return true
+    }
+    const fromRepos =
+      evFromChatId && params.chatLookup.get(evFromChatId)?.chat.home !== true
+        ? params.chatRepoKeysByChatId?.get(evFromChatId)
+        : undefined
+    if (fromRepos && doRepoIdentitiesConflict(activeRepoKeys, fromRepos)) {
+      return true
+    }
+    const toRepos =
+      evToChatId && params.chatLookup.get(evToChatId)?.chat.home !== true
+        ? params.chatRepoKeysByChatId?.get(evToChatId)
+        : undefined
+    if (toRepos && doRepoIdentitiesConflict(activeRepoKeys, toRepos)) {
+      return true
+    }
+    return false
+  }
   const targetIsHome =
     params.isHomeChat ?? Boolean(params.chatId && params.chatLookup.get(params.chatId)?.chat.home === true)
   const linkedChatIds = new Set<string>()
@@ -4448,7 +4948,8 @@ function collectChainEvents(params: {
       if (
         hasConflictingTaskKey(ev.taskKey) ||
         hasConflictingTaskKey(upstreamChatTaskKey) ||
-        hasConflictingTaskKey(targetChatTaskKey)
+        hasConflictingTaskKey(targetChatTaskKey) ||
+        hasEventRepoConflict(ev, evFromChatId, evToChatId)
       ) {
         continue
       }
@@ -4562,16 +5063,18 @@ function collectChainEvents(params: {
 }
 
 function matchPodRecordsForTask(params: {
-  botIds: ReadonlySet<string>
+  botScopeKeys: ReadonlySet<string>
   taskKey: string | null
+  repoKeys?: ReadonlySet<string>
+  podRepoKeysByPodId?: ReadonlyMap<string, ReadonlySet<string>>
   chatIds: ReadonlySet<string>
-  itemNumbers: ReadonlySet<number>
+  localItemNumbers: ReadonlySet<number>
   itemUids: ReadonlySet<string>
   scopedBotItemKeys?: ReadonlySet<string>
   dispatchRefs?: ReadonlySet<string>
   claimedChildTaskKeys?: ReadonlySet<string>
   conflictingChatTaskKeys?: ReadonlyMap<string, ReadonlySet<string>>
-  singleBotIdForFallback: string | null
+  singleBotScopeKeyForFallback: string | null
   botItemCount: number
   podRecords: readonly WorktreePodRecord[]
   claimedPodIds: Set<string>
@@ -4581,6 +5084,20 @@ function matchPodRecordsForTask(params: {
     if (params.claimedPodIds.has(rec.pod.podId)) {
       continue
     }
+    const podRepos = params.podRepoKeysByPodId?.get(rec.pod.podId)
+    if (
+      params.repoKeys &&
+      params.repoKeys.size > 0 &&
+      podRepos &&
+      podRepos.size > 0 &&
+      doRepoIdentitiesConflict(params.repoKeys, podRepos)
+    ) {
+      continue
+    }
+    const isLocalPod = !rec.pod.hostId || rec.pod.hostId === 'local'
+    const recScopeKey = rec.botId
+      ? getBotScopeKey(rec.botId, isLocalPod ? null : rec.pod.hostId)
+      : null
     const byItemUid = rec.linkedItemUids.some((u) => params.itemUids.has(u))
     const cleanRecDispatch = normalizeDispatchRef(rec.dispatchRef ?? rec.pod.dispatchRef)
     const byDispatchRef = Boolean(
@@ -4594,9 +5111,9 @@ function matchPodRecordsForTask(params: {
           explicitScoped.some((k) => params.scopedBotItemKeys!.has(k))
       ) ||
       Boolean(
-        rec.botId &&
+        recScopeKey &&
           params.scopedBotItemKeys &&
-          explicitNums.some((n) => params.scopedBotItemKeys!.has(`${rec.botId}::${n}`))
+          explicitNums.some((n) => params.scopedBotItemKeys!.has(`${recScopeKey}::${n}`))
       )
 
     const matchedChatId =
@@ -4630,11 +5147,16 @@ function matchPodRecordsForTask(params: {
       continue
     }
 
-    const byItemNum = !hasTaskKeyConflict && rec.linkedItemNumbers.some((n) => params.itemNumbers.has(n))
+    const byItemNum =
+      !hasTaskKeyConflict &&
+      isLocalPod &&
+      (explicitScoped.length === 0 || byScopedItemNum) &&
+      rec.linkedItemNumbers.some((n) => params.localItemNumbers.has(n))
     const byTaskKey = params.taskKey !== null && rec.taskKey === params.taskKey
     const bySingleBotTask =
-      params.singleBotIdForFallback !== null &&
-      rec.botId === params.singleBotIdForFallback &&
+      params.singleBotScopeKeyForFallback !== null &&
+      recScopeKey !== null &&
+      recScopeKey === params.singleBotScopeKeyForFallback &&
       params.botItemCount === 1 &&
       !rec.taskKey &&
       !params.taskKey
@@ -4659,19 +5181,24 @@ function mergeOrphanPodsIntoActivePipeline(
   const extraLinksByNodeIdx = new Map<number, InboxExternalLink[]>()
 
   for (const rec of extraRecs) {
+    const isLocalPod = !rec.pod.hostId || rec.pod.hostId === 'local'
+    const recScopeKey = rec.botId
+      ? getBotScopeKey(rec.botId, isLocalPod ? null : rec.pod.hostId)
+      : ''
     let targetIdx = -1
     const explicitNums = rec.explicitItemNumbers ?? []
     const explicitScoped = rec.explicitScopedItemKeys ?? []
     if (explicitNums.length > 0 || explicitScoped.length > 0) {
       for (let i = nodes.length - 1; i >= 0; i--) {
         const node = nodes[i]
+        const nodeScopeKey = node.botId ? getBotScopeKey(node.botId, node.server) : ''
         if (
           node.roleKind === 'bot' &&
           node.botId &&
           node.itemNumber !== null &&
           node.itemNumber !== undefined &&
-          (explicitScoped.includes(`${node.botId}::${node.itemNumber}`) ||
-            (Boolean(rec.botId && rec.botId === node.botId) &&
+          (explicitScoped.includes(`${nodeScopeKey}::${node.itemNumber}`) ||
+            (Boolean(recScopeKey && recScopeKey === nodeScopeKey) &&
               explicitNums.includes(node.itemNumber)))
         ) {
           targetIdx = i
@@ -4692,9 +5219,10 @@ function mergeOrphanPodsIntoActivePipeline(
         }
       }
     }
-    if (targetIdx < 0 && rec.botId) {
+    if (targetIdx < 0 && recScopeKey) {
       for (let i = nodes.length - 1; i >= 0; i--) {
-        if (nodes[i].roleKind === 'bot' && nodes[i].botId === rec.botId) {
+        const nodeScopeKey = nodes[i].botId ? getBotScopeKey(nodes[i].botId!, nodes[i].server) : ''
+        if (nodes[i].roleKind === 'bot' && nodeScopeKey === recScopeKey) {
           targetIdx = i
           break
         }
@@ -4702,7 +5230,10 @@ function mergeOrphanPodsIntoActivePipeline(
     }
     if (targetIdx < 0) {
       for (let i = nodes.length - 1; i >= 0; i--) {
-        if (nodes[i].roleKind === 'bot') {
+        if (
+          nodes[i].roleKind === 'bot' &&
+          (!isLocalPod || !normalizeBotServer(nodes[i].server))
+        ) {
           targetIdx = i
           break
         }
@@ -4845,14 +5376,14 @@ export function aggregateDualZoneState(params: {
   }>
   completedDispatches?: readonly RawCompletedDispatchRecord[]
   chatTriggerOrigins?: ReadonlyMap<string, ChatTriggerOrigin>
+  isWorktreeCleaned?: (worktreeId: string) => boolean
   nowMs: number
 }): {
   items: InboxItem[]
   activePipelines: ActivePipelineItem[]
   completedPipelines: CompletedPipelineItem[]
 } {
-  const botsById = new Map(params.bots.map((b) => [b.id, b]))
-  const botsByNameLower = new Map(params.bots.map((b) => [b.name.trim().toLowerCase(), b]))
+  const { botsByScopeKey, botsById, botsByNameLower } = buildBotLookupMaps(params.bots)
 
   const chatLookup = new Map<string, ChatLookupEntry>()
   const openChatIdsByBotId = new Map<string, Set<string>>()
@@ -4875,16 +5406,28 @@ export function aggregateDualZoneState(params: {
     }
   }
 
-  for (const [botId, chats] of params.chatsByBotId.entries()) {
-    fetchedChatsBotIds.add(botId)
-    const botName = botsById.get(botId)?.name ?? botId
+  for (const [rawBotKey, chats] of params.chatsByBotId.entries()) {
+    const matchedBot = botsByScopeKey.get(rawBotKey) ?? botsById.get(rawBotKey) ?? null
+    const botId = matchedBot?.id ?? rawBotKey
+    const botName = matchedBot?.name ?? rawBotKey
+    const botServer = normalizeBotServer(matchedBot?.server)
+    const scopeKey = getBotScopeKey(botId, botServer)
+    fetchedChatsBotIds.add(scopeKey)
+    if (!botServer) {
+      fetchedChatsBotIds.add(botId)
+    }
     const openSet = new Set<string>()
     for (const chat of chats) {
       if (!chat || typeof chat.id !== 'string' || !chat.id.trim()) {
         continue
       }
       const cleanId = normalizeChatId(chat.id)
-      chatLookup.set(cleanId, { botId, botName, chat })
+      chatLookup.set(cleanId, {
+        botId,
+        botName,
+        ...(botServer ? { server: botServer } : {}),
+        chat
+      })
       if (!resolvedChatTriggerOrigins.has(cleanId)) {
         const detectedOrigin = detectRawChatTriggerOrigin(chat)
         if (detectedOrigin) {
@@ -4905,7 +5448,10 @@ export function aggregateDualZoneState(params: {
         openSet.add(cleanId)
       }
     }
-    openChatIdsByBotId.set(botId, openSet)
+    openChatIdsByBotId.set(scopeKey, openSet)
+    if (!botServer || !openChatIdsByBotId.has(botId)) {
+      openChatIdsByBotId.set(botId, openSet)
+    }
   }
 
   const allCombinedRawPairs = [
@@ -4978,6 +5524,406 @@ export function aggregateDualZoneState(params: {
       )
     )
 
+  const allEvents = extractOrchestrationRecords(
+    params.messages,
+    params.bots,
+    chatLookup,
+    params.nowMs
+  )
+  const podRecords = normalizeLocalWorktrees(
+    params.worktrees,
+    params.bots,
+    params.nowMs,
+    params.terminals ?? []
+  )
+  const botHomeSignals = extractBotHomeWorkingSignals(
+    params.worktrees,
+    params.bots,
+    chatLookup,
+    params.nowMs
+  )
+
+  const resolveContextualTaskKey = (() => {
+    const taskKeysByChat = new Map<string, Set<string>>()
+    const reposByChat = new Map<string, Set<string>>()
+    const taskKeysByUrlKey = new Map<string, Set<string>>()
+    const explicitReposByTaskKey = new Map<string, Set<string>>()
+    const allMultiSegmentKeys = new Set<string>()
+
+    const addSetItem = (map: Map<string, Set<string>>, k: string, v: string): boolean => {
+      let s = map.get(k)
+      if (!s) {
+        s = new Set<string>()
+        map.set(k, s)
+      }
+      if (s.has(v)) return false
+      s.add(v)
+      return true
+    }
+
+    const observeSample = (sample: {
+      taskKey: string | null | undefined
+      chatIds?: ReadonlyArray<string | null | undefined>
+      repoKeys?: ReadonlyArray<string>
+      urlKeys?: ReadonlyArray<string>
+    }): void => {
+      const tk = typeof sample.taskKey === 'string' && sample.taskKey.trim() ? sample.taskKey.trim() : null
+      const nonHomeChats: string[] = []
+      for (const rawCid of sample.chatIds ?? []) {
+        if (typeof rawCid === 'string' && rawCid.trim()) {
+          const cid = normalizeChatId(rawCid)
+          if (cid && !isChatHome(cid, undefined, chatLookup)) {
+            nonHomeChats.push(cid)
+          }
+        }
+      }
+      const rKeys = sample.repoKeys ?? []
+      for (const cid of nonHomeChats) {
+        if (tk) addSetItem(taskKeysByChat, cid, tk)
+        for (const rk of rKeys) addSetItem(reposByChat, cid, rk)
+      }
+      if (tk) {
+        if (extractFullTaskKeyNamespaceSlug(tk)) {
+          allMultiSegmentKeys.add(tk)
+        }
+        for (const rk of rKeys) {
+          addSetItem(explicitReposByTaskKey, tk, rk)
+        }
+        for (const uk of sample.urlKeys ?? []) {
+          if (uk) addSetItem(taskKeysByUrlKey, uk, tk)
+        }
+      }
+    }
+
+    for (const [cid, ck] of chatTaskKeyByChatId.entries()) {
+      observeSample({ taskKey: ck, chatIds: [cid] })
+    }
+    for (const pair of allCombinedRawPairs) {
+      if (!pair?.rawItem) continue
+      const rawCid = typeof pair.rawItem.chat?.id === 'string' ? pair.rawItem.chat.id : ''
+      const cid = rawCid ? normalizeChatId(rawCid) : null
+      const homeFlag = isChatHome(cid, pair.rawItem.chat?.kind, chatLookup)
+      const itemTitle = typeof pair.rawItem.title === 'string' ? pair.rawItem.title : ''
+      const chatTitle =
+        (!homeFlag && typeof pair.rawItem.chat?.title === 'string' ? pair.rawItem.chat.title : '') ||
+        (!homeFlag && cid ? chatTitleByChatId.get(cid) ?? '' : '')
+      const tk = extractItemOwnTaskKey(itemTitle) ?? extractTaskKey(chatTitle)
+      const desc = typeof pair.rawItem.description === 'string' ? pair.rawItem.description : ''
+      const closeNote = typeof pair.rawItem.closeNote === 'string' ? pair.rawItem.closeNote : ''
+      const links = extractExternalLinks(pair.rawItem.links, [desc, closeNote])
+      observeSample({
+        taskKey: tk,
+        chatIds: !homeFlag && cid ? [cid] : [],
+        repoKeys: extractRepoIdentityKeys({ links, texts: [itemTitle, desc, closeNote] }),
+        urlKeys: extractCanonicalBusinessUrlKeys(links)
+      })
+      for (const childTk of extractItemClaimedChildTaskKeys(pair.rawItem)) {
+        observeSample({
+          taskKey: childTk,
+          chatIds: !homeFlag && cid ? [cid] : [],
+          repoKeys: extractRepoIdentityKeys({ links, texts: [itemTitle, desc, closeNote] })
+        })
+      }
+    }
+    for (const item of params.needsYouItems) {
+      const homeFlag = isChatHome(item.chatId, undefined, chatLookup)
+      const chatTitle = !homeFlag ? chatTitleByChatId.get(item.chatId) ?? '' : ''
+      const tk = item.taskKey ?? extractItemOwnTaskKey(item.title) ?? extractTaskKey(chatTitle)
+      const links = item.externalLinks ?? []
+      observeSample({
+        taskKey: tk,
+        chatIds: !homeFlag && item.chatId ? [item.chatId] : [],
+        repoKeys: extractRepoIdentityKeys({ links, texts: [item.title, item.context] }),
+        urlKeys: extractCanonicalBusinessUrlKeys(links)
+      })
+    }
+    for (let i = 0; i < allEvents.length; i++) {
+      const ev = allEvents[i]
+      const rawMsg = params.messages[i]
+      const rawSubj = typeof rawMsg?.subject === 'string' ? rawMsg.subject : ''
+      const rawBody = typeof rawMsg?.body === 'string' ? rawMsg.body : ''
+      const links = extractExternalLinks(undefined, [rawSubj, rawBody])
+      observeSample({
+        taskKey: ev.taskKey,
+        chatIds: [
+          ev.fromChatId ?? ev.fromActor?.chatId ?? null,
+          ev.toChatId ?? ev.toActor?.chatId ?? null
+        ],
+        repoKeys: extractRepoIdentityKeys({ links, texts: [rawSubj, rawBody] }),
+        urlKeys: extractCanonicalBusinessUrlKeys(links)
+      })
+    }
+    for (const rec of podRecords) {
+      observeSample({
+        taskKey: rec.taskKey,
+        chatIds: [rec.parentChatId, rec.agentChatId],
+        repoKeys: extractRepoIdentityKeys({
+          worktreeId: rec.pod.worktreeId,
+          links: rec.externalLinks ?? [],
+          texts: [rec.pod.taskSummary]
+        }),
+        urlKeys: extractCanonicalBusinessUrlKeys(rec.externalLinks ?? [])
+      })
+    }
+    for (const sig of botHomeSignals) {
+      observeSample({
+        taskKey: sig.taskKey,
+        chatIds: !sig.isHomeChat && sig.chatId ? [sig.chatId] : []
+      })
+    }
+    for (const wt of params.worktrees) {
+      if (!wt || typeof wt !== 'object' || wt.isArchived === true || wt.botHome === true) continue
+      const wtId = typeof wt.worktreeId === 'string' && wt.worktreeId.trim() ? wt.worktreeId.trim() : null
+      const isMainWt = wt.isMainWorktree === true
+      const rawBranch =
+        typeof wt.branch === 'string' && wt.branch.trim()
+          ? wt.branch.trim().replace(/^refs\/heads\//, '')
+          : ''
+      const linked = extractLinkedItems(wt, botsById, botsByNameLower)
+      const wtRepos = extractRepoIdentityKeys({
+        worktreeId: wtId,
+        isMainWorktree: isMainWt,
+        links: linked.externalLinks
+      })
+      const wtUrls = extractCanonicalBusinessUrlKeys(linked.externalLinks)
+      for (const a of Array.isArray(wt.agents) ? wt.agents : []) {
+        if (!a || typeof a !== 'object') continue
+        const aSid =
+          typeof a.orcaSessionId === 'string' && a.orcaSessionId.trim()
+            ? normalizeChatId(a.orcaSessionId)
+            : extractChatIdFromPaneKey(a.paneKey)
+        const meta = extractAgentDispatchMeta(a)
+        const parentCid =
+          extractChatIdFromPaneKey(a.parentPaneKey) ??
+          (meta.coordinatorChatId && meta.coordinatorChatId !== aSid
+            ? meta.coordinatorChatId
+            : null)
+        const tk =
+          extractTaskKey(
+            typeof a.taskTitle === 'string' ? a.taskTitle : '',
+            typeof a.conversationName === 'string' ? a.conversationName : '',
+            typeof wt.displayName === 'string' ? wt.displayName : ''
+          ) ?? extractBranchTaskKey(rawBranch)
+        observeSample({
+          taskKey: tk,
+          chatIds: [parentCid, aSid],
+          repoKeys: wtRepos,
+          urlKeys: wtUrls
+        })
+      }
+    }
+    for (const rec of params.completedDispatches ?? []) {
+      if (!rec || rec.linkedToBotItem === true) continue
+      const coordCid =
+        typeof rec.coordinatorChatId === 'string' && rec.coordinatorChatId.trim()
+          ? normalizeChatId(rec.coordinatorChatId)
+          : null
+      const isCoordHome = isChatHome(coordCid, undefined, chatLookup)
+      const coordTitle =
+        !isCoordHome && coordCid
+          ? chatTitleByChatId.get(coordCid) ??
+            (typeof rec.coordinatorTitle === 'string' ? rec.coordinatorTitle.trim() : '')
+          : ''
+      const rawTitle = typeof rec.taskTitle === 'string' ? rec.taskTitle.trim() : ''
+      const rawBranch =
+        typeof rec.branch === 'string' && rec.branch.trim()
+          ? rec.branch.trim().replace(/^refs\/heads\//, '')
+          : ''
+      const tk = extractTaskKey(rawTitle, coordTitle) ?? extractBranchTaskKey(rawBranch)
+      const resMd = typeof rec.resultMarkdown === 'string' ? rec.resultMarkdown : ''
+      const links = extractExternalLinks(undefined, [rawTitle, resMd])
+      observeSample({
+        taskKey: tk,
+        chatIds: !isCoordHome && coordCid ? [coordCid] : [],
+        repoKeys: extractRepoIdentityKeys({
+          worktreeId: rec.worktreeId ?? null,
+          links,
+          texts: [rawTitle, resMd]
+        }),
+        urlKeys: extractCanonicalBusinessUrlKeys(links)
+      })
+    }
+
+    // Propagate suffix-compatible canonical taskKeys across non-home chat handoff/question edges
+    for (let pass = 0; pass < 4; pass++) {
+      let grew = false
+      for (const ev of allEvents) {
+        const fromId = ev.fromChatId ?? ev.fromActor?.chatId ?? null
+        const toId = ev.toChatId ?? ev.toActor?.chatId ?? null
+        if (
+          !fromId ||
+          !toId ||
+          fromId === toId ||
+          isChatHome(fromId, undefined, chatLookup) ||
+          isChatHome(toId, undefined, chatLookup)
+        ) {
+          continue
+        }
+        const keysA = taskKeysByChat.get(fromId)
+        const keysB = taskKeysByChat.get(toId)
+        if (!keysA && !keysB) continue
+        const snapshotA = keysA ? Array.from(keysA) : []
+        const snapshotB = keysB ? Array.from(keysB) : []
+        for (const ka of snapshotA) {
+          if (ev.taskKey && !areTaskKeysSuffixCompatible(ka, ev.taskKey)) continue
+          for (const kb of snapshotB) {
+            if (ev.taskKey && !areTaskKeysSuffixCompatible(kb, ev.taskKey)) continue
+            if (areTaskKeysSuffixCompatible(ka, kb)) {
+              const canon = pickCanonicalTaskKey(ka, kb)
+              if (addSetItem(taskKeysByChat, fromId, canon)) grew = true
+              if (addSetItem(taskKeysByChat, toId, canon)) grew = true
+            }
+          }
+        }
+      }
+      if (!grew) break
+    }
+
+    return (
+      rawTaskKey: string | null | undefined,
+      ctx?: {
+        chatIds?: ReadonlyArray<string | null | undefined>
+        repoKeys?: ReadonlyArray<string>
+        urlKeys?: ReadonlyArray<string>
+      }
+    ): string | null => {
+      const tk = typeof rawTaskKey === 'string' && rawTaskKey.trim() ? rawTaskKey.trim() : null
+      if (!tk || allMultiSegmentKeys.size === 0) {
+        return tk
+      }
+
+      const directCandidates = new Set<string>()
+      const effectiveRepos = new Set<string>(ctx?.repoKeys ?? [])
+
+      for (const rawCid of ctx?.chatIds ?? []) {
+        if (typeof rawCid !== 'string' || !rawCid.trim()) continue
+        const cid = normalizeChatId(rawCid)
+        if (!cid || isChatHome(cid, undefined, chatLookup)) continue
+        const chatKeys = taskKeysByChat.get(cid)
+        if (chatKeys) {
+          for (const ck of chatKeys) directCandidates.add(ck)
+        }
+        const chatRepos = reposByChat.get(cid)
+        if (chatRepos && effectiveRepos.size === 0) {
+          const chatSlugs = extractRepoDimensionSet(chatRepos, 'repo-slug:')
+          if (chatSlugs.size <= 1) {
+            for (const rk of chatRepos) effectiveRepos.add(rk)
+          }
+        }
+      }
+      for (const uk of ctx?.urlKeys ?? []) {
+        const urlTks = taskKeysByUrlKey.get(uk)
+        if (urlTks) {
+          for (const utk of urlTks) directCandidates.add(utk)
+        }
+      }
+
+      const directUpgraded = pickUniqueLongestCompatibleTaskKey(tk, directCandidates)
+      if (directUpgraded) {
+        return directUpgraded
+      }
+
+      if (effectiveRepos.size > 0) {
+        const repoCandidates = new Set<string>()
+        for (const fullKey of allMultiSegmentKeys) {
+          if (fullKey.length <= tk.length || !areTaskKeysSuffixCompatible(tk, fullKey)) {
+            continue
+          }
+          const fullExplicitRepos = explicitReposByTaskKey.get(fullKey) ?? new Set<string>()
+          const fullNsSlug = extractFullTaskKeyNamespaceSlug(fullKey)
+          if (doRepoIdentitiesMatchForTaskKey(effectiveRepos, fullExplicitRepos, fullNsSlug)) {
+            repoCandidates.add(fullKey)
+          }
+        }
+        const repoUpgraded = pickUniqueLongestCompatibleTaskKey(tk, repoCandidates)
+        if (repoUpgraded) {
+          return repoUpgraded
+        }
+      }
+
+      return tk
+    }
+  })()
+
+  for (const [cid, ck] of Array.from(chatTaskKeyByChatId.entries())) {
+    const resolved = resolveContextualTaskKey(ck, { chatIds: [cid] })
+    if (resolved && resolved !== ck) {
+      chatTaskKeyByChatId.set(cid, resolved)
+    }
+  }
+  const eventRepoKeys = new WeakMap<NormalizedDispatchEvent, ReadonlySet<string>>()
+  const chatRepoKeysByChatId = new Map<string, Set<string>>()
+  const recordChatRepoKeys = (cid: string | null | undefined, rks: readonly string[]): void => {
+    if (!cid || rks.length === 0 || isChatHome(cid, undefined, chatLookup)) return
+    let s = chatRepoKeysByChatId.get(cid)
+    if (!s) {
+      s = new Set<string>()
+      chatRepoKeysByChatId.set(cid, s)
+    }
+    for (const rk of rks) s.add(rk)
+  }
+  const observedRepoSetsByFinalTaskKey = new Map<string, Array<ReadonlySet<string>>>()
+  const recordFinalTaskRepoSet = (tk: string | null | undefined, rks: ReadonlySet<string>): void => {
+    if (!tk || rks.size === 0) return
+    const list = observedRepoSetsByFinalTaskKey.get(tk) ?? []
+    list.push(rks)
+    observedRepoSetsByFinalTaskKey.set(tk, list)
+  }
+
+  for (let i = 0; i < allEvents.length; i++) {
+    const ev = allEvents[i]
+    const rawMsg = params.messages[i]
+    const rawSubj = typeof rawMsg?.subject === 'string' ? rawMsg.subject : ''
+    const rawBody = typeof rawMsg?.body === 'string' ? rawMsg.body : ''
+    const links = extractExternalLinks(undefined, [rawSubj, rawBody])
+    const evRks = extractRepoIdentityKeys({ links, texts: [rawSubj, rawBody] })
+    if (evRks.length > 0) {
+      const evRkSet = new Set(evRks)
+      eventRepoKeys.set(ev, evRkSet)
+      recordChatRepoKeys(ev.fromChatId ?? ev.fromActor?.chatId ?? null, evRks)
+      recordChatRepoKeys(ev.toChatId ?? ev.toActor?.chatId ?? null, evRks)
+    }
+    if (!ev.taskKey) continue
+    ev.taskKey = resolveContextualTaskKey(ev.taskKey, {
+      chatIds: [
+        ev.fromChatId ?? ev.fromActor?.chatId ?? null,
+        ev.toChatId ?? ev.toActor?.chatId ?? null
+      ],
+      repoKeys: evRks,
+      urlKeys: extractCanonicalBusinessUrlKeys(links)
+    })
+    if (evRks.length > 0) {
+      recordFinalTaskRepoSet(ev.taskKey, new Set(evRks))
+    }
+  }
+  const podRepoKeysByPodId = new Map<string, ReadonlySet<string>>()
+  for (const rec of podRecords) {
+    const pRks = extractRepoIdentityKeys({
+      worktreeId: rec.pod.worktreeId,
+      links: rec.externalLinks ?? [],
+      texts: [rec.pod.taskSummary]
+    })
+    const pRkSet = new Set(pRks)
+    if (pRkSet.size > 0) {
+      podRepoKeysByPodId.set(rec.pod.podId, pRkSet)
+      recordChatRepoKeys(rec.parentChatId, pRks)
+      recordChatRepoKeys(rec.agentChatId, pRks)
+    }
+    if (!rec.taskKey) continue
+    rec.taskKey = resolveContextualTaskKey(rec.taskKey, {
+      chatIds: [rec.parentChatId, rec.agentChatId],
+      repoKeys: pRks,
+      urlKeys: extractCanonicalBusinessUrlKeys(rec.externalLinks ?? [])
+    })
+    recordFinalTaskRepoSet(rec.taskKey, pRkSet)
+  }
+  for (const sig of botHomeSignals) {
+    if (!sig.taskKey) continue
+    sig.taskKey = resolveContextualTaskKey(sig.taskKey, {
+      chatIds: !sig.isHomeChat && sig.chatId ? [sig.chatId] : []
+    })
+  }
+
   for (const pair of allCombinedRawPairs) {
     if (!pair?.rawItem) {
       continue
@@ -5006,7 +5952,25 @@ export function aggregateDualZoneState(params: {
       (!homeFlag && typeof pair.rawItem.chat?.title === 'string' ? pair.rawItem.chat.title : '') ||
       (!homeFlag && cleanChatId ? chatTitleByChatId.get(cleanChatId) ?? '' : '')
     const itemOwnTaskKey = extractItemOwnTaskKey(itemTitle)
-    const tk = itemOwnTaskKey ?? extractTaskKey(itemChatTitle)
+    const rawTk = itemOwnTaskKey ?? extractTaskKey(itemChatTitle)
+    const itemDesc = typeof pair.rawItem.description === 'string' ? pair.rawItem.description : ''
+    const itemCloseNote = typeof pair.rawItem.closeNote === 'string' ? pair.rawItem.closeNote : ''
+    const itemLinks = extractExternalLinks(pair.rawItem.links, [itemDesc, itemCloseNote])
+    const itemRks = extractRepoIdentityKeys({
+      links: itemLinks,
+      texts: [itemTitle, itemDesc, itemCloseNote]
+    })
+    if (!homeFlag && cleanChatId) {
+      recordChatRepoKeys(cleanChatId, itemRks)
+    }
+    const tk = resolveContextualTaskKey(rawTk, {
+      chatIds: !homeFlag && cleanChatId ? [cleanChatId] : [],
+      repoKeys: itemRks,
+      urlKeys: extractCanonicalBusinessUrlKeys(itemLinks)
+    })
+    if (itemRks.length > 0) {
+      recordFinalTaskRepoSet(tk, new Set(itemRks))
+    }
 
     if (cleanChatId) {
       const rawNum =
@@ -5031,7 +5995,7 @@ export function aggregateDualZoneState(params: {
       }
     }
     if (tk) {
-      const btk = `${pair.bot.id}::${tk}`
+      const btk = `${getBotScopeKey(pair.bot.id, pair.bot.server)}::${tk}`
       const prev = itemsByBotTaskKey.get(btk)
       if (!prev || getItemTimestamp(pair.rawItem) >= getItemTimestamp(prev)) {
         itemsByBotTaskKey.set(btk, pair.rawItem)
@@ -5045,7 +6009,20 @@ export function aggregateDualZoneState(params: {
     const homeFlag = isChatHome(item.chatId, undefined, chatLookup)
     const chatTitle = !homeFlag ? chatTitleByChatId.get(item.chatId) ?? '' : ''
     const itemOwnTaskKey = extractItemOwnTaskKey(item.title)
-    const tk = item.taskKey ?? itemOwnTaskKey ?? extractTaskKey(chatTitle)
+    const rawTk = item.taskKey ?? itemOwnTaskKey ?? extractTaskKey(chatTitle)
+    const itemLinks = item.externalLinks ?? []
+    const itemRks = extractRepoIdentityKeys({ links: itemLinks, texts: [item.title, item.context] })
+    if (!homeFlag && item.chatId) {
+      recordChatRepoKeys(item.chatId, itemRks)
+    }
+    const tk = resolveContextualTaskKey(rawTk, {
+      chatIds: !homeFlag && item.chatId ? [item.chatId] : [],
+      repoKeys: itemRks,
+      urlKeys: extractCanonicalBusinessUrlKeys(itemLinks)
+    })
+    if (itemRks.length > 0) {
+      recordFinalTaskRepoSet(tk, new Set(itemRks))
+    }
     if (tk && !homeFlag) {
       if (!chatTaskKeyByChatId.has(item.chatId)) {
         chatTaskKeyByChatId.set(item.chatId, tk)
@@ -5071,7 +6048,6 @@ export function aggregateDualZoneState(params: {
     }
   }
 
-  const allEvents = extractOrchestrationRecords(params.messages, params.bots, chatLookup, params.nowMs)
   for (const ev of allEvents) {
     if (!ev.taskKey) {
       continue
@@ -5085,19 +6061,6 @@ export function aggregateDualZoneState(params: {
       chatTaskKeyByChatId.set(fromId, ev.taskKey)
     }
   }
-
-  const podRecords = normalizeLocalWorktrees(
-    params.worktrees,
-    params.bots,
-    params.nowMs,
-    params.terminals ?? []
-  )
-  const botHomeSignals = extractBotHomeWorkingSignals(
-    params.worktrees,
-    params.bots,
-    chatLookup,
-    params.nowMs
-  )
   const consumedSignalKeys = new Set<string>()
   const workingChatIds = new Set<string>()
   const workingTaskKeys = new Set<string>()
@@ -5133,8 +6096,9 @@ export function aggregateDualZoneState(params: {
         runningPodScopedItems.add(scoped)
       }
       if (rec.botId) {
+        const recScopeKey = getBotScopeKey(rec.botId, !rec.pod.hostId || rec.pod.hostId === 'local' ? null : rec.pod.hostId)
         for (const num of rec.explicitItemNumbers ?? []) {
-          runningPodScopedItems.add(`${rec.botId}::${num}`)
+          runningPodScopedItems.add(`${recScopeKey}::${num}`)
         }
       }
       const cleanDisp = normalizeDispatchRef(rec.dispatchRef ?? rec.pod.dispatchRef)
@@ -5147,10 +6111,89 @@ export function aggregateDualZoneState(params: {
   const claimedPodIds = new Set<string>()
   const itemCountByBot = new Map<string, number>()
   for (const item of params.needsYouItems) {
-    itemCountByBot.set(item.botId, (itemCountByBot.get(item.botId) ?? 0) + 1)
+    const scopeKey = getBotScopeKey(item.botId, item.server)
+    itemCountByBot.set(scopeKey, (itemCountByBot.get(scopeKey) ?? 0) + 1)
   }
   for (const { bot } of openActiveItems) {
-    itemCountByBot.set(bot.id, (itemCountByBot.get(bot.id) ?? 0) + 1)
+    const scopeKey = getBotScopeKey(bot.id, bot.server)
+    itemCountByBot.set(scopeKey, (itemCountByBot.get(scopeKey) ?? 0) + 1)
+  }
+
+    for (const rec of params.completedDispatches ?? []) {
+      if (!rec || rec.linkedToBotItem === true) continue
+      const coordCid =
+        typeof rec.coordinatorChatId === 'string' && rec.coordinatorChatId.trim()
+          ? normalizeChatId(rec.coordinatorChatId)
+          : null
+      const isCoordHome = isChatHome(coordCid, undefined, chatLookup)
+      const coordTitle =
+        !isCoordHome && coordCid
+          ? chatTitleByChatId.get(coordCid) ??
+            (typeof rec.coordinatorTitle === 'string' ? rec.coordinatorTitle.trim() : '')
+          : ''
+      const rawTitle = typeof rec.taskTitle === 'string' ? rec.taskTitle.trim() : ''
+      const rawBranch =
+        typeof rec.branch === 'string' && rec.branch.trim()
+          ? rec.branch.trim().replace(/^refs\/heads\//, '')
+          : ''
+      const resMd = typeof rec.resultMarkdown === 'string' ? rec.resultMarkdown : ''
+      const links = extractExternalLinks(undefined, [rawTitle, resMd])
+      const rks = extractRepoIdentityKeys({
+        worktreeId: rec.worktreeId ?? null,
+        links,
+        texts: [rawTitle, resMd]
+      })
+      if (!isCoordHome && coordCid) recordChatRepoKeys(coordCid, rks)
+      const resolvedTk = resolveContextualTaskKey(
+        extractTaskKey(rawTitle, coordTitle) ?? extractBranchTaskKey(rawBranch),
+        {
+          chatIds: !isCoordHome && coordCid ? [coordCid] : [],
+          repoKeys: rks,
+          urlKeys: extractCanonicalBusinessUrlKeys(links)
+        }
+      )
+      if (rks.length > 0) recordFinalTaskRepoSet(resolvedTk, new Set(rks))
+    }
+
+  const singleRepoChatMap = new Map<string, ReadonlySet<string>>()
+  for (const [cid, rSet] of chatRepoKeysByChatId.entries()) {
+    if (
+      extractRepoDimensionSet(rSet, 'repo-slug:').size <= 1 &&
+      extractRepoDimensionSet(rSet, 'repo-full:').size <= 1
+    ) {
+      singleRepoChatMap.set(cid, rSet)
+    }
+  }
+  const crossRepoConflictedTaskKeys = new Set<string>()
+  for (const [tk, sets] of observedRepoSetsByFinalTaskKey.entries()) {
+    if (sets.length < 2) continue
+    let conflicted = false
+    for (let i = 0; i < sets.length && !conflicted; i++) {
+      for (let j = i + 1; j < sets.length; j++) {
+        if (doRepoIdentitiesConflict(sets[i], sets[j])) {
+          conflicted = true
+          break
+        }
+      }
+    }
+    if (conflicted) {
+      crossRepoConflictedTaskKeys.add(tk)
+    }
+  }
+  const disambiguatePipelineKeyForRepo = (
+    baseKey: string,
+    taskKey: string | null,
+    repoKeys: ReadonlySet<string>,
+    fallbackSalt?: string | null
+  ): string => {
+    if (!taskKey || !crossRepoConflictedTaskKeys.has(taskKey) || !baseKey.startsWith('task:')) {
+      return baseKey
+    }
+    const repoTag = pickPrimaryRepoDisambiguator(repoKeys)
+    if (repoTag) {
+      return `${baseKey}@repo:${repoTag}`
+    }
+    return fallbackSalt ? `${baseKey}@scope:${fallbackSalt}` : baseKey
   }
 
   type PreparedRawCandidate = {
@@ -5167,6 +6210,7 @@ export function aggregateDualZoneState(params: {
     description: string
     initialTaskKey: string | null
     taskKey: string | null
+    repoKeys: Set<string>
     events: NormalizedDispatchEvent[]
     urlKeys: string[]
     pipelineKey: string
@@ -5195,26 +6239,50 @@ export function aggregateDualZoneState(params: {
           : '任务'
     const description = typeof rawItem.description === 'string' ? rawItem.description : ''
     const closeNote = typeof rawItem.closeNote === 'string' ? rawItem.closeNote : ''
-    const initialTaskKey = extractTaskKey(rawTitle, rawChatTitle)
+    const extractedLinks = extractExternalLinks(rawItem.links, [description, closeNote])
+    const urlKeys = extractCanonicalBusinessUrlKeys(extractedLinks)
+    const directRepoList = extractRepoIdentityKeys({
+      links: extractedLinks,
+      texts: [rawTitle, description, closeNote]
+    })
+    const candRepoSet = new Set<string>(directRepoList)
+    if (candRepoSet.size === 0 && !isHome && chatId) {
+      const chatRks = singleRepoChatMap.get(chatId)
+      if (chatRks) {
+        for (const rk of chatRks) candRepoSet.add(rk)
+      }
+    }
+    const initialTaskKey = resolveContextualTaskKey(extractTaskKey(rawTitle, rawChatTitle), {
+      chatIds: !isHome && chatId ? [chatId] : [],
+      repoKeys: Array.from(candRepoSet),
+      urlKeys
+    })
     const { events, discoveredTaskKey } = collectChainEvents({
       taskKey: initialTaskKey,
+      seedRepoKeys: candRepoSet,
       chatId,
       isHomeChat: isHome,
       allEvents,
       chatLookup,
-      chatTaskKeyByChatId
+      chatTaskKeyByChatId,
+      eventRepoKeys,
+      chatRepoKeysByChatId: singleRepoChatMap
     })
     const taskKey = discoveredTaskKey ?? initialTaskKey
-    const extractedLinks = extractExternalLinks(rawItem.links, [description, closeNote])
-    const urlKeys = extractCanonicalBusinessUrlKeys(extractedLinks)
     const threadId = events.find((e) => e.threadId)?.threadId ?? null
-    const pipelineKey = extractPipelineKey({
+    const basePipelineKey = extractPipelineKey({
       taskKey,
       threadId,
-      botId: bot.id,
+      botId: getBotScopeKey(bot.id, bot.server),
       chatId,
       fallbackId: uid || (number !== null ? String(number) : null)
     })
+    const pipelineKey = disambiguatePipelineKeyForRepo(
+      basePipelineKey,
+      taskKey,
+      candRepoSet,
+      chatId ?? (uid || (number !== null ? String(number) : null))
+    )
     const timestamp = getItemTimestamp(rawItem)
     return {
       zoneKind,
@@ -5229,6 +6297,7 @@ export function aggregateDualZoneState(params: {
       description,
       initialTaskKey,
       taskKey,
+      repoKeys: candRepoSet,
       events,
       urlKeys,
       pipelineKey,
@@ -5237,28 +6306,63 @@ export function aggregateDualZoneState(params: {
   }
 
   const prepareNeedsYouCandidate = (item: InboxItem): PreparedRawCandidate => {
-    const bot: RawBotSummary = botsById.get(item.botId) ?? { id: item.botId, name: item.botName }
+    const itemServer = normalizeBotServer(item.server)
+    const itemScopeKey = getBotScopeKey(item.botId, itemServer)
+    const bot: RawBotSummary =
+      botsByScopeKey.get(itemScopeKey) ??
+      (!itemServer ? botsById.get(item.botId) : undefined) ?? {
+        id: item.botId,
+        name: item.botName,
+        ...(itemServer ? { server: itemServer } : {})
+      }
     const isHome = isChatHome(item.chatId, undefined, chatLookup)
     const rawChatTitle = !isHome ? chatTitleByChatId.get(item.chatId) ?? '' : ''
-    const initialTaskKey = item.taskKey ?? extractTaskKey(item.title, rawChatTitle)
+    const urlKeys = extractCanonicalBusinessUrlKeys(item.externalLinks ?? [])
+    const directRepoList = extractRepoIdentityKeys({
+      links: item.externalLinks ?? [],
+      texts: [item.title, item.context]
+    })
+    const candRepoSet = new Set<string>(directRepoList)
+    if (candRepoSet.size === 0 && !isHome && item.chatId) {
+      const chatRks = singleRepoChatMap.get(item.chatId)
+      if (chatRks) {
+        for (const rk of chatRks) candRepoSet.add(rk)
+      }
+    }
+    const initialTaskKey = resolveContextualTaskKey(
+      item.taskKey ?? extractTaskKey(item.title, rawChatTitle),
+      {
+        chatIds: !isHome && item.chatId ? [item.chatId] : [],
+        repoKeys: Array.from(candRepoSet),
+        urlKeys
+      }
+    )
     const { events, discoveredTaskKey } = collectChainEvents({
       taskKey: initialTaskKey,
+      seedRepoKeys: candRepoSet,
       chatId: item.chatId,
       isHomeChat: isHome,
       allEvents,
       chatLookup,
-      chatTaskKeyByChatId
+      chatTaskKeyByChatId,
+      eventRepoKeys,
+      chatRepoKeysByChatId: singleRepoChatMap
     })
     const taskKey = discoveredTaskKey ?? initialTaskKey
-    const urlKeys = extractCanonicalBusinessUrlKeys(item.externalLinks ?? [])
     const threadId = events.find((e) => e.threadId)?.threadId ?? null
-    const pipelineKey = extractPipelineKey({
+    const basePipelineKey = extractPipelineKey({
       taskKey,
       threadId,
-      botId: item.botId,
+      botId: getBotScopeKey(item.botId, bot.server),
       chatId: item.chatId,
       fallbackId: item.uid
     })
+    const pipelineKey = disambiguatePipelineKeyForRepo(
+      basePipelineKey,
+      taskKey,
+      candRepoSet,
+      item.chatId || item.uid
+    )
     const syntheticRawItem: RawBotItem = {
       uid: item.uid,
       number: item.number,
@@ -5283,6 +6387,7 @@ export function aggregateDualZoneState(params: {
       description: item.context,
       initialTaskKey,
       taskKey,
+      repoKeys: candRepoSet,
       events,
       urlKeys,
       pipelineKey,
@@ -5327,18 +6432,21 @@ export function aggregateDualZoneState(params: {
     allCandidates.map((c, idx) => {
       const botsForCand = new Set<string>()
       if (c.bot.id) {
-        botsForCand.add(c.bot.id)
+        botsForCand.add(getBotScopeKey(c.bot.id, c.bot.server))
       }
       for (const ev of c.events) {
         if (ev.fromActor?.botId) {
-          botsForCand.add(ev.fromActor.botId)
+          botsForCand.add(getBotScopeKey(ev.fromActor.botId, ev.fromActor.server))
         }
         if (ev.toActor?.botId) {
-          botsForCand.add(ev.toActor.botId)
+          botsForCand.add(getBotScopeKey(ev.toActor.botId, ev.toActor.server))
         }
       }
       return [idx, botsForCand]
     })
+  )
+  const rootRepoKeys = new Map<number, Set<string>>(
+    allCandidates.map((c, idx) => [idx, new Set(c.repoKeys)])
   )
   const tryUnion = (a: number, b: number): boolean => {
     const ra = findRoot(a)
@@ -5351,9 +6459,20 @@ export function aggregateDualZoneState(params: {
     if (tkA !== null && tkB !== null && tkA !== tkB) {
       return false
     }
+    const reposA = rootRepoKeys.get(ra)
+    const reposB = rootRepoKeys.get(rb)
+    if (reposA && reposB && doRepoIdentitiesConflict(reposA, reposB)) {
+      return false
+    }
     parent[rb] = ra
     rootTaskKey.set(ra, tkA ?? tkB)
     rootTaskKey.delete(rb)
+    const mergedRepos = reposA ?? new Set<string>()
+    if (reposB) {
+      for (const rk of reposB) mergedRepos.add(rk)
+      rootRepoKeys.delete(rb)
+    }
+    rootRepoKeys.set(ra, mergedRepos)
     const botsA = rootBotIds.get(ra) ?? new Set<string>()
     const botsB = rootBotIds.get(rb)
     if (botsB) {
@@ -5367,15 +6486,18 @@ export function aggregateDualZoneState(params: {
   }
 
   // Tier 1 & Tier 2 union: same pipelineKey (taskKey / threadId / non-home chatId) or overlapping non-home event chat sets
-  const firstIdxByPipelineKey = new Map<string, number>()
-  const firstIdxByNonHomeChatId = new Map<string, number>()
+  const indicesByPipelineKey = new Map<string, number[]>()
+  const indicesByNonHomeChatId = new Map<string, number[]>()
   for (let i = 0; i < allCandidates.length; i++) {
     const cand = allCandidates[i]
-    const prevByKey = firstIdxByPipelineKey.get(cand.pipelineKey)
-    if (prevByKey !== undefined) {
-      tryUnion(prevByKey, i)
+    const prevListByKey = indicesByPipelineKey.get(cand.pipelineKey)
+    if (prevListByKey) {
+      for (const prevIdx of prevListByKey) {
+        if (tryUnion(prevIdx, i)) break
+      }
+      prevListByKey.push(i)
     } else {
-      firstIdxByPipelineKey.set(cand.pipelineKey, i)
+      indicesByPipelineKey.set(cand.pipelineKey, [i])
     }
     const chatIdsForCand = new Set<string>()
     if (cand.chatId && !cand.isHome) {
@@ -5392,11 +6514,14 @@ export function aggregateDualZoneState(params: {
       }
     }
     for (const cid of chatIdsForCand) {
-      const prevByChat = firstIdxByNonHomeChatId.get(cid)
-      if (prevByChat !== undefined) {
-        tryUnion(prevByChat, i)
+      const prevListByChat = indicesByNonHomeChatId.get(cid)
+      if (prevListByChat) {
+        for (const prevIdx of prevListByChat) {
+          if (tryUnion(prevIdx, i)) break
+        }
+        prevListByChat.push(i)
       } else {
-        firstIdxByNonHomeChatId.set(cid, i)
+        indicesByNonHomeChatId.set(cid, [i])
       }
     }
   }
@@ -5574,6 +6699,7 @@ export function aggregateDualZoneState(params: {
   type UnifiedPipelineCluster = {
     root: number
     taskKey: string | null
+    repoKeys: Set<string>
     pipelineKey: string
     needsEntries: PreparedRawCandidate[]
     openEntries: PreparedRawCandidate[]
@@ -5595,9 +6721,13 @@ export function aggregateDualZoneState(params: {
   const clusters: UnifiedPipelineCluster[] = []
   for (const [r, entries] of rawGroups.entries()) {
     const seedChatIds = new Set<string>()
+    const clusterRepoKeys = new Set<string>(rootRepoKeys.get(r) ?? [])
     for (const e of entries) {
       if (e.chatId && !e.isHome) {
         seedChatIds.add(e.chatId)
+      }
+      for (const rk of e.repoKeys) {
+        clusterRepoKeys.add(rk)
       }
     }
     const primarySeed = [...entries].sort((a, b) => {
@@ -5620,11 +6750,14 @@ export function aggregateDualZoneState(params: {
     const { events, discoveredTaskKey } = collectChainEvents({
       taskKey: initialTk,
       seedChatIds,
+      seedRepoKeys: clusterRepoKeys,
       chatId: primarySeed.chatId,
       isHomeChat: primarySeed.isHome,
       allEvents,
       chatLookup,
-      chatTaskKeyByChatId
+      chatTaskKeyByChatId,
+      eventRepoKeys,
+      chatRepoKeysByChatId: singleRepoChatMap
     })
     const taskKey = discoveredTaskKey ?? initialTk
     const nonHomeChatIds = new Set<string>(seedChatIds)
@@ -5639,13 +6772,20 @@ export function aggregateDualZoneState(params: {
       }
     }
     const threadId = events.find((ev) => ev.threadId)?.threadId ?? null
-    const pipelineKey = extractPipelineKey({
+    const basePipelineKey = extractPipelineKey({
       taskKey,
       threadId,
-      botId: primarySeed.bot.id,
+      botId: getBotScopeKey(primarySeed.bot.id, primarySeed.bot.server),
       chatId: primarySeed.chatId,
       fallbackId: primarySeed.uid || (primarySeed.number !== null ? String(primarySeed.number) : null)
     })
+    const pipelineKey = disambiguatePipelineKeyForRepo(
+      basePipelineKey,
+      taskKey,
+      clusterRepoKeys,
+      primarySeed.chatId ??
+        (primarySeed.uid || (primarySeed.number !== null ? String(primarySeed.number) : null))
+    )
 
     const clusterBoundItems: ClusterBoundItem[] = entries.map((e) => ({
       bot: e.bot,
@@ -5657,6 +6797,7 @@ export function aggregateDualZoneState(params: {
     clusters.push({
       root: r,
       taskKey,
+      repoKeys: clusterRepoKeys,
       pipelineKey,
       needsEntries: entries.filter((e) => e.zoneKind === 'needs_you'),
       openEntries: entries.filter((e) => e.zoneKind === 'open'),
@@ -5684,9 +6825,14 @@ export function aggregateDualZoneState(params: {
   }
 
   const collectClusterAttributionSets = (cluster: UnifiedPipelineCluster) => {
-    const botIds = new Set(cluster.allEntries.map((e) => e.bot.id))
-    const itemNumbers = new Set(
-      cluster.allEntries.map((e) => e.number).filter((n): n is number => n !== null)
+    const botScopeKeys = new Set(
+      cluster.allEntries.map((e) => getBotScopeKey(e.bot.id, e.bot.server))
+    )
+    const localItemNumbers = new Set(
+      cluster.allEntries
+        .filter((e) => !normalizeBotServer(e.bot.server))
+        .map((e) => e.number)
+        .filter((n): n is number => n !== null)
     )
     const itemUids = new Set(cluster.allEntries.map((e) => e.uid).filter(Boolean))
     const scopedBotItemKeys = new Set<string>()
@@ -5694,7 +6840,7 @@ export function aggregateDualZoneState(params: {
     const claimedChildTaskKeys = new Set<string>()
     for (const e of cluster.allEntries) {
       if (e.number !== null) {
-        scopedBotItemKeys.add(`${e.bot.id}::${e.number}`)
+        scopedBotItemKeys.add(`${getBotScopeKey(e.bot.id, e.bot.server)}::${e.number}`)
       }
       for (const dRef of extractItemDispatchRefs(e.rawItem)) {
         dispatchRefs.add(dRef)
@@ -5703,7 +6849,14 @@ export function aggregateDualZoneState(params: {
         claimedChildTaskKeys.add(childTk)
       }
     }
-    return { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs, claimedChildTaskKeys }
+    return {
+      botScopeKeys,
+      localItemNumbers,
+      itemUids,
+      scopedBotItemKeys,
+      dispatchRefs,
+      claimedChildTaskKeys
+    }
   }
 
   type ChatTaskClaim = {
@@ -5738,9 +6891,15 @@ export function aggregateDualZoneState(params: {
       }
     }
 
-    const { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs, claimedChildTaskKeys } =
-      collectClusterAttributionSets(cluster)
-    const singleBotId = botIds.size === 1 ? Array.from(botIds)[0] : null
+    const {
+      botScopeKeys,
+      localItemNumbers,
+      itemUids,
+      scopedBotItemKeys,
+      dispatchRefs,
+      claimedChildTaskKeys
+    } = collectClusterAttributionSets(cluster)
+    const singleBotScopeKey = botScopeKeys.size === 1 ? Array.from(botScopeKeys)[0] : null
     const upperClaim: ChatTaskClaim = {
       taskKey: cluster.taskKey,
       claimedChildTaskKeys
@@ -5760,17 +6919,19 @@ export function aggregateDualZoneState(params: {
     }
 
     const matchedPodRecs = matchPodRecordsForTask({
-      botIds,
+      botScopeKeys,
       taskKey: cluster.taskKey,
+      repoKeys: cluster.repoKeys,
+      podRepoKeysByPodId,
       chatIds: cluster.nonHomeChatIds,
-      itemNumbers,
+      localItemNumbers,
       itemUids,
       scopedBotItemKeys,
       dispatchRefs,
       claimedChildTaskKeys,
       conflictingChatTaskKeys: chatTaskKeysFromOpenClusters,
-      singleBotIdForFallback: singleBotId,
-      botItemCount: singleBotId ? (itemCountByBot.get(singleBotId) ?? 1) : 2,
+      singleBotScopeKeyForFallback: singleBotScopeKey,
+      botItemCount: singleBotScopeKey ? (itemCountByBot.get(singleBotScopeKey) ?? 1) : 2,
       podRecords,
       claimedPodIds
     })
@@ -5803,10 +6964,13 @@ export function aggregateDualZoneState(params: {
       const entryMetas = orderedNeedsEntries.map((cand) => {
         const it = cand.inboxItem!
         const num = typeof it.number === 'number' && Number.isFinite(it.number) ? it.number : null
+        const itemServer = normalizeBotServer(it.server ?? cand.bot.server)
         return {
           uid: it.uid,
           num,
           botId: it.botId,
+          botScopeKey: getBotScopeKey(it.botId, itemServer),
+          isRemote: Boolean(itemServer),
           chatId: it.chatId,
           ownDispatchRefs: new Set(extractItemDispatchRefs(cand.rawItem))
         }
@@ -5815,6 +6979,10 @@ export function aggregateDualZoneState(params: {
         podRecordsByNeedUid.set(m.uid, [])
       }
       for (const rec of matchedPodRecs) {
+        const isLocalPod = !rec.pod.hostId || rec.pod.hostId === 'local'
+        const recScopeKey = rec.botId
+          ? getBotScopeKey(rec.botId, isLocalPod ? null : rec.pod.hostId)
+          : null
         const cleanRecDispatch = normalizeDispatchRef(rec.dispatchRef ?? rec.pod.dispatchRef)
         const explicitNums = rec.explicitItemNumbers ?? []
         const explicitScoped = rec.explicitScopedItemKeys ?? []
@@ -5822,8 +6990,9 @@ export function aggregateDualZoneState(params: {
           (m) =>
             rec.linkedItemUids.includes(m.uid) ||
             (m.num !== null &&
-              (explicitScoped.includes(`${m.botId}::${m.num}`) ||
-                ((!rec.botId || rec.botId === m.botId) &&
+              (explicitScoped.includes(`${m.botScopeKey}::${m.num}`) ||
+                ((!isLocalPod || !m.isRemote) &&
+                  (!recScopeKey || recScopeKey === m.botScopeKey) &&
                   (explicitNums.includes(m.num) || rec.linkedItemNumbers.includes(m.num))))) ||
             Boolean(cleanRecDispatch && m.ownDispatchRefs.has(cleanRecDispatch))
         )
@@ -5868,8 +7037,13 @@ export function aggregateDualZoneState(params: {
         }
       }
       const cleanTitle = cleanPipelineTitle(item.title, cluster.taskKey, botsByNameLower)
+      const itemServer = normalizeBotServer(item.server ?? needCand.bot.server)
       const relayChain = buildRelayChain({
-        currentBot: { id: item.botId, name: item.botName },
+        currentBot: {
+          id: item.botId,
+          name: item.botName,
+          ...(itemServer ? { server: itemServer } : {})
+        },
         currentChatId: item.chatId,
         isWaitingOwner: true,
         askedAt: item.askedAt,
@@ -5897,7 +7071,7 @@ export function aggregateDualZoneState(params: {
           recordUpperChatClaim(node.chatId, upperClaim)
         }
         if (node.roleKind === 'bot' && node.botId && node.itemNumber != null) {
-          upperOccupiedScopedItems.add(`${node.botId}::${node.itemNumber}`)
+          upperOccupiedScopedItems.add(`${getBotScopeKey(node.botId, node.server)}::${node.itemNumber}`)
         }
       }
       const allPods = relayChain.flatMap((n) => n.workerPods ?? [])
@@ -5906,6 +7080,7 @@ export function aggregateDualZoneState(params: {
         headRole === 'automation' || headRole === 'system' ? headRole : item.triggerKind
       enrichedByUid.set(item.uid, {
         ...item,
+        ...(itemServer ? { server: itemServer } : {}),
         taskKey: cluster.taskKey,
         pipelineKey: cluster.pipelineKey,
         ...(itemTriggerKind ? { triggerKind: itemTriggerKind } : {}),
@@ -5941,7 +7116,8 @@ export function aggregateDualZoneState(params: {
       cluster.openEntries.some(
         (o) =>
           (o.uid && runningPodItemUids.has(o.uid)) ||
-          (o.number !== null && runningPodScopedItems.has(`${o.bot.id}::${o.number}`)) ||
+          (o.number !== null &&
+            runningPodScopedItems.has(`${getBotScopeKey(o.bot.id, o.bot.server)}::${o.number}`)) ||
           extractItemDispatchRefs(o.rawItem).some((dr) => runningPodDispatchRefs.has(dr))
       )
     if (hasLiveChatOrPod) {
@@ -5963,23 +7139,31 @@ export function aggregateDualZoneState(params: {
         ev.type !== 'worker_done' &&
         Boolean(ev.fromActor?.botId) &&
         Boolean(ev.toActor?.botId) &&
-        ev.fromActor?.botId !== ev.toActor?.botId
+        getBotScopeKey(ev.fromActor!.botId!, ev.fromActor!.server) !==
+          getBotScopeKey(ev.toActor!.botId!, ev.toActor!.server)
     )
-    const closedBotIds = new Set(cluster.closedEntries.map((c) => c.bot.id))
-    const canReachClosedBot = (startBotId: string): boolean => {
-      const visited = new Set<string>([startBotId])
-      const queue: string[] = [startBotId]
+    const closedBotScopeKeys = new Set(
+      cluster.closedEntries.map((c) => getBotScopeKey(c.bot.id, c.bot.server))
+    )
+    const canReachClosedBot = (startBotScopeKey: string): boolean => {
+      const visited = new Set<string>([startBotScopeKey])
+      const queue: string[] = [startBotScopeKey]
       while (queue.length > 0) {
         const curr = queue.shift()!
         for (const ev of transferEvents) {
-          if (ev.fromActor?.botId === curr && ev.toActor?.botId) {
-            const nextBot = ev.toActor.botId
-            if (closedBotIds.has(nextBot)) {
+          const fromScope = ev.fromActor?.botId
+            ? getBotScopeKey(ev.fromActor.botId, ev.fromActor.server)
+            : ''
+          const toScope = ev.toActor?.botId
+            ? getBotScopeKey(ev.toActor.botId, ev.toActor.server)
+            : ''
+          if (fromScope === curr && toScope) {
+            if (closedBotScopeKeys.has(toScope)) {
               return true
             }
-            if (!visited.has(nextBot)) {
-              visited.add(nextBot)
-              queue.push(nextBot)
+            if (!visited.has(toScope)) {
+              visited.add(toScope)
+              queue.push(toScope)
             }
           }
         }
@@ -5991,14 +7175,21 @@ export function aggregateDualZoneState(params: {
       if (o.rawItem.status !== 'waiting') {
         return false
       }
+      const openScopeKey = getBotScopeKey(o.bot.id, o.bot.server)
       let lastOutgoingIdx = -1
       let lastIncomingIdx = -1
       for (let i = 0; i < transferEvents.length; i++) {
         const ev = transferEvents[i]
-        if (ev.fromActor?.botId === o.bot.id) {
+        const fromScope = ev.fromActor?.botId
+          ? getBotScopeKey(ev.fromActor.botId, ev.fromActor.server)
+          : ''
+        const toScope = ev.toActor?.botId
+          ? getBotScopeKey(ev.toActor.botId, ev.toActor.server)
+          : ''
+        if (fromScope === openScopeKey) {
           lastOutgoingIdx = i
         }
-        if (ev.toActor?.botId === o.bot.id) {
+        if (toScope === openScopeKey) {
           lastIncomingIdx = i
         }
       }
@@ -6008,13 +7199,15 @@ export function aggregateDualZoneState(params: {
         return false
       }
       const receivedAfterClose = transferEvents.some(
-        (ev) => ev.toActor?.botId === o.bot.id && ev.timestamp > latestClosed.timestamp
+        (ev) =>
+          (ev.toActor?.botId ? getBotScopeKey(ev.toActor.botId, ev.toActor.server) : '') ===
+            openScopeKey && ev.timestamp > latestClosed.timestamp
       )
       if (receivedAfterClose) {
         return false
       }
       if (lastOutgoingIdx >= 0) {
-        return canReachClosedBot(o.bot.id)
+        return canReachClosedBot(openScopeKey)
       }
       // Without cross-Bot transfer events, only roll up strictly older upstream waiting items
       // (never a newer downstream item with higher number).
@@ -6071,22 +7264,30 @@ export function aggregateDualZoneState(params: {
     }
     seenLowerKeys.add(cluster.pipelineKey)
 
-    const { botIds, itemNumbers, itemUids, scopedBotItemKeys, dispatchRefs, claimedChildTaskKeys } =
-      collectClusterAttributionSets(cluster)
-    const singleBotId = botIds.size === 1 ? Array.from(botIds)[0] : null
+    const {
+      botScopeKeys,
+      localItemNumbers,
+      itemUids,
+      scopedBotItemKeys,
+      dispatchRefs,
+      claimedChildTaskKeys
+    } = collectClusterAttributionSets(cluster)
+    const singleBotScopeKey = botScopeKeys.size === 1 ? Array.from(botScopeKeys)[0] : null
 
     const matchedPodRecs = matchPodRecordsForTask({
-      botIds,
+      botScopeKeys,
       taskKey: cluster.taskKey,
+      repoKeys: cluster.repoKeys,
+      podRepoKeysByPodId,
       chatIds: cluster.nonHomeChatIds,
-      itemNumbers,
+      localItemNumbers,
       itemUids,
       scopedBotItemKeys,
       dispatchRefs,
       claimedChildTaskKeys,
       conflictingChatTaskKeys: chatTaskKeysFromOpenClusters,
-      singleBotIdForFallback: singleBotId,
-      botItemCount: singleBotId ? (itemCountByBot.get(singleBotId) ?? 1) : 2,
+      singleBotScopeKeyForFallback: singleBotScopeKey,
+      botItemCount: singleBotScopeKey ? (itemCountByBot.get(singleBotScopeKey) ?? 1) : 2,
       podRecords,
       claimedPodIds
     })
@@ -6096,14 +7297,15 @@ export function aggregateDualZoneState(params: {
       if (consumedSignalKeys.has(sig.signalKey)) {
         continue
       }
+      const sigScopeKey = getBotScopeKey(sig.botId, null)
       const matchByChat = Boolean(
         sig.chatId && !sig.isHomeChat && cluster.nonHomeChatIds.has(sig.chatId)
       )
       const matchByTask = Boolean(cluster.taskKey && sig.taskKey === cluster.taskKey)
       const matchBySingleBot =
-        singleBotId !== null &&
-        sig.botId === singleBotId &&
-        (itemCountByBot.get(singleBotId) ?? 0) === 1 &&
+        singleBotScopeKey !== null &&
+        sigScopeKey === singleBotScopeKey &&
+        (itemCountByBot.get(singleBotScopeKey) ?? 0) === 1 &&
         !sig.taskKey &&
         (sig.isHomeChat ||
           !sig.chatId ||
@@ -6127,15 +7329,24 @@ export function aggregateDualZoneState(params: {
       return b.timestamp - a.timestamp
     })[0]
 
-    const workingBotIdsForPipe = new Set(matchedSignals.map((s) => s.botId))
+    const seedScopeKey = getBotScopeKey(preliminarySeed.bot.id, preliminarySeed.bot.server)
+    const seedIsRemote = Boolean(normalizeBotServer(preliminarySeed.bot.server))
+    const workingBotIdsForPipe = new Set(matchedSignals.map((s) => getBotScopeKey(s.botId, null)))
     const hasRunningLivePod = matchedPodRecs.some((r) => r.pod.status === 'running')
     const hasRunningDispatchPod = cluster.openEntries.some((o) =>
       extractDispatchPodsFromItem(o.rawItem, params.nowMs).some((p) => p.status === 'running')
     )
     const seedIsWorking =
-      (hasRunningLivePod && matchedPodRecs.some((r) => r.botId === preliminarySeed.bot.id || !r.botId)) ||
+      (hasRunningLivePod &&
+        matchedPodRecs.some((r) => {
+          const isLocalPod = !r.pod.hostId || r.pod.hostId === 'local'
+          const rScope = r.botId
+            ? getBotScopeKey(r.botId, isLocalPod ? null : r.pod.hostId)
+            : null
+          return rScope ? rScope === seedScopeKey : !seedIsRemote
+        })) ||
       extractDispatchPodsFromItem(preliminarySeed.rawItem, params.nowMs).some((p) => p.status === 'running') ||
-      workingBotIdsForPipe.has(preliminarySeed.bot.id) ||
+      workingBotIdsForPipe.has(seedScopeKey) ||
       Boolean(preliminarySeed.chatId && !preliminarySeed.isHome && workingChatIds.has(preliminarySeed.chatId))
 
     const updatedAt = Math.max(
@@ -6149,12 +7360,17 @@ export function aggregateDualZoneState(params: {
       cluster.taskKey,
       botsByNameLower
     )
-    const seedSignal = matchedSignals.find((s) => s.botId === preliminarySeed.bot.id) ?? null
+    const seedSignal =
+      matchedSignals.find((s) => getBotScopeKey(s.botId, null) === seedScopeKey) ?? null
     const seedWaitNote = !seedIsWorking ? extractRawWaitText(preliminarySeed.rawItem.wait) : null
 
     const titleCandidates = cluster.openEntries.flatMap((o) => [o.rawChatTitle, o.rawTitle])
     const relayChain = buildRelayChain({
-      currentBot: { id: preliminarySeed.bot.id, name: preliminarySeed.bot.name },
+      currentBot: {
+        id: preliminarySeed.bot.id,
+        name: preliminarySeed.bot.name,
+        ...(preliminarySeed.bot.server ? { server: preliminarySeed.bot.server } : {})
+      },
       currentChatId: preliminarySeed.chatId,
       isWaitingOwner: false,
       isTailWorking: seedIsWorking,
@@ -6220,6 +7436,9 @@ export function aggregateDualZoneState(params: {
       relayChain.flatMap((n) => n.links)
     )
 
+    const activeFrontlineServer = normalizeBotServer(
+      frontlineNode?.server ?? frontlineCand.bot.server
+    )
     const pipeIdx = activePipelines.length
     activePipelines.push({
       pipelineKey: cluster.pipelineKey,
@@ -6228,6 +7447,7 @@ export function aggregateDualZoneState(params: {
       status,
       currentBotId: frontlineNode?.botId ?? frontlineCand.bot.id,
       currentBotName: frontlineNode?.displayName ?? frontlineCand.bot.name,
+      ...(activeFrontlineServer ? { server: activeFrontlineServer } : {}),
       currentChatId: frontlineNode?.chatId ?? frontlineCand.chatId,
       itemNumber: frontlineNode?.itemNumber ?? frontlineCand.number,
       relayChain,
@@ -6261,7 +7481,7 @@ export function aggregateDualZoneState(params: {
         recordActiveChatIdx(node.chatId, pipeIdx)
       }
       if (node.roleKind === 'bot' && node.botId && node.itemNumber != null) {
-        const sk = `${node.botId}::${node.itemNumber}`
+        const sk = `${getBotScopeKey(node.botId, node.server)}::${node.itemNumber}`
         if (!activeIdxByScopedItem.has(sk)) {
           activeIdxByScopedItem.set(sk, pipeIdx)
         }
@@ -6340,8 +7560,12 @@ export function aggregateDualZoneState(params: {
       }
     }
     if (rec.botId) {
+      const recScopeKey = getBotScopeKey(
+        rec.botId,
+        !rec.pod.hostId || rec.pod.hostId === 'local' ? null : rec.pod.hostId
+      )
       for (const num of rec.explicitItemNumbers ?? []) {
-        const sk = `${rec.botId}::${num}`
+        const sk = `${recScopeKey}::${num}`
         if (activeIdxByScopedItem.has(sk)) {
           return activeIdxByScopedItem.get(sk)!
         }
@@ -6376,7 +7600,9 @@ export function aggregateDualZoneState(params: {
     if (
       rec.botId &&
       (rec.explicitItemNumbers ?? []).some((num) =>
-        upperOccupiedScopedItems.has(`${rec.botId}::${num}`)
+        upperOccupiedScopedItems.has(
+          `${getBotScopeKey(rec.botId!, !rec.pod.hostId || rec.pod.hostId === 'local' ? null : rec.pod.hostId)}::${num}`
+        )
       )
     ) {
       return true
@@ -6429,15 +7655,17 @@ export function aggregateDualZoneState(params: {
 
   const stage3ItemsByChatId = new Map<string, RawBotItem>()
   for (const [cid, item] of itemsByChatId.entries()) {
-    const ownerBotId = chatLookup.get(cid)?.botId
-    if (!isRawItemOccupied(item, ownerBotId)) {
+    const chatHit = chatLookup.get(cid)
+    const ownerBotScope = chatHit ? getBotScopeKey(chatHit.botId, chatHit.server) : undefined
+    if (!isRawItemOccupied(item, ownerBotScope)) {
       stage3ItemsByChatId.set(cid, item)
     }
   }
   const stage3ItemsByBotTaskKey = new Map<string, RawBotItem>()
   for (const [btKey, item] of itemsByBotTaskKey.entries()) {
-    const ownerBotId = btKey.split('::')[0] || undefined
-    if (!isRawItemOccupied(item, ownerBotId)) {
+    const lastSep = btKey.lastIndexOf('::')
+    const ownerBotScope = lastSep > 0 ? btKey.slice(0, lastSep) : undefined
+    if (!isRawItemOccupied(item, ownerBotScope)) {
       stage3ItemsByBotTaskKey.set(btKey, item)
     }
   }
@@ -6460,7 +7688,12 @@ export function aggregateDualZoneState(params: {
     const botKey = rec.botId ?? rec.botName ?? 'worker'
     const isParentHome = isChatHome(rec.parentChatId, undefined, chatLookup)
     const nonHomeParentChat = !isParentHome ? rec.parentChatId : null
-    const groupKey = `${botKey}::${rec.taskKey ?? nonHomeParentChat ?? rec.pod.branch ?? rec.pod.podId}`
+    const podRks = podRepoKeysByPodId.get(rec.pod.podId) ?? new Set<string>()
+    const podRepoSalt =
+      rec.taskKey && crossRepoConflictedTaskKeys.has(rec.taskKey)
+        ? `@repo:${pickPrimaryRepoDisambiguator(podRks) ?? rec.pod.podId}`
+        : ''
+    const groupKey = `${botKey}::${rec.taskKey ?? nonHomeParentChat ?? rec.pod.branch ?? rec.pod.podId}${podRepoSalt}`
     const group = orphanPodsByGroup.get(groupKey) ?? []
     group.push(rec)
     orphanPodsByGroup.set(groupKey, group)
@@ -6474,6 +7707,12 @@ export function aggregateDualZoneState(params: {
 
   for (const group of orphanPodsByGroup.values()) {
     const head = group[0]
+    const groupRepoKeys = new Set<string>()
+    for (const g of group) {
+      for (const rk of podRepoKeysByPodId.get(g.pod.podId) ?? []) {
+        groupRepoKeys.add(rk)
+      }
+    }
     const matchedHeadBot = head.botId
       ? botsById.get(head.botId) ?? botsByNameLower.get(head.botId.toLowerCase()) ?? null
       : head.botName
@@ -6490,11 +7729,14 @@ export function aggregateDualZoneState(params: {
     const chatTitle = !isHome && chatId ? chatTitleByChatId.get(chatId) ?? '' : ''
     const { events, discoveredTaskKey } = collectChainEvents({
       taskKey: head.taskKey,
+      seedRepoKeys: groupRepoKeys,
       chatId,
       isHomeChat: isHome,
       allEvents,
       chatLookup,
-      chatTaskKeyByChatId
+      chatTaskKeyByChatId,
+      eventRepoKeys,
+      chatRepoKeysByChatId: singleRepoChatMap
     })
     const taskKey = discoveredTaskKey ?? head.taskKey
 
@@ -6562,13 +7804,19 @@ export function aggregateDualZoneState(params: {
     }
 
     const threadId = events.find((e) => e.threadId)?.threadId ?? null
-    const pipelineKey = extractPipelineKey({
+    const baseStage3Key = extractPipelineKey({
       taskKey,
       threadId,
       botId: realHeadBotId ?? 'standalone',
       chatId: !isHome ? chatId : null,
       fallbackId: head.pod.podId
     })
+    const pipelineKey = disambiguatePipelineKeyForRepo(
+      baseStage3Key,
+      taskKey,
+      groupRepoKeys,
+      !isHome && chatId ? chatId : head.pod.podId
+    )
 
     if (upperPipelineKeys.has(pipelineKey) || seenLowerKeys.has(pipelineKey)) {
       continue
@@ -6767,7 +8015,11 @@ export function aggregateDualZoneState(params: {
     const cleanTitle = cleanPipelineTitle(cand.rawTitle, cluster.taskKey, botsByNameLower)
 
     const relayChain = buildRelayChain({
-      currentBot: { id: cand.bot.id, name: cand.bot.name },
+      currentBot: {
+        id: cand.bot.id,
+        name: cand.bot.name,
+        ...(cand.bot.server ? { server: cand.bot.server } : {})
+      },
       currentChatId: cand.chatId,
       isWaitingOwner: false,
       isTailWorking: false,
@@ -6805,6 +8057,7 @@ export function aggregateDualZoneState(params: {
       relayChain.flatMap((n) => n.links)
     )
 
+    const completedServer = normalizeBotServer(cand.bot.server)
     completedPipelines.push({
       pipelineKey: cluster.pipelineKey,
       taskKey: cluster.taskKey,
@@ -6812,6 +8065,7 @@ export function aggregateDualZoneState(params: {
       status,
       currentBotId: cand.bot.id,
       currentBotName: cand.bot.name,
+      ...(completedServer ? { server: completedServer } : {}),
       currentChatId: cand.chatId,
       itemNumber: cand.number,
       relayChain,
@@ -6826,11 +8080,34 @@ export function aggregateDualZoneState(params: {
   {
     const allItemPipelineKeys = new Set<string>(clusters.map((c) => c.pipelineKey))
     const allItemTaskKeys = new Set<string>()
+    const claimedRepoSetsByTaskKey = new Map<string, Array<ReadonlySet<string>>>()
+    const recordClaimedTaskRepoSet = (
+      tk: string | null | undefined,
+      rks: ReadonlySet<string>
+    ): void => {
+      if (!tk) return
+      const list = claimedRepoSetsByTaskKey.get(tk) ?? []
+      list.push(rks)
+      claimedRepoSetsByTaskKey.set(tk, list)
+    }
+    const isTaskKeyClaimedForRepos = (
+      tk: string | null | undefined,
+      seedRepos: ReadonlySet<string>,
+      keySet: ReadonlySet<string>
+    ): boolean => {
+      if (!tk || !keySet.has(tk)) return false
+      const claimedSets = claimedRepoSetsByTaskKey.get(tk)
+      if (!claimedSets || claimedSets.length === 0 || seedRepos.size === 0) {
+        return true
+      }
+      return claimedSets.some((cSet) => !doRepoIdentitiesConflict(cSet, seedRepos))
+    }
     const allItemDispatchRefs = new Set<string>()
     const allItemChatClaimsByChatId = new Map<string, ChatTaskClaim[]>()
     for (const cluster of clusters) {
       if (cluster.taskKey) {
         allItemTaskKeys.add(cluster.taskKey)
+        recordClaimedTaskRepoSet(cluster.taskKey, cluster.repoKeys)
       }
       const { dispatchRefs, claimedChildTaskKeys } = collectClusterAttributionSets(cluster)
       for (const dr of dispatchRefs) {
@@ -6838,6 +8115,7 @@ export function aggregateDualZoneState(params: {
       }
       for (const childTk of claimedChildTaskKeys) {
         allItemTaskKeys.add(childTk)
+        recordClaimedTaskRepoSet(childTk, cluster.repoKeys)
       }
       const claim: ChatTaskClaim = {
         taskKey: cluster.taskKey,
@@ -6873,8 +8151,20 @@ export function aggregateDualZoneState(params: {
       activeOrUpperDispatchRefs.add(dispKey)
     }
     for (const item of enrichedItems) {
+      const itemRepos = new Set<string>(
+        extractRepoIdentityKeys({
+          links: item.externalLinks ?? [],
+          texts: [item.title, item.context]
+        })
+      )
+      for (const wp of item.workerPods ?? []) {
+        for (const rk of extractRepoIdentityKeys({ worktreeId: wp.worktreeId })) {
+          itemRepos.add(rk)
+        }
+      }
       if (item.taskKey) {
         activeOrUpperTaskKeys.add(item.taskKey)
+        recordClaimedTaskRepoSet(item.taskKey, itemRepos)
       }
       for (const wp of item.workerPods ?? []) {
         const dr = normalizeDispatchRef(wp.dispatchRef)
@@ -6892,8 +8182,17 @@ export function aggregateDualZoneState(params: {
       }
     }
     for (const pipe of activePipelines) {
+      const pipeRepos = new Set<string>(
+        extractRepoIdentityKeys({ links: pipe.externalLinks ?? [], texts: [pipe.title] })
+      )
+      for (const wp of pipe.workerPods ?? []) {
+        for (const rk of extractRepoIdentityKeys({ worktreeId: wp.worktreeId })) {
+          pipeRepos.add(rk)
+        }
+      }
       if (pipe.taskKey) {
         activeOrUpperTaskKeys.add(pipe.taskKey)
+        recordClaimedTaskRepoSet(pipe.taskKey, pipeRepos)
       }
       for (const wp of pipe.workerPods ?? []) {
         const dr = normalizeDispatchRef(wp.dispatchRef)
@@ -6911,7 +8210,13 @@ export function aggregateDualZoneState(params: {
       }
     }
     for (const rec of podRecords) {
-      if (rec.taskKey) activeOrUpperTaskKeys.add(rec.taskKey)
+      if (rec.taskKey) {
+        activeOrUpperTaskKeys.add(rec.taskKey)
+        recordClaimedTaskRepoSet(
+          rec.taskKey,
+          podRepoKeysByPodId.get(rec.pod.podId) ?? new Set<string>()
+        )
+      }
       const dr = normalizeDispatchRef(rec.dispatchRef ?? rec.pod.dispatchRef)
       if (dr) activeOrUpperDispatchRefs.add(dr)
       if (rec.pod.worktreeId) activeWorktreeIds.add(rec.pod.worktreeId)
@@ -7044,10 +8349,12 @@ export function aggregateDualZoneState(params: {
       agentName: string
       branch: string | null
       worktreeId: string | null
+      worktreeCleaned?: boolean
       workspaceKind: WorkerWorkspaceKind
       startedAt: number
       completedAt: number
       externalLinks: InboxExternalLink[]
+      repoKeys: Set<string>
       triggerKind?: 'owner' | 'automation' | 'system' | null
     }
 
@@ -7126,21 +8433,37 @@ export function aggregateDualZoneState(params: {
         typeof rec.branch === 'string' && rec.branch.trim()
           ? rec.branch.trim().replace(/^refs\/heads\//, '')
           : ''
-      const taskKey =
-        extractTaskKey(rawTaskTitle, coordinatorTitle) ?? extractBranchTaskKey(rawBranch)
-      const resolvedBot = resolveSeedBot(rec.botId, rec.botName, coordinatorChatId)
       const closeNote =
         typeof rec.resultMarkdown === 'string' && rec.resultMarkdown.trim()
           ? rec.resultMarkdown.trim()
           : null
+      const seedLinks = extractExternalLinks(undefined, [rawTaskTitle, closeNote ?? ''])
+      const cleanSeedWtId =
+        typeof rec.worktreeId === 'string' && rec.worktreeId.trim() ? rec.worktreeId.trim() : null
+      const seedRepoList = extractRepoIdentityKeys({
+        worktreeId: cleanSeedWtId,
+        links: seedLinks,
+        texts: [rawTaskTitle, closeNote ?? '']
+      })
+      const seedRepoSet = new Set<string>(seedRepoList)
+      if (seedRepoSet.size === 0 && !isCoordHome && coordinatorChatId) {
+        for (const rk of singleRepoChatMap.get(coordinatorChatId) ?? []) seedRepoSet.add(rk)
+      }
+      const taskKey = resolveContextualTaskKey(
+        extractTaskKey(rawTaskTitle, coordinatorTitle) ?? extractBranchTaskKey(rawBranch),
+        {
+          chatIds: !isCoordHome && coordinatorChatId ? [coordinatorChatId] : [],
+          repoKeys: Array.from(seedRepoSet),
+          urlKeys: extractCanonicalBusinessUrlKeys(seedLinks)
+        }
+      )
+      const resolvedBot = resolveSeedBot(rec.botId, rec.botName, coordinatorChatId)
       const summaryCandidate =
         (typeof rec.summary === 'string' && rec.summary.trim()) ||
         (closeNote ? truncateSingleLine(closeNote, MAX_WORKER_TASK_SUMMARY_CHARS) : '') ||
         rawTaskTitle ||
         coordinatorTitle ||
         '独立任务已完成'
-      const cleanSeedWtId =
-        typeof rec.worktreeId === 'string' && rec.worktreeId.trim() ? rec.worktreeId.trim() : null
       const seedWorkspaceKind = rec.workspaceKind ?? 'worktree'
       if (
         cleanSeedWtId &&
@@ -7170,10 +8493,12 @@ export function aggregateDualZoneState(params: {
         ),
         branch: rawBranch ? truncateSingleLine(rawBranch, MAX_BRANCH_CHARS) : null,
         worktreeId: cleanSeedWtId,
+        ...(rec.worktreeCleaned ? { worktreeCleaned: true } : {}),
         workspaceKind: seedWorkspaceKind,
         startedAt,
         completedAt,
-        externalLinks: extractExternalLinks(undefined, [rawTaskTitle, closeNote ?? '']),
+        externalLinks: seedLinks,
+        repoKeys: seedRepoSet,
         ...(rec.triggerKind ? { triggerKind: rec.triggerKind } : {})
       })
     }
@@ -7349,13 +8674,27 @@ export function aggregateDualZoneState(params: {
           coordTaskKey && !hasForeignTaskReferenceOnly(rawTaskTitle, coordTaskKey)
             ? coordinatorTitle
             : ''
-        const taskKey =
+        const rawWtSeedTaskKey =
           extractTaskKey(
             rawTaskTitle,
             hasDispatchCredential ? conversationName : '',
             hasDispatchCredential ? entryDisplayName : '',
             hasDispatchCredential ? safeCoordTitleForKey : ''
           ) ?? (hasDispatchCredential || rawTaskTitle ? extractBranchTaskKey(rawBranch) : null)
+        const wtSeedRepoList = extractRepoIdentityKeys({
+          worktreeId,
+          isMainWorktree: isMainWt,
+          links: linked.externalLinks
+        })
+        const wtSeedRepoSet = new Set<string>(wtSeedRepoList)
+        if (wtSeedRepoSet.size === 0 && !isCoordHome && coordinatorChatId) {
+          for (const rk of singleRepoChatMap.get(coordinatorChatId) ?? []) wtSeedRepoSet.add(rk)
+        }
+        const taskKey = resolveContextualTaskKey(rawWtSeedTaskKey, {
+          chatIds: [!isCoordHome && coordinatorChatId ? coordinatorChatId : null, agentChatId],
+          repoKeys: Array.from(wtSeedRepoSet),
+          urlKeys: extractCanonicalBusinessUrlKeys(linked.externalLinks)
+        })
 
         const completedAt = toEpochMs(
           agent.updatedAt,
@@ -7409,10 +8748,12 @@ export function aggregateDualZoneState(params: {
           ),
           branch,
           worktreeId: worktreeId ?? `wt:${wIdx}:${aIdx}`,
+          ...(entry.worktreeCleaned === true ? { worktreeCleaned: true } : {}),
           workspaceKind,
           startedAt,
           completedAt,
-          externalLinks: linked.externalLinks
+          externalLinks: linked.externalLinks,
+          repoKeys: wtSeedRepoSet
         })
       }
     }
@@ -7480,12 +8821,34 @@ export function aggregateDualZoneState(params: {
           : null
       const rawSubject = typeof msg.subject === 'string' ? msg.subject.trim() : ''
       const rawBody = typeof msg.body === 'string' ? msg.body.trim() : ''
-      const taskKey = extractTaskKey(rawSubject)
       const msgLinks = extractExternalLinks(undefined, [rawSubject, rawBody])
+      const explicitChatId =
+        typeof msg.chatId === 'string' && msg.chatId.trim() ? normalizeChatId(msg.chatId) : null
+      const toChatId = extractChatIdFromHandle(msg.to_handle ?? msg.to, explicitChatId, chatLookup)
+      const fromChatId = extractChatIdFromHandle(msg.from_handle ?? msg.from, null, chatLookup)
+      const runHint = runId ? runCoordinatorHintByRunId.get(runId) ?? null : null
+      const coordinatorChatId = toChatId ?? runHint?.chatId ?? null
+      const isCoordHome = isChatHome(coordinatorChatId, undefined, chatLookup)
+      const coordinatorTitle =
+        !isCoordHome && coordinatorChatId ? chatTitleByChatId.get(coordinatorChatId) ?? '' : ''
+      const msgRepoList = extractRepoIdentityKeys({ links: msgLinks, texts: [rawSubject, rawBody] })
+      const msgRepoSet = new Set<string>(msgRepoList)
+      if (msgRepoSet.size === 0 && !isCoordHome && coordinatorChatId) {
+        for (const rk of singleRepoChatMap.get(coordinatorChatId) ?? []) msgRepoSet.add(rk)
+      }
+      const taskKey = resolveContextualTaskKey(
+        extractTaskKey(rawSubject) ?? extractTaskKey(coordinatorTitle),
+        {
+          chatIds: !isCoordHome && coordinatorChatId ? [coordinatorChatId] : [],
+          repoKeys: Array.from(msgRepoSet),
+          urlKeys: extractCanonicalBusinessUrlKeys(msgLinks)
+        }
+      )
 
-      // Try enriching existing Source A/B seed first (never across conflicting taskKey/taskId/runId)
+      // Try enriching existing Source A/B seed first (never across conflicting taskKey/taskId/runId/repo)
       const matchedExisting = seeds.filter((s) => {
         if (taskKey && s.taskKey && s.taskKey !== taskKey) return false
+        if (doRepoIdentitiesConflict(s.repoKeys, msgRepoSet)) return false
         if (taskId && s.taskId && s.taskId !== taskId) return false
         if (runId && s.runId && s.runId !== runId && (!taskKey || s.taskKey !== taskKey)) {
           return false
@@ -7515,12 +8878,6 @@ export function aggregateDualZoneState(params: {
         continue
       }
 
-      const explicitChatId =
-        typeof msg.chatId === 'string' && msg.chatId.trim() ? normalizeChatId(msg.chatId) : null
-      const toChatId = extractChatIdFromHandle(msg.to_handle ?? msg.to, explicitChatId, chatLookup)
-      const fromChatId = extractChatIdFromHandle(msg.from_handle ?? msg.from, null, chatLookup)
-      const runHint = runId ? runCoordinatorHintByRunId.get(runId) ?? null : null
-      const coordinatorChatId = toChatId ?? runHint?.chatId ?? null
       const resolvedBot = resolveSeedBot(
         runHint?.botId ?? null,
         runHint?.botName ?? null,
@@ -7529,9 +8886,6 @@ export function aggregateDualZoneState(params: {
       if (!dispatchRef && !taskId && !taskKey && !coordinatorChatId && !resolvedBot.botId) {
         continue
       }
-      const isCoordHome = isChatHome(coordinatorChatId, undefined, chatLookup)
-      const coordinatorTitle =
-        !isCoordHome && coordinatorChatId ? chatTitleByChatId.get(coordinatorChatId) ?? '' : ''
       const titleCandidate = rawSubject || coordinatorTitle || rawBody || '独立任务已完成'
       seeds.push({
         source: 'inbox',
@@ -7539,7 +8893,7 @@ export function aggregateDualZoneState(params: {
         followUpOfDispatchRef: null,
         taskId,
         runId,
-        taskKey: taskKey ?? extractTaskKey(coordinatorTitle),
+        taskKey,
         status,
         titleCandidate,
         summaryCandidate: truncateSingleLine(rawBody || titleCandidate, MAX_WORKER_TASK_SUMMARY_CHARS),
@@ -7555,7 +8909,8 @@ export function aggregateDualZoneState(params: {
         workspaceKind: 'worktree',
         startedAt: completedAt,
         completedAt,
-        externalLinks: msgLinks
+        externalLinks: msgLinks,
+        repoKeys: msgRepoSet
       })
     }
 
@@ -7697,6 +9052,7 @@ export function aggregateDualZoneState(params: {
         ...(s.assigneeSessionId ? { sessionId: s.assigneeSessionId } : {}),
         terminalHandle: null,
         worktreeId: cleanWt,
+        ...(s.worktreeCleaned ? { worktreeCleaned: true } : {}),
         workspaceKind: s.workspaceKind,
         hostId: 'local'
       }
@@ -7798,7 +9154,8 @@ export function aggregateDualZoneState(params: {
       }
       if (
         s.taskKey &&
-        (allItemTaskKeys.has(s.taskKey) || activeOrUpperTaskKeys.has(s.taskKey))
+        (isTaskKeyClaimedForRepos(s.taskKey, s.repoKeys, allItemTaskKeys) ||
+          isTaskKeyClaimedForRepos(s.taskKey, s.repoKeys, activeOrUpperTaskKeys))
       ) {
         return false
       }
@@ -7949,6 +9306,17 @@ export function aggregateDualZoneState(params: {
         if (ra === rb) return false
         const groupA = collectRootSeeds(ra)
         const groupB = collectRootSeeds(rb)
+        const reposA = new Set<string>()
+        const reposB = new Set<string>()
+        for (const s of groupA) {
+          for (const rk of s.repoKeys) reposA.add(rk)
+        }
+        for (const s of groupB) {
+          for (const rk of s.repoKeys) reposB.add(rk)
+        }
+        if (doRepoIdentitiesConflict(reposA, reposB)) {
+          return true
+        }
         const tksA = new Set(groupA.map((s) => s.taskKey).filter((v): v is string => Boolean(v)))
         const tksB = new Set(groupB.map((s) => s.taskKey).filter((v): v is string => Boolean(v)))
         if (tksA.size > 0 && tksB.size > 0) {
@@ -8017,7 +9385,7 @@ export function aggregateDualZoneState(params: {
 
       const byDispatch = new Map<string, number>()
       const byTaskId = new Map<string, number>()
-      const byTaskKey = new Map<string, number>()
+      const byTaskKey = new Map<string, number[]>()
       const byAssigneeSession = new Map<string, number>()
       const byWorktree = new Map<string, number>()
       const byNonHomeCoord = new Map<string, number>()
@@ -8032,8 +9400,15 @@ export function aggregateDualZoneState(params: {
           else byTaskId.set(s.taskId, i)
         }
         if (s.taskKey) {
-          if (byTaskKey.has(s.taskKey)) unionSeeds(byTaskKey.get(s.taskKey)!, i)
-          else byTaskKey.set(s.taskKey, i)
+          const prevTkList = byTaskKey.get(s.taskKey)
+          if (prevTkList) {
+            for (const prevIdx of prevTkList) {
+              unionSeeds(prevIdx, i)
+            }
+            prevTkList.push(i)
+          } else {
+            byTaskKey.set(s.taskKey, [i])
+          }
         }
         if (s.assigneeSessionId) {
           if (byAssigneeSession.has(s.assigneeSessionId)) {
@@ -8103,6 +9478,11 @@ export function aggregateDualZoneState(params: {
         const earliestStartedAt = Math.min(
           ...sortedGroup.map((s) => (s.startedAt > 0 ? s.startedAt : groupCompletedAt))
         )
+        const groupRepoKeys = new Set<string>()
+        for (const s of sortedGroup) {
+          for (const rk of s.repoKeys) groupRepoKeys.add(rk)
+          recordFinalTaskRepoSet(s.taskKey, s.repoKeys)
+        }
         const initialTaskKey = sortedGroup.find((s) => s.taskKey)?.taskKey ?? null
         const coordinatorChatId =
           sortedGroup.find((s) => s.coordinatorChatId)?.coordinatorChatId ?? null
@@ -8110,16 +9490,20 @@ export function aggregateDualZoneState(params: {
 
         const { events, discoveredTaskKey } = collectChainEvents({
           taskKey: initialTaskKey,
+          seedRepoKeys: groupRepoKeys,
           chatId: coordinatorChatId,
           isHomeChat: isCoordHome,
           allEvents,
           chatLookup,
-          chatTaskKeyByChatId
+          chatTaskKeyByChatId,
+          eventRepoKeys,
+          chatRepoKeysByChatId: singleRepoChatMap
         })
         const groupTaskKey = discoveredTaskKey ?? initialTaskKey
         if (
           groupTaskKey &&
-          (allItemTaskKeys.has(groupTaskKey) || activeOrUpperTaskKeys.has(groupTaskKey))
+          (isTaskKeyClaimedForRepos(groupTaskKey, groupRepoKeys, allItemTaskKeys) ||
+            isTaskKeyClaimedForRepos(groupTaskKey, groupRepoKeys, activeOrUpperTaskKeys))
         ) {
           continue
         }
@@ -8170,7 +9554,7 @@ export function aggregateDualZoneState(params: {
             coordinatorChatId &&
             (coordChatGroupCounts.get(coordinatorChatId) ?? 0) > 1
         )
-        const pipelineKey = extractPipelineKey({
+        const baseCompletedKey = extractPipelineKey({
           taskKey: groupTaskKey,
           threadId,
           botId: realBotId ?? 'standalone',
@@ -8180,6 +9564,12 @@ export function aggregateDualZoneState(params: {
               ? `${coordinatorChatId}:${fallbackAnchor}`
               : fallbackAnchor
         })
+        const pipelineKey = disambiguatePipelineKeyForRepo(
+          baseCompletedKey,
+          groupTaskKey,
+          groupRepoKeys,
+          !isCoordHome && coordinatorChatId ? coordinatorChatId : fallbackAnchor
+        )
         if (
           upperPipelineKeys.has(pipelineKey) ||
           seenLowerKeys.has(pipelineKey) ||
@@ -8256,6 +9646,9 @@ export function aggregateDualZoneState(params: {
                 : {}),
               terminalHandle: null,
               worktreeId: cleanWorktreeId,
+              ...(s.worktreeCleaned || existing?.pod.worktreeCleaned
+                ? { worktreeCleaned: true }
+                : {}),
               workspaceKind: s.workspaceKind,
               hostId: 'local'
             },
@@ -8351,6 +9744,175 @@ export function aggregateDualZoneState(params: {
     chatTitleByChatId,
     knownChatItems
   })
+
+  const resolveCoordAvailability = (
+    botId: string | null,
+    chatId: string | null,
+    explicitIsHome?: boolean,
+    explicitAvailable?: boolean
+  ): {
+    coordBotId: string | null
+    coordChatId: string | null
+    unavailableReason?: 'home_chat' | 'chat_closed' | 'no_coordinator'
+  } => {
+    const cleanBotId = botId && botId.toLowerCase() !== 'worker' ? botId : null
+    const cleanChatId = cleanBotId && chatId ? chatId : null
+    if (!cleanBotId || !cleanChatId) {
+      return { coordBotId: null, coordChatId: null, unavailableReason: 'no_coordinator' }
+    }
+    const isHome = explicitIsHome === true || isChatHome(cleanChatId, undefined, chatLookup)
+    if (isHome) {
+      return { coordBotId: null, coordChatId: null, unavailableReason: 'home_chat' }
+    }
+    const isAvailable =
+      explicitAvailable !== undefined
+        ? explicitAvailable
+        : fetchedChatsBotIds.has(cleanBotId)
+          ? (openChatIdsByBotId.get(cleanBotId)?.has(cleanChatId) ?? false)
+          : true
+    if (!isAvailable) {
+      return { coordBotId: null, coordChatId: null, unavailableReason: 'chat_closed' }
+    }
+    return { coordBotId: cleanBotId, coordChatId: cleanChatId }
+  }
+
+  const decorateWorkerPod = (
+    pod: WorkerPod,
+    fallbackBotId: string | null,
+    fallbackChatId: string | null,
+    explicitIsHome?: boolean,
+    explicitAvailable?: boolean
+  ): WorkerPod => {
+    const hasExplicitPodCoord =
+      pod.coordinatorBotId !== undefined || pod.coordinatorChatId !== undefined
+    const resolved = hasExplicitPodCoord
+      ? resolveCoordAvailability(
+          pod.coordinatorBotId ?? null,
+          pod.coordinatorChatId ?? null,
+          pod.coordinatorChatId === fallbackChatId ? explicitIsHome : undefined,
+          pod.coordinatorChatId === fallbackChatId ? explicitAvailable : undefined
+        )
+      : resolveCoordAvailability(
+          fallbackBotId,
+          fallbackChatId,
+          explicitIsHome,
+          explicitAvailable
+        )
+    const nextReason = pod.coordinatorUnavailableReason ?? resolved.unavailableReason
+    const nextCleaned =
+      pod.worktreeCleaned === true ||
+      Boolean(
+        (!pod.hostId || pod.hostId === 'local') &&
+          pod.worktreeId &&
+          pod.workspaceKind === 'worktree' &&
+          params.isWorktreeCleaned?.(pod.worktreeId)
+      )
+    return {
+      ...pod,
+      coordinatorBotId: resolved.coordBotId,
+      coordinatorChatId: resolved.coordChatId,
+      ...(nextReason && !resolved.coordChatId ? { coordinatorUnavailableReason: nextReason } : {}),
+      ...(nextCleaned ? { worktreeCleaned: true } : {})
+    }
+  }
+
+  const decorateRelayChainPods = (
+    chain: readonly RelayNode[] | undefined,
+    cardBotId: string | null,
+    cardChatId: string | null,
+    cardIsHome?: boolean
+  ): { chain: RelayNode[] | undefined; byPodId: Map<string, WorkerPod> } => {
+    const byPodId = new Map<string, WorkerPod>()
+    if (!chain) {
+      return { chain: undefined, byPodId }
+    }
+    const nextChain = chain.map((node) => {
+      if (!node.workerPods || node.workerPods.length === 0) {
+        return node
+      }
+      const useNodeCoord = node.roleKind === 'bot' && Boolean(node.botId || node.chatId)
+      const nodeBotId =
+        useNodeCoord && node.botId && node.botId.toLowerCase() !== 'worker'
+          ? node.botId
+          : cardBotId
+      const nodeChatId = useNodeCoord && node.chatId ? node.chatId : cardChatId
+      const nodeIsHome =
+        useNodeCoord && node.chatId ? node.isHomeChat === true : cardIsHome
+      const nodeAvailable =
+        useNodeCoord && node.chatId ? node.chatAvailable : undefined
+      const nextPods = node.workerPods.map((p) => {
+        const decorated = decorateWorkerPod(
+          p,
+          nodeBotId,
+          nodeChatId,
+          nodeIsHome,
+          nodeAvailable
+        )
+        byPodId.set(decorated.podId, decorated)
+        return decorated
+      })
+      return { ...node, workerPods: nextPods }
+    })
+    return { chain: nextChain, byPodId }
+  }
+
+  for (let i = 0; i < finalItems.length; i++) {
+    const it = finalItems[i]
+    const fallbackBot = it.botId && it.botId.toLowerCase() !== 'worker' ? it.botId : null
+    const { chain, byPodId } = decorateRelayChainPods(
+      it.relayChain,
+      fallbackBot,
+      it.chatId || null,
+      it.isHomeChat
+    )
+    const nextTopPods = it.workerPods
+      ? it.workerPods.map(
+          (p) =>
+            byPodId.get(p.podId) ??
+            decorateWorkerPod(p, fallbackBot, it.chatId || null, it.isHomeChat)
+        )
+      : it.workerPods
+    finalItems[i] = {
+      ...it,
+      ...(chain !== undefined ? { relayChain: chain } : {}),
+      ...(nextTopPods !== undefined ? { workerPods: nextTopPods } : {})
+    }
+  }
+  for (let i = 0; i < activePipelines.length; i++) {
+    const pipe = activePipelines[i]
+    const fallbackBot =
+      pipe.currentBotId && pipe.currentBotId.toLowerCase() !== 'worker'
+        ? pipe.currentBotId
+        : null
+    const { chain, byPodId } = decorateRelayChainPods(
+      pipe.relayChain,
+      fallbackBot,
+      pipe.currentChatId
+    )
+    activePipelines[i] = {
+      ...pipe,
+      relayChain: chain ?? pipe.relayChain,
+      workerPods: pipe.workerPods.map(
+        (p) => byPodId.get(p.podId) ?? decorateWorkerPod(p, fallbackBot, pipe.currentChatId)
+      )
+    }
+  }
+  for (let i = 0; i < finalCompleted.length; i++) {
+    const pipe = finalCompleted[i]
+    const fallbackBot =
+      pipe.currentBotId && pipe.currentBotId.toLowerCase() !== 'worker'
+        ? pipe.currentBotId
+        : null
+    const { chain } = decorateRelayChainPods(
+      pipe.relayChain,
+      fallbackBot,
+      pipe.currentChatId
+    )
+    finalCompleted[i] = {
+      ...pipe,
+      relayChain: chain ?? pipe.relayChain
+    }
+  }
 
   return {
     items: finalItems,
@@ -8655,7 +10217,10 @@ export function annotateSharedSessionsAcrossPipelines(params: {
   }
 
   const knownNumsBySession = new Map<string, Set<number>>()
-  const knownSliceKeysBySession = new Map<string, Set<string>>()
+  const knownRawItemsBySession = new Map<
+    string,
+    Array<{ num: number | null; uid: string | null | undefined; ownTk: string | null }>
+  >()
   const knownItemTaskKeyBySessionAndNum = new Map<string, Map<number, string | null>>()
   for (const ki of params.knownChatItems ?? []) {
     if (typeof ki.chatId !== 'string' || !ki.chatId.trim()) {
@@ -8684,19 +10249,9 @@ export function annotateSharedSessionsAcrossPipelines(params: {
         numTaskMap.set(num, ownTk)
       }
     }
-    const sliceKey = buildItemSliceKey({
-      itemOwnTaskKey: ownTk,
-      itemNumber: num,
-      uid: ki.uid
-    })
-    if (sliceKey) {
-      let sliceSet = knownSliceKeysBySession.get(sk)
-      if (!sliceSet) {
-        sliceSet = new Set<string>()
-        knownSliceKeysBySession.set(sk, sliceSet)
-      }
-      sliceSet.add(sliceKey)
-    }
+    const list = knownRawItemsBySession.get(sk) ?? []
+    list.push({ num, uid: ki.uid, ownTk })
+    knownRawItemsBySession.set(sk, list)
   }
 
   for (const [sessionKey, byCard] of occurrencesBySession.entries()) {
@@ -8708,21 +10263,45 @@ export function annotateSharedSessionsAcrossPipelines(params: {
     const chatTitle = params.chatTitleByChatId?.get(sessionKey) ?? ''
     const chatTitleTaskKey = extractTaskKey(chatTitle)
     const sessionItemTaskMap = knownItemTaskKeyBySessionAndNum.get(sessionKey)
+    const sessionObservedTaskKeys: string[] = []
+    if (!isHomeSession) {
+      for (const ki of knownRawItemsBySession.get(sessionKey) ?? []) {
+        if (ki.ownTk) sessionObservedTaskKeys.push(ki.ownTk)
+      }
+      for (const e of entries) {
+        const cTk = cards[e.cardIdx].taskKey
+        if (cTk) sessionObservedTaskKeys.push(cTk)
+      }
+    }
+    const canonicalizeSessionSliceTaskKey = (rawTk: string | null): string | null => {
+      if (!rawTk || isHomeSession) return rawTk
+      return pickUniqueLongestCompatibleTaskKey(rawTk, sessionObservedTaskKeys) ?? rawTk
+    }
     const resolveBoundItemSliceTaskKey = (card: CardEntry, num: number): string | null => {
       if (sessionItemTaskMap && sessionItemTaskMap.has(num)) {
-        return sessionItemTaskMap.get(num) ?? null
+        return canonicalizeSessionSliceTaskKey(sessionItemTaskMap.get(num) ?? null)
       }
       if (card.zone === 'needs') {
-        return card.ownItemTitleTaskKey
+        return canonicalizeSessionSliceTaskKey(card.ownItemTitleTaskKey)
       }
-      return (
+      const rawResolved =
         card.ownItemTitleTaskKey ??
-        (chatTitleTaskKey && card.taskKey === chatTitleTaskKey ? null : card.taskKey)
-      )
+        (chatTitleTaskKey && areTaskKeysSuffixCompatible(card.taskKey, chatTitleTaskKey)
+          ? null
+          : card.taskKey)
+      return canonicalizeSessionSliceTaskKey(rawResolved)
     }
 
     const distinctBoundItemNums = new Set<number>(knownNumsBySession.get(sessionKey) ?? [])
-    const distinctSliceKeys = new Set<string>(knownSliceKeysBySession.get(sessionKey) ?? [])
+    const distinctSliceKeys = new Set<string>()
+    for (const ki of knownRawItemsBySession.get(sessionKey) ?? []) {
+      const sk = buildItemSliceKey({
+        itemOwnTaskKey: canonicalizeSessionSliceTaskKey(ki.ownTk),
+        itemNumber: ki.num,
+        uid: ki.uid
+      })
+      if (sk) distinctSliceKeys.add(sk)
+    }
     for (const e of entries) {
       const card = cards[e.cardIdx]
       for (const num of e.nodeItemNumbers) {
