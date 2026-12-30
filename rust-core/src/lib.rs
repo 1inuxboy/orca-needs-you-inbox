@@ -1,7 +1,9 @@
 //! Zero-dependency Rust -> WebAssembly core engine for Needs You Inbox.
 //!
-//! Accelerated with WebAssembly SIMD128 (`v128`) byte scanning and zero-alloc
-//! reusable thread-local buffers.
+//! Accelerated with WebAssembly SIMD128 (`v128`) byte scanning, iterative
+//! deep-JSON validation (with lossless per-line fallback spans when limits or
+//! unpaired UTF-16 surrogates are encountered), escape-aware secret redaction,
+//! and zero-alloc reusable thread-local buffers.
 
 use std::alloc::{alloc as sys_alloc, dealloc as sys_dealloc, Layout};
 use std::cell::RefCell;
@@ -19,6 +21,7 @@ pub const FORMAT_CODEX: u32 = 2;
 
 pub const RECORD_KIND_STEP: u32 = 1;
 pub const RECORD_KIND_SESSION_META: u32 = 2;
+pub const RECORD_KIND_FALLBACK_LINE: u32 = 3;
 
 pub const FLAG_HAS_TIMESTAMP_MS: u32 = 1 << 0;
 pub const FLAG_HAS_THINKING_TOKENS: u32 = 1 << 1;
@@ -28,7 +31,9 @@ pub const FLAG_HAS_RAW_TIMESTAMP_STR: u32 = 1 << 4;
 
 const HEADER_BYTES: usize = 24;
 const RECORD_BYTES: usize = 112;
-const MAX_JSON_DEPTH: usize = 128;
+/// Iterative container stack limit (zero WASM call-stack recursion); lines deeper than this
+/// emit `RECORD_KIND_FALLBACK_LINE` so the JS bridge parses that single line with zero silent drops.
+const MAX_JSON_DEPTH: usize = 2048;
 
 struct RedactScratch {
     buf_a: String,
@@ -280,7 +285,6 @@ fn rfind_byte_fast(haystack: &[u8], needle: u8) -> Option<usize> {
     }
 }
 
-/// SIMD-accelerated substring check (`needle` must be non-empty).
 #[inline]
 fn contains_subslice_fast(haystack: &[u8], needle: &[u8]) -> bool {
     let nlen = needle.len();
@@ -296,7 +300,6 @@ fn contains_subslice_fast(haystack: &[u8], needle: &[u8]) -> bool {
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        // Anchor on first and last byte of needle simultaneously across 16 positions per instruction!
         let max_start = haystack.len() - nlen;
         let ptr = haystack.as_ptr();
         let first_vec = u8x16_splat(needle[0]);
@@ -340,7 +343,10 @@ fn contains_subslice_fast(haystack: &[u8], needle: &[u8]) -> bool {
         let max = haystack.len() - nlen;
         let mut i = 0;
         while i <= max {
-            if haystack[i] == first && haystack[i + last_off] == last && &haystack[i..i + nlen] == needle {
+            if haystack[i] == first
+                && haystack[i + last_off] == last
+                && &haystack[i..i + nlen] == needle
+            {
                 return true;
             }
             i += 1;
@@ -349,8 +355,6 @@ fn contains_subslice_fast(haystack: &[u8], needle: &[u8]) -> bool {
     }
 }
 
-/// Fast SIMD scan inside a JSON string starting right after the opening `"`.
-/// Advances `*i` to the first `"`, `\`, or control byte `< 0x20`.
 #[inline]
 fn advance_to_quote_escape_or_ctrl(b: &[u8], i: &mut usize) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -410,6 +414,21 @@ struct RawRecord {
     raw_ts_len: u32,
 }
 
+enum LineOutcome {
+    Ignore,
+    Record(RawRecord),
+    /// Candidate line exceeded scanner limits or used constructs requiring JS `JSON.parse`
+    /// (e.g. >2048 nesting depth or unpaired UTF-16 lone surrogate in an extracted key/ID).
+    Fallback,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanStatus {
+    Ok,
+    InvalidJson,
+    NeedsFallback,
+}
+
 pub fn scan_jsonl_chunk_into(
     chunk: &[u8],
     format: u32,
@@ -440,6 +459,7 @@ pub fn scan_jsonl_chunk_into(
 
     let mut records: Vec<RawRecord> = Vec::new();
     let mut str_pool: Vec<u8> = Vec::new();
+    let mut skip_stack: Vec<u8> = Vec::with_capacity(64);
     let mut scanned_lines: u32 = 0;
     let mut codex_last_total = initial_codex_last_total;
     let mut codex_latest_model: Option<String> = None;
@@ -462,48 +482,62 @@ pub fn scan_jsonl_chunk_into(
 
         let trimmed = trim_ascii_ws(&active[line_start..line_end]);
         if trimmed.len() >= 2 && trimmed[0] == b'{' && trimmed[trimmed.len() - 1] == b'}' {
-            match format {
+            let outcome = match format {
                 FORMAT_ANTIGRAVITY => {
                     if prefilter_antigravity(trimmed) {
-                        if let Some(rec) = parse_antigravity_line(
+                        parse_antigravity_line(
                             trimmed,
                             line_start as u32,
                             line_end as u32,
                             &mut str_pool,
-                        ) {
-                            records.push(rec);
-                        }
+                            &mut skip_stack,
+                        )
+                    } else {
+                        LineOutcome::Ignore
                     }
                 }
                 FORMAT_CLAUDE => {
                     if contains_subslice_fast(trimmed, b"\"usage\"") {
-                        if let Some(rec) = parse_claude_line(
+                        parse_claude_line(
                             trimmed,
                             line_start as u32,
                             line_end as u32,
                             &mut str_pool,
-                        ) {
-                            records.push(rec);
-                        }
+                            &mut skip_stack,
+                        )
+                    } else {
+                        LineOutcome::Ignore
                     }
                 }
                 FORMAT_CODEX => {
                     if contains_subslice_fast(trimmed, b"\"token_count\"")
                         || contains_subslice_fast(trimmed, b"\"session_meta\"")
                     {
-                        if let Some(rec) = parse_codex_line(
+                        parse_codex_line(
                             trimmed,
                             line_start as u32,
                             line_end as u32,
                             &mut codex_last_total,
                             &mut codex_latest_model,
                             &mut str_pool,
-                        ) {
-                            records.push(rec);
-                        }
+                            &mut skip_stack,
+                        )
+                    } else {
+                        LineOutcome::Ignore
                     }
                 }
-                _ => {}
+                _ => LineOutcome::Ignore,
+            };
+
+            match outcome {
+                LineOutcome::Ignore => {}
+                LineOutcome::Record(rec) => records.push(rec),
+                LineOutcome::Fallback => records.push(RawRecord {
+                    kind: RECORD_KIND_FALLBACK_LINE,
+                    line_start: line_start as u32,
+                    line_end: line_end as u32,
+                    ..RawRecord::default()
+                }),
             }
         }
 
@@ -624,7 +658,7 @@ fn to_positive_int(v: Option<f64>) -> f64 {
 }
 
 // ============================================================================
-// RFC 8259 SIMD-Accelerated JSON Parser Helpers
+// RFC 8259 SIMD-Accelerated Iterative JSON Parser Helpers
 // ============================================================================
 
 #[inline]
@@ -652,6 +686,12 @@ impl<'a> CowBytes<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StrErr {
+    InvalidJson,
+    LoneSurrogate,
+}
+
 fn parse_hex4(b: &[u8], pos: usize) -> Option<u16> {
     if pos + 4 > b.len() {
         return None;
@@ -669,9 +709,9 @@ fn parse_hex4(b: &[u8], pos: usize) -> Option<u16> {
     Some(val)
 }
 
-fn parse_json_str<'a>(b: &'a [u8], i: &mut usize) -> Option<CowBytes<'a>> {
+fn parse_json_str<'a>(b: &'a [u8], i: &mut usize) -> Result<CowBytes<'a>, StrErr> {
     if *i >= b.len() || b[*i] != b'"' {
-        return None;
+        return Err(StrErr::InvalidJson);
     }
     *i += 1;
     let start = *i;
@@ -679,27 +719,26 @@ fn parse_json_str<'a>(b: &'a [u8], i: &mut usize) -> Option<CowBytes<'a>> {
     loop {
         advance_to_quote_escape_or_ctrl(b, i);
         if *i >= b.len() {
-            return None;
+            return Err(StrErr::InvalidJson);
         }
         let c = b[*i];
         if c == b'"' {
             let end = *i;
             *i += 1;
             if !has_escape {
-                let s = core::str::from_utf8(&b[start..end]).ok()?;
-                return Some(CowBytes::Borrowed(s));
+                let s = core::str::from_utf8(&b[start..end]).map_err(|_| StrErr::InvalidJson)?;
+                return Ok(CowBytes::Borrowed(s));
             } else {
                 return unescape_json_slice(&b[start..end]).map(CowBytes::Owned);
             }
         }
         if c < 0x20 {
-            return None;
+            return Err(StrErr::InvalidJson);
         }
-        // c == b'\\'
         has_escape = true;
         *i += 1;
         if *i >= b.len() {
-            return None;
+            return Err(StrErr::InvalidJson);
         }
         match b[*i] {
             b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
@@ -707,15 +746,15 @@ fn parse_json_str<'a>(b: &'a [u8], i: &mut usize) -> Option<CowBytes<'a>> {
             }
             b'u' => {
                 *i += 1;
-                parse_hex4(b, *i)?;
+                parse_hex4(b, *i).ok_or(StrErr::InvalidJson)?;
                 *i += 4;
             }
-            _ => return None,
+            _ => return Err(StrErr::InvalidJson),
         }
     }
 }
 
-fn unescape_json_slice(raw: &[u8]) -> Option<String> {
+fn unescape_json_slice(raw: &[u8]) -> Result<String, StrErr> {
     let mut out = String::with_capacity(raw.len());
     let mut idx = 0usize;
     while idx < raw.len() {
@@ -723,7 +762,9 @@ fn unescape_json_slice(raw: &[u8]) -> Option<String> {
             let next_esc = find_byte_fast(&raw[idx..], b'\\')
                 .map(|p| idx + p)
                 .unwrap_or(raw.len());
-            out.push_str(core::str::from_utf8(&raw[idx..next_esc]).ok()?);
+            let chunk_str =
+                core::str::from_utf8(&raw[idx..next_esc]).map_err(|_| StrErr::InvalidJson)?;
+            out.push_str(chunk_str);
             idx = next_esc;
         } else {
             idx += 1;
@@ -762,7 +803,7 @@ fn unescape_json_slice(raw: &[u8]) -> Option<String> {
                 }
                 b'u' => {
                     idx += 1;
-                    let u1 = parse_hex4(raw, idx)?;
+                    let u1 = parse_hex4(raw, idx).ok_or(StrErr::InvalidJson)?;
                     idx += 4;
                     if (0xD800..=0xDBFF).contains(&u1) {
                         if idx + 6 <= raw.len() && raw[idx] == b'\\' && raw[idx + 1] == b'u' {
@@ -772,23 +813,28 @@ fn unescape_json_slice(raw: &[u8]) -> Option<String> {
                                     let cp = 0x10000
                                         + (((u1 - 0xD800) as u32) << 10)
                                         + ((u2 - 0xDC00) as u32);
-                                    out.push(char::from_u32(cp)?);
+                                    let ch = char::from_u32(cp).ok_or(StrErr::InvalidJson)?;
+                                    out.push(ch);
                                     continue;
                                 }
                             }
                         }
-                        out.push(char::REPLACEMENT_CHARACTER);
+                        // Unpaired high surrogate in extracted string/key -> delegate line to JS JSON.parse
+                        // so UTF-16 code units are preserved losslessly without U+FFFD collision!
+                        return Err(StrErr::LoneSurrogate);
                     } else if (0xDC00..=0xDFFF).contains(&u1) {
-                        out.push(char::REPLACEMENT_CHARACTER);
+                        // Unpaired low surrogate in extracted string/key -> delegate line to JS JSON.parse
+                        return Err(StrErr::LoneSurrogate);
                     } else {
-                        out.push(char::from_u32(u1 as u32)?);
+                        let ch = char::from_u32(u1 as u32).ok_or(StrErr::InvalidJson)?;
+                        out.push(ch);
                     }
                 }
-                _ => return None,
+                _ => return Err(StrErr::InvalidJson),
             }
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 #[inline]
@@ -797,6 +843,7 @@ fn skip_json_string_fast(b: &[u8], i: &mut usize) -> bool {
         return false;
     }
     *i += 1;
+    let start = *i;
     loop {
         advance_to_quote_escape_or_ctrl(b, i);
         if *i >= b.len() {
@@ -804,8 +851,9 @@ fn skip_json_string_fast(b: &[u8], i: &mut usize) -> bool {
         }
         let c = b[*i];
         if c == b'"' {
+            let valid_utf8 = core::str::from_utf8(&b[start..*i]).is_ok();
             *i += 1;
-            return true;
+            return valid_utf8;
         }
         if c < 0x20 {
             return false;
@@ -871,7 +919,6 @@ fn scan_json_number_end(b: &[u8], start: usize) -> Option<usize> {
 
 fn parse_json_num(b: &[u8], i: &mut usize) -> Option<f64> {
     let end = scan_json_number_end(b, *i)?;
-    // Fast integer path without float parser overhead
     let slice = &b[*i..end];
     if slice.len() <= 15 && slice.iter().all(|&c| c.is_ascii_digit()) {
         let mut acc = 0u64;
@@ -887,200 +934,256 @@ fn parse_json_num(b: &[u8], i: &mut usize) -> Option<f64> {
     Some(val)
 }
 
-fn skip_json_value(b: &[u8], i: &mut usize, depth: usize) -> bool {
-    if depth > MAX_JSON_DEPTH {
-        return false;
-    }
-    skip_json_ws(b, i);
-    if *i >= b.len() {
-        return false;
-    }
-    match b[*i] {
-        b'"' => skip_json_string_fast(b, i),
-        b'{' => {
-            *i += 1;
-            skip_json_ws(b, i);
-            if *i < b.len() && b[*i] == b'}' {
-                *i += 1;
-                return true;
-            }
-            loop {
-                skip_json_ws(b, i);
+/// 100% iterative RFC 8259 JSON value skipper using a reusable heap stack (`frames`).
+/// Never recurses on the WASM call stack; handles nesting up to `MAX_JSON_DEPTH` (2,048)
+/// natively and returns `ScanStatus::NeedsFallback` if exceeded so zero valid lines are ever dropped.
+fn skip_json_value_iter(b: &[u8], i: &mut usize, frames: &mut Vec<u8>) -> ScanStatus {
+    frames.clear();
+
+    'expect_value: loop {
+        skip_json_ws(b, i);
+        if *i >= b.len() {
+            return ScanStatus::InvalidJson;
+        }
+        match b[*i] {
+            b'"' => {
                 if !skip_json_string_fast(b, i) {
-                    return false;
-                }
-                skip_json_ws(b, i);
-                if *i >= b.len() || b[*i] != b':' {
-                    return false;
-                }
-                *i += 1;
-                if !skip_json_value(b, i, depth + 1) {
-                    return false;
-                }
-                skip_json_ws(b, i);
-                if *i >= b.len() {
-                    return false;
-                }
-                match b[*i] {
-                    b',' => *i += 1,
-                    b'}' => {
-                        *i += 1;
-                        return true;
-                    }
-                    _ => return false,
+                    return ScanStatus::InvalidJson;
                 }
             }
+            b'{' => {
+                *i += 1;
+                skip_json_ws(b, i);
+                if *i >= b.len() {
+                    return ScanStatus::InvalidJson;
+                }
+                if b[*i] != b'}' {
+                    if frames.len() >= MAX_JSON_DEPTH {
+                        return ScanStatus::NeedsFallback;
+                    }
+                    if !skip_json_string_fast(b, i) {
+                        return ScanStatus::InvalidJson;
+                    }
+                    skip_json_ws(b, i);
+                    if *i >= b.len() || b[*i] != b':' {
+                        return ScanStatus::InvalidJson;
+                    }
+                    *i += 1;
+                    frames.push(b'}');
+                    continue 'expect_value;
+                }
+                *i += 1;
+            }
+            b'[' => {
+                *i += 1;
+                skip_json_ws(b, i);
+                if *i >= b.len() {
+                    return ScanStatus::InvalidJson;
+                }
+                if b[*i] != b']' {
+                    if frames.len() >= MAX_JSON_DEPTH {
+                        return ScanStatus::NeedsFallback;
+                    }
+                    frames.push(b']');
+                    continue 'expect_value;
+                }
+                *i += 1;
+            }
+            b't' => {
+                if b[*i..].starts_with(b"true") {
+                    *i += 4;
+                } else {
+                    return ScanStatus::InvalidJson;
+                }
+            }
+            b'f' => {
+                if b[*i..].starts_with(b"false") {
+                    *i += 5;
+                } else {
+                    return ScanStatus::InvalidJson;
+                }
+            }
+            b'n' => {
+                if b[*i..].starts_with(b"null") {
+                    *i += 4;
+                } else {
+                    return ScanStatus::InvalidJson;
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                if let Some(end) = scan_json_number_end(b, *i) {
+                    *i = end;
+                } else {
+                    return ScanStatus::InvalidJson;
+                }
+            }
+            _ => return ScanStatus::InvalidJson,
         }
-        b'[' => {
-            *i += 1;
+
+        // Unwind any completed enclosing arrays / objects
+        loop {
+            let Some(&closing) = frames.last() else {
+                return ScanStatus::Ok;
+            };
             skip_json_ws(b, i);
-            if *i < b.len() && b[*i] == b']' {
+            if *i >= b.len() {
+                return ScanStatus::InvalidJson;
+            }
+            let next_byte = b[*i];
+            if next_byte == closing {
                 *i += 1;
-                return true;
+                frames.pop();
+                continue;
             }
-            loop {
-                if !skip_json_value(b, i, depth + 1) {
-                    return false;
-                }
-                skip_json_ws(b, i);
-                if *i >= b.len() {
-                    return false;
-                }
-                match b[*i] {
-                    b',' => *i += 1,
-                    b']' => {
-                        *i += 1;
-                        return true;
+            if next_byte == b',' {
+                *i += 1;
+                if closing == b'}' {
+                    skip_json_ws(b, i);
+                    if !skip_json_string_fast(b, i) {
+                        return ScanStatus::InvalidJson;
                     }
-                    _ => return false,
+                    skip_json_ws(b, i);
+                    if *i >= b.len() || b[*i] != b':' {
+                        return ScanStatus::InvalidJson;
+                    }
+                    *i += 1;
                 }
+                continue 'expect_value;
             }
+            return ScanStatus::InvalidJson;
         }
-        b't' => {
-            if b[*i..].starts_with(b"true") {
-                *i += 4;
-                true
-            } else {
-                false
-            }
-        }
-        b'f' => {
-            if b[*i..].starts_with(b"false") {
-                *i += 5;
-                true
-            } else {
-                false
-            }
-        }
-        b'n' => {
-            if b[*i..].starts_with(b"null") {
-                *i += 4;
-                true
-            } else {
-                false
-            }
-        }
-        b'-' | b'0'..=b'9' => {
-            if let Some(end) = scan_json_number_end(b, *i) {
-                *i = end;
-                true
-            } else {
-                false
-            }
-        }
-        _ => false,
     }
 }
 
-fn parse_optional_str_field(b: &[u8], i: &mut usize) -> Option<Option<String>> {
+fn parse_optional_str_field(
+    b: &[u8],
+    i: &mut usize,
+    frames: &mut Vec<u8>,
+) -> Result<Option<String>, ScanStatus> {
     skip_json_ws(b, i);
     if *i >= b.len() {
-        return None;
+        return Err(ScanStatus::InvalidJson);
     }
     if b[*i] == b'"' {
-        let s = parse_json_str(b, i)?;
-        Some(Some(s.as_str().to_owned()))
-    } else if skip_json_value(b, i, 1) {
-        Some(None)
+        match parse_json_str(b, i) {
+            Ok(s) => Ok(Some(s.as_str().to_owned())),
+            Err(StrErr::LoneSurrogate) => Err(ScanStatus::NeedsFallback),
+            Err(StrErr::InvalidJson) => Err(ScanStatus::InvalidJson),
+        }
     } else {
-        None
+        match skip_json_value_iter(b, i, frames) {
+            ScanStatus::Ok => Ok(None),
+            err => Err(err),
+        }
     }
 }
 
-fn parse_optional_num_field(b: &[u8], i: &mut usize) -> Option<Option<f64>> {
+fn parse_optional_num_field(
+    b: &[u8],
+    i: &mut usize,
+    frames: &mut Vec<u8>,
+) -> Result<Option<f64>, ScanStatus> {
     skip_json_ws(b, i);
     if *i >= b.len() {
-        return None;
+        return Err(ScanStatus::InvalidJson);
     }
     if b[*i] == b'-' || b[*i].is_ascii_digit() {
-        let v = parse_json_num(b, i)?;
-        Some(Some(v))
-    } else if skip_json_value(b, i, 1) {
-        Some(None)
+        match parse_json_num(b, i) {
+            Some(v) => Ok(Some(v)),
+            None => Err(ScanStatus::InvalidJson),
+        }
     } else {
-        None
+        match skip_json_value_iter(b, i, frames) {
+            ScanStatus::Ok => Ok(None),
+            err => Err(err),
+        }
     }
 }
 
-fn parse_timestamp_field(b: &[u8], i: &mut usize) -> Option<RawTimestamp> {
+fn parse_timestamp_field(
+    b: &[u8],
+    i: &mut usize,
+    frames: &mut Vec<u8>,
+) -> Result<RawTimestamp, ScanStatus> {
     skip_json_ws(b, i);
     if *i >= b.len() {
-        return None;
+        return Err(ScanStatus::InvalidJson);
     }
     if b[*i] == b'"' {
-        let s = parse_json_str(b, i)?;
-        Some(RawTimestamp::Str(s.as_str().to_owned()))
+        match parse_json_str(b, i) {
+            Ok(s) => Ok(RawTimestamp::Str(s.as_str().to_owned())),
+            Err(StrErr::LoneSurrogate) => Err(ScanStatus::NeedsFallback),
+            Err(StrErr::InvalidJson) => Err(ScanStatus::InvalidJson),
+        }
     } else if b[*i] == b'-' || b[*i].is_ascii_digit() {
-        let v = parse_json_num(b, i)?;
-        Some(RawTimestamp::Num(v))
-    } else if skip_json_value(b, i, 1) {
-        Some(RawTimestamp::None)
+        match parse_json_num(b, i) {
+            Some(v) => Ok(RawTimestamp::Num(v)),
+            None => Err(ScanStatus::InvalidJson),
+        }
     } else {
-        None
+        match skip_json_value_iter(b, i, frames) {
+            ScanStatus::Ok => Ok(RawTimestamp::None),
+            err => Err(err),
+        }
     }
 }
 
-fn walk_json_object<F>(b: &[u8], i: &mut usize, mut on_field: F) -> bool
+fn walk_json_object<F>(b: &[u8], i: &mut usize, mut on_field: F) -> ScanStatus
 where
-    F: FnMut(&str, &[u8], &mut usize) -> bool,
+    F: FnMut(&str, &[u8], &mut usize) -> ScanStatus,
 {
     skip_json_ws(b, i);
     if *i >= b.len() || b[*i] != b'{' {
-        return false;
+        return ScanStatus::InvalidJson;
     }
     *i += 1;
     skip_json_ws(b, i);
     if *i < b.len() && b[*i] == b'}' {
         *i += 1;
-        return true;
+        return ScanStatus::Ok;
     }
     loop {
         skip_json_ws(b, i);
-        let Some(key) = parse_json_str(b, i) else {
-            return false;
+        let key = match parse_json_str(b, i) {
+            Ok(k) => k,
+            Err(StrErr::LoneSurrogate) => return ScanStatus::NeedsFallback,
+            Err(StrErr::InvalidJson) => return ScanStatus::InvalidJson,
         };
         skip_json_ws(b, i);
         if *i >= b.len() || b[*i] != b':' {
-            return false;
+            return ScanStatus::InvalidJson;
         }
         *i += 1;
         skip_json_ws(b, i);
-        if !on_field(key.as_str(), b, i) {
-            return false;
+        let st = on_field(key.as_str(), b, i);
+        if st != ScanStatus::Ok {
+            return st;
         }
         skip_json_ws(b, i);
         if *i >= b.len() {
-            return false;
+            return ScanStatus::InvalidJson;
         }
         match b[*i] {
             b',' => *i += 1,
             b'}' => {
                 *i += 1;
-                return true;
+                return ScanStatus::Ok;
             }
-            _ => return false,
+            _ => return ScanStatus::InvalidJson,
         }
     }
+}
+
+macro_rules! assign_or_return_status {
+    ($dst:expr, $res:expr) => {
+        match $res {
+            Ok(v) => {
+                $dst = v;
+                ScanStatus::Ok
+            }
+            Err(st) => st,
+        }
+    };
 }
 
 // ============================================================================
@@ -1104,7 +1207,8 @@ fn parse_antigravity_line(
     line_start: u32,
     line_end: u32,
     pool: &mut Vec<u8>,
-) -> Option<RawRecord> {
+    frames: &mut Vec<u8>,
+) -> LineOutcome {
     let mut rec_type: Option<String> = None;
     let mut top = AgyUsageFields::default();
     let mut nested = AgyUsageFields::default();
@@ -1115,98 +1219,45 @@ fn parse_antigravity_line(
     let mut completed_at = RawTimestamp::None;
 
     let mut i = 0usize;
-    let ok = walk_json_object(line, &mut i, |key, b, idx| match key {
-        "type" => match parse_optional_str_field(b, idx) {
-            Some(v) => {
-                rec_type = v;
-                true
-            }
-            None => false,
-        },
-        "input_tokens" => match parse_optional_num_field(b, idx) {
-            Some(v) => {
-                top.input_tokens = v;
-                true
-            }
-            None => false,
-        },
-        "cache_read_tokens" => match parse_optional_num_field(b, idx) {
-            Some(v) => {
-                top.cache_read_tokens = v;
-                true
-            }
-            None => false,
-        },
-        "cache_read_input_tokens" => match parse_optional_num_field(b, idx) {
-            Some(v) => {
-                top.cache_read_input_tokens = v;
-                true
-            }
-            None => false,
-        },
-        "cache_write_tokens" => match parse_optional_num_field(b, idx) {
-            Some(v) => {
-                top.cache_write_tokens = v;
-                true
-            }
-            None => false,
-        },
-        "cache_creation_input_tokens" => match parse_optional_num_field(b, idx) {
-            Some(v) => {
-                top.cache_creation_input_tokens = v;
-                true
-            }
-            None => false,
-        },
-        "output_tokens" => match parse_optional_num_field(b, idx) {
-            Some(v) => {
-                top.output_tokens = v;
-                true
-            }
-            None => false,
-        },
-        "thinking_tokens" => match parse_optional_num_field(b, idx) {
-            Some(v) => {
-                top.thinking_tokens = v;
-                true
-            }
-            None => false,
-        },
-        "model" => match parse_optional_str_field(b, idx) {
-            Some(v) => {
-                model = v;
-                true
-            }
-            None => false,
-        },
-        "step_index" => match parse_optional_num_field(b, idx) {
-            Some(v) => {
-                step_index = v;
-                true
-            }
-            None => false,
-        },
-        "created_at" => match parse_timestamp_field(b, idx) {
-            Some(v) => {
-                created_at = v;
-                true
-            }
-            None => false,
-        },
-        "timestamp" => match parse_timestamp_field(b, idx) {
-            Some(v) => {
-                timestamp = v;
-                true
-            }
-            None => false,
-        },
-        "completed_at" => match parse_timestamp_field(b, idx) {
-            Some(v) => {
-                completed_at = v;
-                true
-            }
-            None => false,
-        },
+    let status = walk_json_object(line, &mut i, |key, b, idx| match key {
+        "type" => assign_or_return_status!(rec_type, parse_optional_str_field(b, idx, frames)),
+        "input_tokens" => {
+            assign_or_return_status!(top.input_tokens, parse_optional_num_field(b, idx, frames))
+        }
+        "cache_read_tokens" => assign_or_return_status!(
+            top.cache_read_tokens,
+            parse_optional_num_field(b, idx, frames)
+        ),
+        "cache_read_input_tokens" => assign_or_return_status!(
+            top.cache_read_input_tokens,
+            parse_optional_num_field(b, idx, frames)
+        ),
+        "cache_write_tokens" => assign_or_return_status!(
+            top.cache_write_tokens,
+            parse_optional_num_field(b, idx, frames)
+        ),
+        "cache_creation_input_tokens" => assign_or_return_status!(
+            top.cache_creation_input_tokens,
+            parse_optional_num_field(b, idx, frames)
+        ),
+        "output_tokens" => {
+            assign_or_return_status!(top.output_tokens, parse_optional_num_field(b, idx, frames))
+        }
+        "thinking_tokens" => assign_or_return_status!(
+            top.thinking_tokens,
+            parse_optional_num_field(b, idx, frames)
+        ),
+        "model" => assign_or_return_status!(model, parse_optional_str_field(b, idx, frames)),
+        "step_index" => {
+            assign_or_return_status!(step_index, parse_optional_num_field(b, idx, frames))
+        }
+        "created_at" => {
+            assign_or_return_status!(created_at, parse_timestamp_field(b, idx, frames))
+        }
+        "timestamp" => assign_or_return_status!(timestamp, parse_timestamp_field(b, idx, frames)),
+        "completed_at" => {
+            assign_or_return_status!(completed_at, parse_timestamp_field(b, idx, frames))
+        }
         "usage" => {
             skip_json_ws(b, idx);
             if *idx < b.len() && b[*idx] == b'{' {
@@ -1215,68 +1266,52 @@ fn parse_antigravity_line(
                     ..AgyUsageFields::default()
                 };
                 walk_json_object(b, idx, |ukey, ub, uidx| match ukey {
-                    "input_tokens" => match parse_optional_num_field(ub, uidx) {
-                        Some(v) => {
-                            nested.input_tokens = v;
-                            true
-                        }
-                        None => false,
-                    },
-                    "cache_read_tokens" => match parse_optional_num_field(ub, uidx) {
-                        Some(v) => {
-                            nested.cache_read_tokens = v;
-                            true
-                        }
-                        None => false,
-                    },
-                    "cache_read_input_tokens" => match parse_optional_num_field(ub, uidx) {
-                        Some(v) => {
-                            nested.cache_read_input_tokens = v;
-                            true
-                        }
-                        None => false,
-                    },
-                    "cache_write_tokens" => match parse_optional_num_field(ub, uidx) {
-                        Some(v) => {
-                            nested.cache_write_tokens = v;
-                            true
-                        }
-                        None => false,
-                    },
-                    "cache_creation_input_tokens" => match parse_optional_num_field(ub, uidx) {
-                        Some(v) => {
-                            nested.cache_creation_input_tokens = v;
-                            true
-                        }
-                        None => false,
-                    },
-                    "output_tokens" => match parse_optional_num_field(ub, uidx) {
-                        Some(v) => {
-                            nested.output_tokens = v;
-                            true
-                        }
-                        None => false,
-                    },
-                    "thinking_tokens" => match parse_optional_num_field(ub, uidx) {
-                        Some(v) => {
-                            nested.thinking_tokens = v;
-                            true
-                        }
-                        None => false,
-                    },
-                    _ => skip_json_value(ub, uidx, 2),
+                    "input_tokens" => assign_or_return_status!(
+                        nested.input_tokens,
+                        parse_optional_num_field(ub, uidx, frames)
+                    ),
+                    "cache_read_tokens" => assign_or_return_status!(
+                        nested.cache_read_tokens,
+                        parse_optional_num_field(ub, uidx, frames)
+                    ),
+                    "cache_read_input_tokens" => assign_or_return_status!(
+                        nested.cache_read_input_tokens,
+                        parse_optional_num_field(ub, uidx, frames)
+                    ),
+                    "cache_write_tokens" => assign_or_return_status!(
+                        nested.cache_write_tokens,
+                        parse_optional_num_field(ub, uidx, frames)
+                    ),
+                    "cache_creation_input_tokens" => assign_or_return_status!(
+                        nested.cache_creation_input_tokens,
+                        parse_optional_num_field(ub, uidx, frames)
+                    ),
+                    "output_tokens" => assign_or_return_status!(
+                        nested.output_tokens,
+                        parse_optional_num_field(ub, uidx, frames)
+                    ),
+                    "thinking_tokens" => assign_or_return_status!(
+                        nested.thinking_tokens,
+                        parse_optional_num_field(ub, uidx, frames)
+                    ),
+                    _ => skip_json_value_iter(ub, uidx, frames),
                 })
             } else {
                 nested = AgyUsageFields::default();
-                skip_json_value(b, idx, 1)
+                skip_json_value_iter(b, idx, frames)
             }
         }
-        _ => skip_json_value(b, idx, 1),
+        _ => skip_json_value_iter(b, idx, frames),
     });
 
+    match status {
+        ScanStatus::NeedsFallback => return LineOutcome::Fallback,
+        ScanStatus::InvalidJson => return LineOutcome::Ignore,
+        ScanStatus::Ok => {}
+    }
     skip_json_ws(line, &mut i);
-    if !ok || i != line.len() {
-        return None;
+    if i != line.len() {
+        return LineOutcome::Ignore;
     }
 
     let is_planner_response = rec_type
@@ -1293,7 +1328,7 @@ fn parse_antigravity_line(
                 || nested.cache_read_input_tokens.is_some()));
 
     if !is_planner_response && !has_explicit_token_fields {
-        return None;
+        return LineOutcome::Ignore;
     }
 
     let uncached = to_positive_int(top.input_tokens.or(if nested.present {
@@ -1329,7 +1364,7 @@ fn parse_antigravity_line(
     let total_input = uncached + cache_write + cache_read;
 
     if total_input <= 0.0 && total_output <= 0.0 {
-        return None;
+        return LineOutcome::Ignore;
     }
 
     let mut flags = 0u32;
@@ -1345,13 +1380,13 @@ fn parse_antigravity_line(
         }
         _ => 0.0,
     };
-    let visible_output = if (flags & FLAG_HAS_THINKING_TOKENS) != 0 && total_output >= thinking_tokens
-    {
-        flags |= FLAG_HAS_VISIBLE_OUTPUT_TOKENS;
-        total_output - thinking_tokens
-    } else {
-        0.0
-    };
+    let visible_output =
+        if (flags & FLAG_HAS_THINKING_TOKENS) != 0 && total_output >= thinking_tokens {
+            flags |= FLAG_HAS_VISIBLE_OUTPUT_TOKENS;
+            total_output - thinking_tokens
+        } else {
+            0.0
+        };
 
     let (ts_flag, ts_ms, raw_ts_off, raw_ts_len) = encode_timestamp(&created_at, pool)
         .or_else(|| encode_timestamp(&timestamp, pool))
@@ -1372,7 +1407,7 @@ fn parse_antigravity_line(
         None => (0, 0),
     };
 
-    Some(RawRecord {
+    LineOutcome::Record(RawRecord {
         kind: RECORD_KIND_STEP,
         flags,
         line_start,
@@ -1416,7 +1451,8 @@ fn parse_claude_line(
     line_start: u32,
     line_end: u32,
     pool: &mut Vec<u8>,
-) -> Option<RawRecord> {
+    frames: &mut Vec<u8>,
+) -> LineOutcome {
     let mut top_timestamp = RawTimestamp::None;
     let mut requested_model: Option<String> = None;
 
@@ -1434,21 +1470,14 @@ fn parse_claude_line(
     let mut thinking_tokens_opt: Option<f64> = None;
 
     let mut i = 0usize;
-    let ok = walk_json_object(line, &mut i, |key, b, idx| match key {
-        "timestamp" => match parse_timestamp_field(b, idx) {
-            Some(v) => {
-                top_timestamp = v;
-                true
-            }
-            None => false,
-        },
-        "requestedModel" => match parse_optional_str_field(b, idx) {
-            Some(v) => {
-                requested_model = v;
-                true
-            }
-            None => false,
-        },
+    let status = walk_json_object(line, &mut i, |key, b, idx| match key {
+        "timestamp" => {
+            assign_or_return_status!(top_timestamp, parse_timestamp_field(b, idx, frames))
+        }
+        "requestedModel" => assign_or_return_status!(
+            requested_model,
+            parse_optional_str_field(b, idx, frames)
+        ),
         "message" => {
             skip_json_ws(b, idx);
             if *idx < b.len() && b[*idx] == b'{' {
@@ -1458,27 +1487,17 @@ fn parse_claude_line(
                 msg_timestamp = RawTimestamp::None;
                 usage_present = false;
                 walk_json_object(b, idx, |mkey, mb, midx| match mkey {
-                    "id" => match parse_optional_str_field(mb, midx) {
-                        Some(v) => {
-                            msg_id = v;
-                            true
-                        }
-                        None => false,
-                    },
-                    "model" => match parse_optional_str_field(mb, midx) {
-                        Some(v) => {
-                            msg_model = v;
-                            true
-                        }
-                        None => false,
-                    },
-                    "timestamp" => match parse_timestamp_field(mb, midx) {
-                        Some(v) => {
-                            msg_timestamp = v;
-                            true
-                        }
-                        None => false,
-                    },
+                    "id" => {
+                        assign_or_return_status!(msg_id, parse_optional_str_field(mb, midx, frames))
+                    }
+                    "model" => assign_or_return_status!(
+                        msg_model,
+                        parse_optional_str_field(mb, midx, frames)
+                    ),
+                    "timestamp" => assign_or_return_status!(
+                        msg_timestamp,
+                        parse_timestamp_field(mb, midx, frames)
+                    ),
                     "usage" => {
                         skip_json_ws(mb, midx);
                         if *midx < mb.len() && mb[*midx] == b'{' {
@@ -1490,82 +1509,66 @@ fn parse_claude_line(
                             details_present = false;
                             thinking_tokens_opt = None;
                             walk_json_object(mb, midx, |ukey, ub, uidx| match ukey {
-                                "input_tokens" => match parse_optional_num_field(ub, uidx) {
-                                    Some(v) => {
-                                        input_tokens = v;
-                                        true
-                                    }
-                                    None => false,
-                                },
-                                "cache_creation_input_tokens" => {
-                                    match parse_optional_num_field(ub, uidx) {
-                                        Some(v) => {
-                                            cache_creation_tokens = v;
-                                            true
-                                        }
-                                        None => false,
-                                    }
-                                }
-                                "cache_read_input_tokens" => {
-                                    match parse_optional_num_field(ub, uidx) {
-                                        Some(v) => {
-                                            cache_read_tokens = v;
-                                            true
-                                        }
-                                        None => false,
-                                    }
-                                }
-                                "output_tokens" => match parse_optional_num_field(ub, uidx) {
-                                    Some(v) => {
-                                        output_tokens = v;
-                                        true
-                                    }
-                                    None => false,
-                                },
+                                "input_tokens" => assign_or_return_status!(
+                                    input_tokens,
+                                    parse_optional_num_field(ub, uidx, frames)
+                                ),
+                                "cache_creation_input_tokens" => assign_or_return_status!(
+                                    cache_creation_tokens,
+                                    parse_optional_num_field(ub, uidx, frames)
+                                ),
+                                "cache_read_input_tokens" => assign_or_return_status!(
+                                    cache_read_tokens,
+                                    parse_optional_num_field(ub, uidx, frames)
+                                ),
+                                "output_tokens" => assign_or_return_status!(
+                                    output_tokens,
+                                    parse_optional_num_field(ub, uidx, frames)
+                                ),
                                 "output_tokens_details" => {
                                     skip_json_ws(ub, uidx);
                                     if *uidx < ub.len() && ub[*uidx] == b'{' {
                                         details_present = true;
                                         thinking_tokens_opt = None;
                                         walk_json_object(ub, uidx, |dkey, db, didx| match dkey {
-                                            "thinking_tokens" => {
-                                                match parse_optional_num_field(db, didx) {
-                                                    Some(v) => {
-                                                        thinking_tokens_opt = v;
-                                                        true
-                                                    }
-                                                    None => false,
-                                                }
-                                            }
-                                            _ => skip_json_value(db, didx, 4),
+                                            "thinking_tokens" => assign_or_return_status!(
+                                                thinking_tokens_opt,
+                                                parse_optional_num_field(db, didx, frames)
+                                            ),
+                                            _ => skip_json_value_iter(db, didx, frames),
                                         })
                                     } else {
                                         details_present = false;
                                         thinking_tokens_opt = None;
-                                        skip_json_value(ub, uidx, 3)
+                                        skip_json_value_iter(ub, uidx, frames)
                                     }
                                 }
-                                _ => skip_json_value(ub, uidx, 3),
+                                _ => skip_json_value_iter(ub, uidx, frames),
                             })
                         } else {
                             usage_present = false;
-                            skip_json_value(mb, midx, 2)
+                            skip_json_value_iter(mb, midx, frames)
                         }
                     }
-                    _ => skip_json_value(mb, midx, 2),
+                    _ => skip_json_value_iter(mb, midx, frames),
                 })
             } else {
                 msg_present = false;
                 usage_present = false;
-                skip_json_value(b, idx, 1)
+                skip_json_value_iter(b, idx, frames)
             }
         }
-        _ => skip_json_value(b, idx, 1),
+        _ => skip_json_value_iter(b, idx, frames),
     });
 
+    match status {
+        ScanStatus::NeedsFallback => return LineOutcome::Fallback,
+        ScanStatus::InvalidJson => return LineOutcome::Ignore,
+        ScanStatus::Ok => {}
+    }
     skip_json_ws(line, &mut i);
-    if !ok || i != line.len() || !msg_present || !usage_present {
-        return None;
+    if i != line.len() || !msg_present || !usage_present {
+        return LineOutcome::Ignore;
     }
 
     let uncached = to_positive_int(input_tokens);
@@ -1581,7 +1584,7 @@ fn parse_claude_line(
     let total_input = uncached + cache_write + cache_read;
 
     if total_input <= 0.0 && total_output <= 0.0 {
-        return None;
+        return LineOutcome::Ignore;
     }
 
     let mut flags = FLAG_HAS_THINKING_TOKENS | FLAG_HAS_VISIBLE_OUTPUT_TOKENS;
@@ -1617,7 +1620,7 @@ fn parse_claude_line(
             None => (0, 0),
         };
 
-    Some(RawRecord {
+    LineOutcome::Record(RawRecord {
         kind: RECORD_KIND_STEP,
         flags,
         line_start,
@@ -1651,7 +1654,8 @@ fn parse_codex_line(
     last_total_tokens: &mut f64,
     latest_model: &mut Option<String>,
     pool: &mut Vec<u8>,
-) -> Option<RawRecord> {
+    frames: &mut Vec<u8>,
+) -> LineOutcome {
     let mut top_type: Option<String> = None;
     let mut top_timestamp = RawTimestamp::None;
 
@@ -1674,21 +1678,11 @@ fn parse_codex_line(
     let mut reasoning_opt: Option<f64> = None;
 
     let mut i = 0usize;
-    let ok = walk_json_object(line, &mut i, |key, b, idx| match key {
-        "type" => match parse_optional_str_field(b, idx) {
-            Some(v) => {
-                top_type = v;
-                true
-            }
-            None => false,
-        },
-        "timestamp" => match parse_timestamp_field(b, idx) {
-            Some(v) => {
-                top_timestamp = v;
-                true
-            }
-            None => false,
-        },
+    let status = walk_json_object(line, &mut i, |key, b, idx| match key {
+        "type" => assign_or_return_status!(top_type, parse_optional_str_field(b, idx, frames)),
+        "timestamp" => {
+            assign_or_return_status!(top_timestamp, parse_timestamp_field(b, idx, frames))
+        }
         "payload" => {
             skip_json_ws(b, idx);
             if *idx < b.len() && b[*idx] == b'{' {
@@ -1699,27 +1693,18 @@ fn parse_codex_line(
                 info_present = false;
                 last_usage_present = false;
                 walk_json_object(b, idx, |pkey, pb, pidx| match pkey {
-                    "type" => match parse_optional_str_field(pb, pidx) {
-                        Some(v) => {
-                            payload_type = v;
-                            true
-                        }
-                        None => false,
-                    },
-                    "id" => match parse_optional_str_field(pb, pidx) {
-                        Some(v) => {
-                            payload_id = v;
-                            true
-                        }
-                        None => false,
-                    },
-                    "model" => match parse_optional_str_field(pb, pidx) {
-                        Some(v) => {
-                            payload_model = v;
-                            true
-                        }
-                        None => false,
-                    },
+                    "type" => assign_or_return_status!(
+                        payload_type,
+                        parse_optional_str_field(pb, pidx, frames)
+                    ),
+                    "id" => assign_or_return_status!(
+                        payload_id,
+                        parse_optional_str_field(pb, pidx, frames)
+                    ),
+                    "model" => assign_or_return_status!(
+                        payload_model,
+                        parse_optional_str_field(pb, pidx, frames)
+                    ),
                     "info" => {
                         skip_json_ws(pb, pidx);
                         if *pidx < pb.len() && pb[*pidx] == b'{' {
@@ -1729,34 +1714,26 @@ fn parse_codex_line(
                             cumulative_total_opt = None;
                             last_usage_present = false;
                             walk_json_object(pb, pidx, |ikey, ib, iidx| match ikey {
-                                "model" => match parse_optional_str_field(ib, iidx) {
-                                    Some(v) => {
-                                        info_model = v;
-                                        true
-                                    }
-                                    None => false,
-                                },
+                                "model" => assign_or_return_status!(
+                                    info_model,
+                                    parse_optional_str_field(ib, iidx, frames)
+                                ),
                                 "total_token_usage" => {
                                     skip_json_ws(ib, iidx);
                                     if *iidx < ib.len() && ib[*iidx] == b'{' {
                                         total_usage_present = true;
                                         cumulative_total_opt = None;
                                         walk_json_object(ib, iidx, |tkey, tb, tidx| match tkey {
-                                            "total_tokens" => {
-                                                match parse_optional_num_field(tb, tidx) {
-                                                    Some(v) => {
-                                                        cumulative_total_opt = v;
-                                                        true
-                                                    }
-                                                    None => false,
-                                                }
-                                            }
-                                            _ => skip_json_value(tb, tidx, 4),
+                                            "total_tokens" => assign_or_return_status!(
+                                                cumulative_total_opt,
+                                                parse_optional_num_field(tb, tidx, frames)
+                                            ),
+                                            _ => skip_json_value_iter(tb, tidx, frames),
                                         })
                                     } else {
                                         total_usage_present = false;
                                         cumulative_total_opt = None;
-                                        skip_json_value(ib, iidx, 3)
+                                        skip_json_value_iter(ib, iidx, frames)
                                     }
                                 }
                                 "last_token_usage" => {
@@ -1769,79 +1746,59 @@ fn parse_codex_line(
                                         output_opt = None;
                                         reasoning_opt = None;
                                         walk_json_object(ib, iidx, |lkey, lb, lidx| match lkey {
-                                            "input_tokens" => {
-                                                match parse_optional_num_field(lb, lidx) {
-                                                    Some(v) => {
-                                                        raw_input_opt = v;
-                                                        true
-                                                    }
-                                                    None => false,
-                                                }
-                                            }
-                                            "cached_input_tokens" => {
-                                                match parse_optional_num_field(lb, lidx) {
-                                                    Some(v) => {
-                                                        cached_input_opt = v;
-                                                        true
-                                                    }
-                                                    None => false,
-                                                }
-                                            }
-                                            "cache_write_input_tokens" => {
-                                                match parse_optional_num_field(lb, lidx) {
-                                                    Some(v) => {
-                                                        cache_write_opt = v;
-                                                        true
-                                                    }
-                                                    None => false,
-                                                }
-                                            }
-                                            "output_tokens" => {
-                                                match parse_optional_num_field(lb, lidx) {
-                                                    Some(v) => {
-                                                        output_opt = v;
-                                                        true
-                                                    }
-                                                    None => false,
-                                                }
-                                            }
-                                            "reasoning_output_tokens" => {
-                                                match parse_optional_num_field(lb, lidx) {
-                                                    Some(v) => {
-                                                        reasoning_opt = v;
-                                                        true
-                                                    }
-                                                    None => false,
-                                                }
-                                            }
-                                            _ => skip_json_value(lb, lidx, 4),
+                                            "input_tokens" => assign_or_return_status!(
+                                                raw_input_opt,
+                                                parse_optional_num_field(lb, lidx, frames)
+                                            ),
+                                            "cached_input_tokens" => assign_or_return_status!(
+                                                cached_input_opt,
+                                                parse_optional_num_field(lb, lidx, frames)
+                                            ),
+                                            "cache_write_input_tokens" => assign_or_return_status!(
+                                                cache_write_opt,
+                                                parse_optional_num_field(lb, lidx, frames)
+                                            ),
+                                            "output_tokens" => assign_or_return_status!(
+                                                output_opt,
+                                                parse_optional_num_field(lb, lidx, frames)
+                                            ),
+                                            "reasoning_output_tokens" => assign_or_return_status!(
+                                                reasoning_opt,
+                                                parse_optional_num_field(lb, lidx, frames)
+                                            ),
+                                            _ => skip_json_value_iter(lb, lidx, frames),
                                         })
                                     } else {
                                         last_usage_present = false;
-                                        skip_json_value(ib, iidx, 3)
+                                        skip_json_value_iter(ib, iidx, frames)
                                     }
                                 }
-                                _ => skip_json_value(ib, iidx, 3),
+                                _ => skip_json_value_iter(ib, iidx, frames),
                             })
                         } else {
                             info_present = false;
                             last_usage_present = false;
-                            skip_json_value(pb, pidx, 2)
+                            skip_json_value_iter(pb, pidx, frames)
                         }
                     }
-                    _ => skip_json_value(pb, pidx, 2),
+                    _ => skip_json_value_iter(pb, pidx, frames),
                 })
             } else {
                 payload_present = false;
-                skip_json_value(b, idx, 1)
+                skip_json_value_iter(b, idx, frames)
             }
         }
-        _ => skip_json_value(b, idx, 1),
+        _ => skip_json_value_iter(b, idx, frames),
     });
 
+    match status {
+        ScanStatus::NeedsFallback => return LineOutcome::Fallback,
+        ScanStatus::InvalidJson => return LineOutcome::Ignore,
+        ScanStatus::Ok => {}
+    }
     skip_json_ws(line, &mut i);
-    if !ok || i != line.len() || !payload_present {
-        return None;
+    if i != line.len() || !payload_present {
+        return LineOutcome::Ignore;
     }
 
     if top_type.as_deref() == Some("session_meta") {
@@ -1861,7 +1818,7 @@ fn parse_codex_line(
             Some(m) => push_pool_str(pool, m),
             None => (0, 0),
         };
-        return Some(RawRecord {
+        return LineOutcome::Record(RawRecord {
             kind: RECORD_KIND_SESSION_META,
             line_start,
             line_end,
@@ -1878,7 +1835,7 @@ fn parse_codex_line(
         || !info_present
         || !last_usage_present
     {
-        return None;
+        return LineOutcome::Ignore;
     }
 
     let mut flags = FLAG_HAS_THINKING_TOKENS | FLAG_HAS_VISIBLE_OUTPUT_TOKENS;
@@ -1887,7 +1844,7 @@ fn parse_codex_line(
         if let Some(tot) = cumulative_total_opt {
             if tot.is_finite() {
                 if tot <= *last_total_tokens {
-                    return None;
+                    return LineOutcome::Ignore;
                 }
                 *last_total_tokens = tot;
                 flags |= FLAG_HAS_CUMULATIVE_TOTAL_TOKENS;
@@ -1906,7 +1863,7 @@ fn parse_codex_line(
     let total_input = uncached + cache_write + cache_read;
 
     if total_input <= 0.0 && total_output <= 0.0 {
-        return None;
+        return LineOutcome::Ignore;
     }
 
     let step_model_owned = info_model
@@ -1935,7 +1892,7 @@ fn parse_codex_line(
         encode_timestamp(&top_timestamp, pool).unwrap_or((0, 0.0, 0, 0));
     flags |= ts_flag;
 
-    Some(RawRecord {
+    LineOutcome::Record(RawRecord {
         kind: RECORD_KIND_STEP,
         flags,
         line_start,
@@ -2098,7 +2055,7 @@ pub fn parse_iso8601_utc_ms(s: &str) -> Option<f64> {
 }
 
 // ============================================================================
-// Zero-Alloc Ping-Pong Sensitive Text Redactor Implementation
+// Zero-Alloc Ping-Pong Escape-Aware Sensitive Text Redactor
 // ============================================================================
 
 const MASK_SLASH: u32 = 1 << 0;
@@ -2145,14 +2102,99 @@ fn is_home_boundary_char(c: u8) -> bool {
     )
 }
 
-/// Normalizes control characters & whitespace into `dst` and returns character feature bitmask.
+/// Scans an escape-aware quoted value starting at `start`:
+/// - Direct `"..."` or `'...'`: skips `\\.` escape pairs (`\"`, `\'`, `\\`, etc.) up to unescaped closing quote (or `ib.len()` if unclosed).
+/// - JSON-escaped `\"...\"` or `\'...\'` (e.g. inside `{"cmd": "cli --password \"secret\\\"tail\" --ok"}`):
+///   handles JSON-escaped inner quotes (`\\\"`, `bs_count % 4 == 3`) vs closing escaped quote (`\"` or `\\\\\"`, `bs_count % 4 == 1`).
+#[inline]
+fn scan_quoted_secret_end(ib: &[u8], start: usize) -> Option<usize> {
+    if start >= ib.len() {
+        return None;
+    }
+    let first = ib[start];
+    if first == b'"' || first == b'\'' {
+        let mut p = start + 1;
+        while p < ib.len() {
+            let c = ib[p];
+            if c == b'\\' {
+                p = (p + 2).min(ib.len());
+            } else if c == first {
+                return Some(p + 1);
+            } else {
+                p += 1;
+            }
+        }
+        return Some(ib.len());
+    }
+
+    if first == b'\\' && start + 1 < ib.len() && (ib[start + 1] == b'"' || ib[start + 1] == b'\'')
+    {
+        let q = ib[start + 1];
+        let mut p = start + 2;
+        while p < ib.len() {
+            if ib[p] == b'\\' {
+                let mut bs = 0usize;
+                while p + bs < ib.len() && ib[p + bs] == b'\\' {
+                    bs += 1;
+                }
+                if p + bs < ib.len() && ib[p + bs] == q {
+                    if bs % 4 == 1 {
+                        // Closing JSON-escaped quote `\"` (after `bs - 1` escaped backslashes)
+                        return Some(p + bs + 1);
+                    }
+                    // Inner JSON-escaped quote `\\\"` -> keep scanning
+                    p += bs + 1;
+                    continue;
+                }
+                p += bs;
+                continue;
+            }
+            if ib[p] == q {
+                // Outer JSON string closed before inner escaped quote
+                return Some(p);
+            }
+            p += 1;
+        }
+        return Some(ib.len());
+    }
+
+    None
+}
+
+/// Scans a balanced JSON `{...}` or `[...]` value starting at `start` (respecting escaped quotes inside strings).
+fn scan_balanced_json_container_end(ib: &[u8], start: usize) -> Option<usize> {
+    if start >= ib.len() || !matches!(ib[start], b'{' | b'[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut p = start;
+    while p < ib.len() {
+        let c = ib[p];
+        if c == b'"' || c == b'\'' {
+            p = scan_quoted_secret_end(ib, p).unwrap_or(ib.len());
+            continue;
+        }
+        match c {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(p + 1);
+                }
+            }
+            _ => {}
+        }
+        p += 1;
+    }
+    Some(ib.len())
+}
+
 fn normalize_ws_and_scan_features(raw: &str, dst: &mut String) -> u32 {
     dst.clear();
     let rb = raw.as_bytes();
     let mut mask = 0u32;
     let mut pending_space = false;
 
-    // Fast pure-ASCII path (no multi-byte UTF-8 overhead when all bytes < 0x80)
     if rb.iter().all(|&b| b < 0x80) {
         for &b in rb {
             if b <= 0x20 || b == 0x7f {
@@ -2194,8 +2236,6 @@ fn normalize_ws_and_scan_features(raw: &str, dst: &mut String) -> u32 {
     mask
 }
 
-/// Helper: runs a replacement pass from `src` into `dst`. Returns `true` if `dst` received a modified string
-/// (so caller swaps `src` and `dst`), or `false` if zero matches occurred (`src` stays active untouched!).
 fn pass_home_with_boundary(src: &str, prefix: &str, dst: &mut String) -> bool {
     if prefix.is_empty() || src.len() < prefix.len() {
         return false;
@@ -2430,10 +2470,8 @@ fn pass_authorization_header(src: &str, dst: &mut String) -> bool {
                 }
                 let val_start = p;
                 if val_start < ib.len() {
-                    let val_end = if ib[val_start] == b'"' {
-                        find_byte_fast(&ib[val_start + 1..], b'"').map(|off| val_start + 2 + off)
-                    } else if ib[val_start] == b'\'' {
-                        find_byte_fast(&ib[val_start + 1..], b'\'').map(|off| val_start + 2 + off)
+                    let val_end = if let Some(q_end) = scan_quoted_secret_end(ib, val_start) {
+                        Some(q_end)
                     } else {
                         let scheme_off = match_auth_scheme_prefix(&ib[val_start..]);
                         let after_scheme = val_start + scheme_off;
@@ -2539,7 +2577,6 @@ fn ends_with_secret_keyword(key_bytes: &[u8], include_auth: bool) -> bool {
     if key_bytes.len() < 3 {
         return false;
     }
-    // Fast dispatch on last ASCII byte (lowercased)!
     match key_bytes[key_bytes.len() - 1].to_ascii_lowercase() {
         b'd' => {
             (key_bytes.len() >= 8
@@ -2568,7 +2605,6 @@ fn ends_with_secret_keyword(key_bytes: &[u8], include_auth: bool) -> bool {
                         || key_bytes[key_bytes.len() - 10..].eq_ignore_ascii_case(b"access_key")))
         }
         b't' => {
-            // Note: clientsecret / client-secret / client_secret all end with "secret"!
             key_bytes.len() >= 6
                 && key_bytes[key_bytes.len() - 6..].eq_ignore_ascii_case(b"secret")
         }
@@ -2620,10 +2656,10 @@ fn pass_json_secret_keys(src: &str, dst: &mut String) -> bool {
                 }
                 let val_start = p;
                 if val_start < ib.len() {
-                    let val_end = if ib[val_start] == b'"' {
-                        find_byte_fast(&ib[val_start + 1..], b'"').map(|off| val_start + 2 + off)
-                    } else if ib[val_start] == b'\'' {
-                        find_byte_fast(&ib[val_start + 1..], b'\'').map(|off| val_start + 2 + off)
+                    let val_end = if let Some(q_end) = scan_quoted_secret_end(ib, val_start) {
+                        Some(q_end)
+                    } else if let Some(c_end) = scan_balanced_json_container_end(ib, val_start) {
+                        Some(c_end)
                     } else {
                         let mut e = val_start;
                         while e < ib.len() && !matches!(ib[e], b' ' | b',' | b'}' | b']') {
@@ -2662,29 +2698,25 @@ fn match_cli_flag_value(ib: &[u8], val_start: usize, allow_double_dash: bool) ->
     if val_start >= ib.len() {
         return None;
     }
-    if ib[val_start] == b'"' {
-        find_byte_fast(&ib[val_start + 1..], b'"').map(|off| val_start + 2 + off)
-    } else if ib[val_start] == b'\'' {
-        find_byte_fast(&ib[val_start + 1..], b'\'').map(|off| val_start + 2 + off)
+    if let Some(q_end) = scan_quoted_secret_end(ib, val_start) {
+        return Some(q_end);
+    }
+    if !allow_double_dash && val_start + 2 <= ib.len() && &ib[val_start..val_start + 2] == b"--" {
+        return None;
+    }
+    let mut e = val_start;
+    while e < ib.len()
+        && !matches!(
+            ib[e],
+            b' ' | b'"' | b'\'' | b';' | b',' | b'&' | b')'
+        )
+    {
+        e += 1;
+    }
+    if e > val_start {
+        Some(e)
     } else {
-        if !allow_double_dash && val_start + 2 <= ib.len() && &ib[val_start..val_start + 2] == b"--"
-        {
-            return None;
-        }
-        let mut e = val_start;
-        while e < ib.len()
-            && !matches!(
-                ib[e],
-                b' ' | b'"' | b'\'' | b';' | b',' | b'&' | b')'
-            )
-        {
-            e += 1;
-        }
-        if e > val_start {
-            Some(e)
-        } else {
-            None
-        }
+        None
     }
 }
 
@@ -2702,7 +2734,7 @@ fn pass_cli_secret_flags(src: &str, dst: &mut String) -> bool {
         };
         let flag_start = i + rel_dash;
         let valid_pre =
-            flag_start == 0 || matches!(ib[flag_start - 1], b' ' | b'(' | b';');
+            flag_start == 0 || matches!(ib[flag_start - 1], b' ' | b'(' | b';' | b'"' | b'\'');
 
         if valid_pre {
             let dashes = if flag_start + 1 < ib.len() && ib[flag_start + 1] == b'-' {
@@ -2788,10 +2820,8 @@ fn pass_unquoted_secret_assignments(src: &str, dst: &mut String) -> bool {
                     }
                     let sep_end = p;
                     if sep_end < ib.len() {
-                        let val_end = if ib[sep_end] == b'"' {
-                            find_byte_fast(&ib[sep_end + 1..], b'"').map(|off| sep_end + 2 + off)
-                        } else if ib[sep_end] == b'\'' {
-                            find_byte_fast(&ib[sep_end + 1..], b'\'').map(|off| sep_end + 2 + off)
+                        let val_end = if let Some(q_end) = scan_quoted_secret_end(ib, sep_end) {
+                            Some(q_end)
                         } else {
                             let mut e = sep_end;
                             while e < ib.len()
@@ -2822,7 +2852,6 @@ fn pass_unquoted_secret_assignments(src: &str, dst: &mut String) -> bool {
                     }
                 }
             }
-            // Jump past non-matching identifier token in O(1)!
             i = k;
         } else {
             i += 1;
@@ -2995,7 +3024,6 @@ fn pass_known_secret_tokens(src: &str, dst: &mut String) -> bool {
                 }
             }
         }
-        // Skip rest of word bytes so we only check word starts!
         if is_js_word_byte(c) {
             i += 1;
             while i < ib.len() && is_js_word_byte(ib[i]) {
@@ -3039,7 +3067,6 @@ fn pass_emails(src: &str, dst: &mut String) -> bool {
             search_from = at_pos + 1;
             continue;
         }
-        // Walk backwards from `@` over valid email local bytes, then find leftmost `\b`
         let mut min_local = at_pos;
         while min_local > last_emit && is_email_local_byte(ib[min_local - 1]) {
             min_local -= 1;
@@ -3102,7 +3129,6 @@ fn write_truncated_utf16(s: &str, max_chars: usize, out: &mut Vec<u8>) {
         out.extend_from_slice(sb);
         return;
     }
-    // Fast ASCII check: 1 byte == 1 UTF-16 code unit
     if sb.iter().all(|&b| b < 0x80) {
         if sb.len() <= max_chars {
             out.extend_from_slice(sb);

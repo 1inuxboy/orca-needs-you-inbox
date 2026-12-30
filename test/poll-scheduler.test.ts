@@ -5,7 +5,8 @@ import {
   computeBotItemsDigest,
   computeSnapshotContentDigest,
   createPollScheduler,
-  fnv1a64Hex
+  fnv1a64Hex,
+  type PollExecutionContext
 } from '../src/poll-scheduler.ts'
 import {
   COMMAND_REFRESH_INBOX,
@@ -332,6 +333,136 @@ describe('poll-scheduler unit & 70-bot fleet benchmarks', () => {
     assert.equal(execCount, 3, 'at most 1 trailing refresh may execute after in-flight completes')
     assert.deepEqual(observedForceFullFlags, [false, true])
     assert.equal(scheduler.getMetrics().peakConcurrentRuns, 1)
+  })
+
+  test('Singleflight trailing settlement across updateEnvironment, cancelInFlight, error rejection, and rapid epoch superseding (Codex P1 regression)', async () => {
+    // 1. Exact Codex blind-review reproduction:
+    // Queue `tail` on ('a', 1), then call `ctx.updateEnvironment('b', 2)` before `first` settles.
+    // `tail` MUST settle deterministically (never hang!) when `first` completes.
+    {
+      const s = createPollScheduler<number>({ digestSnapshot: String })
+      const o = { targetEnvironment: 'a', epoch: 1 }
+      let ctx!: PollExecutionContext
+      const first = s.runPoll(o, async (x) => {
+        ctx = x
+        return 1
+      })
+      const tail = s.runPoll({ ...o, stateMutated: true, forceFull: true }, async () => 2)
+      ctx.updateEnvironment('b', 2)
+      assert.equal(await first, 1)
+      assert.equal(s.isInFlight(), false)
+      const tailOutcome = await Promise.race([
+        tail,
+        new Promise<'hung'>((resolve) => setTimeout(() => resolve('hung'), 50))
+      ])
+      assert.equal(
+        tailOutcome,
+        1,
+        'superseded trailing waiter must resolve deterministically with self-switched run instead of hanging'
+      )
+    }
+
+    // 2. Chained trailing across self-switch:
+    // `tailA` queued on ('a', 1) -> `ctx.updateEnvironment('b', 2)` -> `tailB` queued on ('b', 2)
+    // while `first` is still running -> `tailA` settles with `first` (10), `tailB` executes trailing on ('b', 2) (20)!
+    {
+      const s = createPollScheduler<number>({ digestSnapshot: String })
+      let ctx!: PollExecutionContext
+      let releaseFirst!: () => void
+      const first = s.runPoll({ targetEnvironment: 'a', epoch: 1 }, async (x) => {
+        ctx = x
+        await new Promise<void>((r) => {
+          releaseFirst = r
+        })
+        return 10
+      })
+      const tailA = s.runPoll(
+        { targetEnvironment: 'a', epoch: 1, stateMutated: true, forceFull: true },
+        async () => 999
+      )
+      ctx.updateEnvironment('b', 2)
+      const tailB = s.runPoll(
+        { targetEnvironment: 'b', epoch: 2, stateMutated: true, forceFull: true },
+        async () => 20
+      )
+      releaseFirst()
+      const [rFirst, rTailA, rTailB] = await Promise.all([first, tailA, tailB])
+      assert.equal(rFirst, 10)
+      assert.equal(rTailA, 10, 'tailA from old epoch must settle with self-switched first run')
+      assert.equal(rTailB, 20, 'tailB on new epoch must execute trailing poll on new environment')
+      assert.equal(s.isInFlight(), false)
+    }
+
+    // 3. `cancelInFlight` after `updateEnvironment` settles both `supersededTrailings` AND active `pendingTrailing`
+    {
+      const s = createPollScheduler<string>({ digestSnapshot: (v) => v })
+      let ctx!: PollExecutionContext
+      let releaseFirst!: () => void
+      const first = s.runPoll({ targetEnvironment: 'a', epoch: 1 }, async (x) => {
+        ctx = x
+        await new Promise<void>((r) => {
+          releaseFirst = r
+        })
+        return 'late-first'
+      })
+      const tailA = s.runPoll(
+        { targetEnvironment: 'a', epoch: 1, stateMutated: true, forceFull: true },
+        async () => 'never-a'
+      )
+      ctx.updateEnvironment('b', 2)
+      const tailB = s.runPoll(
+        { targetEnvironment: 'b', epoch: 2, stateMutated: true, forceFull: true },
+        async () => 'never-b'
+      )
+      s.cancelInFlight('cancelled-fallback')
+      assert.equal(s.isInFlight(), false)
+      assert.equal(await tailA, 'cancelled-fallback')
+      assert.equal(await tailB, 'cancelled-fallback')
+      releaseFirst()
+      assert.equal(await first, 'late-first')
+    }
+
+    // 4. Error rejection after `updateEnvironment`: `tail` rejects deterministically instead of hanging
+    {
+      const s = createPollScheduler<number>({ digestSnapshot: String })
+      let ctx!: PollExecutionContext
+      const first = s.runPoll({ targetEnvironment: 'a', epoch: 1 }, async (x) => {
+        ctx = x
+        await Promise.resolve()
+        throw new Error('boom-after-switch')
+      })
+      const tail = s.runPoll(
+        { targetEnvironment: 'a', epoch: 1, stateMutated: true, forceFull: true },
+        async () => 2
+      )
+      ctx.updateEnvironment('b', 2)
+      await assert.rejects(() => first, /boom-after-switch/)
+      await assert.rejects(() => tail, /boom-after-switch/)
+      assert.equal(s.isInFlight(), false)
+    }
+
+    // 5. Direct rapid epoch/environment superseding via `runPoll` WITHOUT calling `cancelInFlight`:
+    // `tail1` queued behind `p1` ('a', 1) must settle cleanly when `p1` finishes even after `p2` ('b', 2) supersedes `inFlight`!
+    {
+      const s = createPollScheduler<string>({ digestSnapshot: (v) => v })
+      let releaseA!: () => void
+      const p1 = s.runPoll({ targetEnvironment: 'a', epoch: 1 }, async () => {
+        await new Promise<void>((r) => {
+          releaseA = r
+        })
+        return 'res-a'
+      })
+      const tail1 = s.runPoll(
+        { targetEnvironment: 'a', epoch: 1, stateMutated: true, forceFull: true },
+        async () => 'tail-a'
+      )
+      const p2 = s.runPoll({ targetEnvironment: 'b', epoch: 2 }, async () => 'res-b')
+      assert.equal(await p2, 'res-b')
+      releaseA()
+      assert.equal(await p1, 'res-a')
+      assert.equal(await tail1, 'res-a', 'superseded epoch trailing waiter must never hang')
+      assert.equal(s.isInFlight(), false)
+    }
   })
 
   test('Tiered adaptive bot scheduling: 70-bot simulation cuts background CLI spawns by >74%, enforces hot-tier 0-skip rules, honors TTL, and deterministic forceFull bypass', () => {

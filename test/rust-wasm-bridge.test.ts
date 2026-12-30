@@ -1,3 +1,4 @@
+import * as os from 'node:os'
 import { assert, describe, test } from 'orca/testing'
 
 import {
@@ -24,8 +25,29 @@ import {
   sanitizeToolArgsForPrompt
 } from '../src/token-diagnostics.ts'
 
+function hasUnpairedUtf16Surrogate(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++
+      } else {
+        return true
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true
+    }
+  }
+  return false
+}
+
+function buildDeeplyNestedArrayJson(depth: number, leaf: string = '"leaf"'): string {
+  return `${'['.repeat(depth)}${leaf}${']'.repeat(depth)}`
+}
+
 describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
-  test('loads compiled src/needs_you_core.wasm synchronously (< 250 KB) with zero load errors', () => {
+  test('loads compiled src/needs_you_core.wasm synchronously (< 250 KB) and independently of process.cwd()', () => {
     assert.equal(
       isRustWasmLoaded(),
       true,
@@ -38,10 +60,27 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
       byteLen < 250 * 1024,
       `Expected WASM binary < 250 KB, got ${(byteLen / 1024).toFixed(2)} KB`
     )
+
+    // Verify cwd independence: loading a fresh engine from os.tmpdir() still resolves needs_you_core.wasm via import.meta.url
+    const procWithChdir = process as unknown as { cwd(): string; chdir?(dir: string): void }
+    if (typeof procWithChdir.chdir === 'function') {
+      const origCwd = procWithChdir.cwd()
+      try {
+        procWithChdir.chdir(os.tmpdir())
+        const cwdIndependentEngine = createRustWasmEngine()
+        assert.equal(
+          cwdIndependentEngine.isWasmLoaded,
+          true,
+          `Expected WASM load to succeed from os.tmpdir(), got: ${cwdIndependentEngine.loadError}`
+        )
+        assert.equal(cwdIndependentEngine.hashSnapshotFnv1a64('foobar'), '85944171f73967e8')
+      } finally {
+        procWithChdir.chdir(origCwd)
+      }
+    }
   })
 
   test('hashSnapshotFnv1a64 matches canonical 64-bit FNV-1a test vectors and pure-TS fallback', () => {
-    // Official FNV-1a 64-bit test vectors
     assert.equal(hashSnapshotFnv1a64(''), 'cbf29ce484222325')
     assert.equal(hashSnapshotFnv1a64('a'), 'af63dc4c8601ec8c')
     assert.equal(hashSnapshotFnv1a64('foobar'), '85944171f73967e8')
@@ -55,8 +94,6 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
     const jsHex = hashSnapshotFnv1a64JsFallback(unicodePayload)
     assert.equal(wasmHex, jsHex)
     assert.equal(wasmHex.length, 16)
-
-    // Identical digest when passed as raw UTF-8 Uint8Array
     assert.equal(hashSnapshotFnv1a64(Buffer.from(unicodePayload, 'utf8')), wasmHex)
   })
 
@@ -151,8 +188,158 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
     }
   })
 
+  test('regression (P1): redacts backslash-escaped quotes inside JSON/CLI/header secrets and structured nested objects without leaking tails', () => {
+    const home = '/Users/dev'
+
+    // 1. JSON string value containing escaped double quotes
+    const jsonEscapedQuote = '{"password":"secret\\"tail123","safe":"visible_ok"}'
+    const rJsonWasm = redactSensitiveText(jsonEscapedQuote, home, 200)
+    const rJsonJs = redactSensitiveTextJsFallback(jsonEscapedQuote, home, 200)
+    assert.equal(rJsonWasm, '{"password":"[REDACTED]","safe":"visible_ok"}')
+    assert.equal(rJsonJs, rJsonWasm)
+    assert.equal(rJsonWasm.includes('tail123'), false)
+
+    // 2. JSON string value ending with escaped backslash `\\` right before closing quote
+    const jsonTrailingBackslash = '{"api_key":"secret_bs\\\\\\\\","user":"bob"}'
+    const rBsWasm = redactSensitiveText(jsonTrailingBackslash, home, 200)
+    const rBsJs = redactSensitiveTextJsFallback(jsonTrailingBackslash, home, 200)
+    assert.equal(rBsWasm, '{"api_key":"[REDACTED]","user":"bob"}')
+    assert.equal(rBsJs, rBsWasm)
+
+    // 3. CLI flags with escaped double/single quotes
+    const cliEscaped = '--password "secret\\"tail123" --api-key=\'key\\\'tail456\' --flag ok'
+    const rCliWasm = redactSensitiveText(cliEscaped, home, 200)
+    const rCliJs = redactSensitiveTextJsFallback(cliEscaped, home, 200)
+    assert.equal(rCliWasm, '--password [REDACTED] --api-key=[REDACTED] --flag ok')
+    assert.equal(rCliJs, rCliWasm)
+    assert.equal(rCliWasm.includes('tail123'), false)
+    assert.equal(rCliWasm.includes('tail456'), false)
+
+    // 4. Authorization & unquoted key=value with escaped quotes, plus JSON-wrapped shell command
+    const authEscaped = 'Authorization: "Bearer tok\\"tail789" secret="abc\\"xyz999"'
+    assert.equal(
+      redactSensitiveText(authEscaped, home, 200),
+      'Authorization: [REDACTED] secret=[REDACTED]'
+    )
+    assert.equal(
+      redactSensitiveTextJsFallback(authEscaped, home, 200),
+      'Authorization: [REDACTED] secret=[REDACTED]'
+    )
+
+    const cmdObj = { CommandLine: 'deploy --password "inner\\"tail_secret" --env prod' }
+    const rCmdVal = redactSensitiveValue(cmdObj, home, 200)
+    assert.equal(rCmdVal.includes('inner'), false)
+    assert.equal(rCmdVal.includes('tail_secret'), false)
+    assert.ok(rCmdVal.includes('--env prod'))
+
+    // 5. Recursive structured object/array redaction in redactSensitiveValue & balanced JSON container redaction
+    const structuredInput: Record<string, unknown> = {
+      action: 'connect',
+      auth: { user: 'admin', nestedSecretVal: 'do_not_leak_alpha' },
+      items: [
+        { id: 1, clientSecret: ['part_one_leak', 'part_two_leak'] },
+        { id: 2, password: 'secret"with"quotes_beta' }
+      ]
+    }
+    const rStruct = redactSensitiveValue(structuredInput, home, 240)
+    assert.equal(rStruct.includes('do_not_leak_alpha'), false)
+    assert.equal(rStruct.includes('part_one_leak'), false)
+    assert.equal(rStruct.includes('part_two_leak'), false)
+    assert.equal(rStruct.includes('quotes_beta'), false)
+    assert.ok(rStruct.includes('"auth":"[REDACTED]"'))
+    assert.ok(rStruct.includes('"clientSecret":"[REDACTED]"'))
+
+    // Direct JSON string passed to redactSensitiveText with nested object/array under secret key
+    const rawNestedJson = JSON.stringify(structuredInput)
+    const rNestedTextWasm = redactSensitiveText(rawNestedJson, home, 240)
+    const rNestedTextJs = redactSensitiveTextJsFallback(rawNestedJson, home, 240)
+    assert.equal(rNestedTextWasm.includes('do_not_leak_alpha'), false)
+    assert.equal(rNestedTextWasm.includes('part_one_leak'), false)
+    assert.equal(rNestedTextJs, rNestedTextWasm)
+  })
+
+  test('regression (P1): extracts usage from deeply nested JSONL lines (150-level native iterative & 2500-level per-line fallback) with zero silent drops', () => {
+    const deep150 = buildDeeplyNestedArrayJson(150, '{"note":"deep"}')
+    const ultraDeep2500 = buildDeeplyNestedArrayJson(2500, '42')
+
+    // 1. Claude JSONL with 150-level & 2500-level nested fields before and after `usage`
+    const claudeDeepJsonl = [
+      `{"timestamp":"2026-12-22T10:00:01.000Z","extra":${deep150},"message":{"id":"msg_deep_150","nested":${deep150},"model":"claude-sonnet-4-6","usage":{"input_tokens":1200,"cache_read_input_tokens":3000,"output_tokens":200}}}`,
+      `{"timestamp":"2026-12-22T10:00:02.000Z","ultra":${ultraDeep2500},"message":{"id":"msg_deep_2500","model":"claude-sonnet-4-6","usage":{"input_tokens":800,"cache_read_input_tokens":4000,"output_tokens":150}}}`
+    ].join('\n')
+
+    const claudeExpected = parseClaudeJsonlContent(claudeDeepJsonl)
+    const claudeWasmScan = scanJsonlChunk(claudeDeepJsonl, 'claude', { flushTrailingLine: true })
+    assert.equal(claudeWasmScan.engine, 'wasm')
+    assert.equal(claudeWasmScan.records.length, 2, 'neither 150-level nor 2500-level valid JSONL line may be dropped')
+    const claudeFast = parseJsonlTranscriptFast(claudeDeepJsonl, 'claude')
+    assert.deepEqual(claudeFast.steps, claudeExpected.steps)
+
+    // 2. Antigravity JSONL with 150-level nested metadata
+    const agyDeepJsonl = `{"type":"PLANNER_RESPONSE","step_index":7,"tree":${deep150},"created_at":"2026-12-23T02:00:10Z","model":"gemini-3-pro","input_tokens":2500,"output_tokens":410}\n`
+    const agyExpected = parseAntigravityTranscriptJsonl(agyDeepJsonl)
+    const agyFast = parseJsonlTranscriptFast(agyDeepJsonl, 'antigravity')
+    assert.equal(agyFast.steps.length, 1)
+    assert.deepEqual(agyFast.steps, agyExpected.steps)
+
+    // 3. Codex JSONL interleaving normal line -> 2500-level fallback line -> duplicate normal line
+    const codexDeepJsonl = [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'codex-deep-1', model: 'gpt-5-codex' } }),
+      `{"type":"event_msg","timestamp":"2026-12-22T10:01:00.000Z","deep":${deep150},"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":5000},"last_token_usage":{"input_tokens":4500,"cached_input_tokens":1500,"output_tokens":500}}}}`,
+      `{"type":"event_msg","timestamp":"2026-12-22T10:01:05.000Z","ultra":${ultraDeep2500},"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":9000},"last_token_usage":{"input_tokens":3600,"cached_input_tokens":1600,"output_tokens":400}}}}`,
+      // Duplicate of total_tokens=9000 after fallback line must STILL be deduplicated!
+      `{"type":"event_msg","timestamp":"2026-12-22T10:01:06.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":9000},"last_token_usage":{"input_tokens":3600,"cached_input_tokens":1600,"output_tokens":400}}}}`
+    ].join('\n')
+
+    const codexExpected = parseCodexJsonlContent(codexDeepJsonl)
+    const codexScan = scanJsonlChunk(codexDeepJsonl, 'codex', { flushTrailingLine: true })
+    assert.equal(codexScan.nextCodexLastTotalTokens, 9000)
+    const codexFast = accumulateScannedJsonlRecords(codexScan.records, 'codex', codexScan.engine)
+    assert.equal(codexFast.steps.length, 2)
+    assert.deepEqual(codexFast.steps, codexExpected.steps)
+  })
+
+  test('regression (P2): preserves UTF-16 lone-surrogate dedupKey uniqueness and truncates paired/lone surrogates cleanly at <= 120 chars', () => {
+    // 1. Two distinct lone surrogates in JSON `message.id` (\uD800 vs \uD801) must NOT collide onto U+FFFD
+    const claudeLoneSurrogateIds = [
+      '{"timestamp":"2026-12-22T10:00:01.000Z","message":{"id":"msg_\\uD800_alpha","model":"claude-sonnet-4-6","usage":{"input_tokens":100,"output_tokens":20}}}',
+      '{"timestamp":"2026-12-22T10:00:02.000Z","message":{"id":"msg_\\uD801_alpha","model":"claude-sonnet-4-6","usage":{"input_tokens":200,"output_tokens":30}}}'
+    ].join('\n')
+
+    const expectedClaude = parseClaudeJsonlContent(claudeLoneSurrogateIds)
+    const wasmScan = scanJsonlChunk(claudeLoneSurrogateIds, 'claude', { flushTrailingLine: true })
+    assert.equal(wasmScan.records.length, 2)
+    assert.equal(
+      wasmScan.records[0].kind === 'step' ? wasmScan.records[0].dedupKey : null,
+      'id:msg_\ud800_alpha'
+    )
+    assert.equal(
+      wasmScan.records[1].kind === 'step' ? wasmScan.records[1].dedupKey : null,
+      'id:msg_\ud801_alpha'
+    )
+    const fastClaude = parseJsonlTranscriptFast(claudeLoneSurrogateIds, 'claude')
+    assert.equal(fastClaude.steps.length, 2)
+    assert.deepEqual(fastClaude.steps, expectedClaude.steps)
+
+    // 2. Paired astral surrogate (`🚀`, 2 UTF-16 code units) straddling truncation boundary (index 116..118 for maxChars=120)
+    const straddlingEmoji = `${'a'.repeat(116)}🚀${'b'.repeat(30)}`
+    const truncEmojiWasm = redactSensitiveText(straddlingEmoji, '/Users/dev', 120)
+    const truncEmojiJs = redactSensitiveTextJsFallback(straddlingEmoji, '/Users/dev', 120)
+    assert.equal(truncEmojiWasm, `${'a'.repeat(116)}...`)
+    assert.equal(truncEmojiJs, truncEmojiWasm)
+    assert.equal(hasUnpairedUtf16Surrogate(truncEmojiWasm), false)
+    assert.ok(truncEmojiWasm.length <= 120)
+
+    // 3. Unpaired lone high/low surrogates in raw JS input string (including at truncation boundary)
+    const loneSurrogateInput = `prefix_\ud800_mid_\udc00_${'x'.repeat(130)}`
+    const truncLoneWasm = redactSensitiveText(loneSurrogateInput, '/Users/dev', 120)
+    const truncLoneJs = redactSensitiveTextJsFallback(loneSurrogateInput, '/Users/dev', 120)
+    assert.equal(truncLoneWasm, truncLoneJs)
+    assert.equal(hasUnpairedUtf16Surrogate(truncLoneWasm), false)
+    assert.equal(truncLoneWasm.length, 120)
+  })
+
   test('scanJsonlChunk & parseJsonlTranscriptFast match existing Antigravity, Claude Code, and Codex parsers 100%', () => {
-    // 1. Antigravity transcript with step_index dedup, nested usage, thinking_tokens, and non-usage lines
     const agyJsonl = [
       JSON.stringify({ type: 'USER_INPUT', text: 'hello world' }),
       JSON.stringify({
@@ -195,7 +382,6 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
     assert.deepEqual(agyFast.steps, agyExpected.steps)
     assert.equal(agyFast.logModel, agyExpected.logModel)
 
-    // 2. Claude Code JSONL with streaming message.id dedup, huge tool_result line, and malformed trailing line
     const claudeJsonl = [
       JSON.stringify({
         type: 'user',
@@ -237,7 +423,6 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
     assert.deepEqual(claudeFast.steps, claudeExpected.steps)
     assert.equal(claudeFast.logModel, claudeExpected.logModel)
 
-    // 3. Codex JSONL with session_meta, monotonic total_tokens dedup, and cached_input_tokens subtraction
     const codexJsonl = [
       JSON.stringify({ type: 'session_meta', payload: { id: 'codex-thread-99', model: 'gpt-5-codex' } }),
       JSON.stringify({
@@ -325,12 +510,10 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
     ]
     const fullBytes = Buffer.from(`${fullLines.join('\n')}\n`, 'utf8')
 
-    // Split deliberately right in the middle of a multi-byte UTF-8 sequence inside line 2!
     const emojiOffset = fullBytes.lastIndexOf(Buffer.from('🎯', 'utf8'))
     assert.ok(emojiOffset > 0)
-    const splitPoint = emojiOffset + 2 // inside 4-byte UTF-8 sequence of 🎯
+    const splitPoint = emojiOffset + 2
 
-    // Chunk 1: [0 .. splitPoint) -> contains complete line 1 + partial line 2 (no trailing '\n')
     const chunk1 = fullBytes.subarray(0, splitPoint)
     const res1 = scanJsonlChunk(chunk1, 'claude')
     assert.equal(res1.engine, 'wasm')
@@ -338,7 +521,6 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
     assert.ok(res1.trailingPartialBytes > 0)
     assert.equal(res1.consumedBytes + res1.trailingPartialBytes, chunk1.byteLength)
 
-    // Next incremental read starts at `parsedByteOffset = res1.consumedBytes`
     const parsedByteOffset = res1.consumedBytes
     const chunk2 = fullBytes.subarray(parsedByteOffset)
     const res2 = scanJsonlChunk(chunk2, 'claude')
@@ -384,7 +566,6 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
   })
 
   test('micro-benchmark: Rust WASM vs JS throughput on large multi-MB JSONL scanning & multi-pattern redaction', () => {
-    // Build a realistic ~4.5 MB Claude Code JSONL transcript (800 lines: heavy tool outputs + 160 usage events)
     const lines: string[] = []
     const bigToolOutput = `{"status":"ok","stdout":"${'line_output_with_ansi_\\u001b[32mPASS\\u001b[0m_'.repeat(110)}"}`
     for (let i = 0; i < 800; i++) {
@@ -415,7 +596,6 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
     const largeJsonlString = `${lines.join('\n')}\n`
     const largeJsonlBytes = Buffer.from(largeJsonlString, 'utf8')
 
-    // Warmup
     scanJsonlChunk(largeJsonlBytes, 'claude')
     scanJsonlChunkJsFallback(largeJsonlBytes, 'claude')
     parseClaudeJsonlContent(largeJsonlString)
@@ -432,7 +612,6 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
     const tJsStart = performance.now()
     let jsStepCount = 0
     for (let it = 0; it < scanIterations; it++) {
-      // Include UTF-8 Buffer -> string decode to reflect real disk read -> parseClaudeJsonlContent cost
       const decoded = largeJsonlBytes.toString('utf8')
       const r = parseClaudeJsonlContent(decoded)
       jsStepCount = r.steps.length
@@ -440,9 +619,8 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
     const jsScanMs = (performance.now() - tJsStart) / scanIterations
 
     assert.equal(wasmRecCount, 160)
-    assert.equal(jsStepCount, 80) // 160 streaming records across 80 unique msg_bench_<k> IDs
+    assert.equal(jsStepCount, 80)
 
-    // Multi-pattern redaction benchmark (2,000 invocations without memo-cache shortcut)
     const redactSamples: string[] = []
     for (let i = 0; i < 2000; i++) {
       redactSamples.push(
@@ -450,7 +628,6 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
       )
     }
 
-    // Warmup
     redactSensitiveText(redactSamples[0], 'C:\\Users\\dev', 120)
     redactSensitiveTextJsFallback(redactSamples[0], 'C:\\Users\\dev', 120)
 
@@ -466,7 +643,6 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
     }
     const jsRedactMs = performance.now() - tRedactJs0
 
-    // Snapshot FNV-1a 64-bit hash benchmark on large payload
     const tHashWasm0 = performance.now()
     let hWasm = ''
     for (let i = 0; i < 20; i++) {

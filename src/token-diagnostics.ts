@@ -24,6 +24,7 @@ import {
   formatGuardrailRulesMarkdown
 } from './agents-md-rules.ts'
 import {
+  computeFastFileSignatureSync,
   createIncrementalFileCursor,
   createSqliteFingerprintCache,
   readFirstJsonlLine,
@@ -1082,14 +1083,21 @@ function buildBillFingerprint(
   filePath: string,
   st: { mtimeMs: number; size: number },
   walSt?: { mtimeMs: number; size: number } | null,
-  companionSt?: { tag: string; mtimeMs: number; size: number } | null
+  companionSt?: { tag: string; mtimeMs: number; size: number; sig?: string | null } | null,
+  primaryContentSig?: string | null
 ): string {
   let out = `${BILL_FINGERPRINT_SCHEMA}|${filePath}|${st.mtimeMs}|${st.size}`
+  if (primaryContentSig) {
+    out += `|sig:${primaryContentSig}`
+  }
   if (walSt) {
     out += `|wal:${walSt.mtimeMs}|${walSt.size}`
   }
   if (companionSt) {
     out += `|${companionSt.tag}:${companionSt.mtimeMs}|${companionSt.size}`
+    if (companionSt.sig) {
+      out += `:${companionSt.sig}`
+    }
   }
   return out
 }
@@ -1166,12 +1174,23 @@ async function statBillFileWithFingerprint(
     lower.endsWith('.db') || lower.endsWith('.sqlite')
       ? await fileStatOrNull(`${filePath}-wal`)
       : null
-  let companionSt: { tag: string; mtimeMs: number; size: number } | null = null
+  const primaryContentSig = computeFastFileSignatureSync(filePath)
+  let companionSt: {
+    tag: string
+    mtimeMs: number
+    size: number
+    sig?: string | null
+  } | null = null
   const { counterpartDbPath, counterpartTranscriptPath } = resolveAgyCompanionPaths(filePath)
   if (counterpartTranscriptPath) {
     const trSt = await fileStatOrNull(counterpartTranscriptPath)
     if (trSt) {
-      companionSt = { tag: 'tr', mtimeMs: trSt.mtimeMs, size: trSt.size }
+      companionSt = {
+        tag: 'tr',
+        mtimeMs: trSt.mtimeMs,
+        size: trSt.size,
+        sig: computeFastFileSignatureSync(counterpartTranscriptPath)
+      }
     }
   } else if (counterpartDbPath) {
     const dbSt = await fileStatOrNull(counterpartDbPath)
@@ -1180,12 +1199,23 @@ async function statBillFileWithFingerprint(
       if (dbWalSt && !walSt) {
         walSt = dbWalSt
       }
-      companionSt = { tag: 'db', mtimeMs: dbSt.mtimeMs, size: dbSt.size }
+      companionSt = {
+        tag: 'db',
+        mtimeMs: dbSt.mtimeMs,
+        size: dbSt.size,
+        sig: computeFastFileSignatureSync(counterpartDbPath)
+      }
     }
   }
   return {
     stat: st,
-    fingerprint: buildBillFingerprint(filePath, st, walSt, companionSt)
+    fingerprint: buildBillFingerprint(
+      filePath,
+      st,
+      walSt,
+      companionSt,
+      primaryContentSig
+    )
   }
 }
 
@@ -5421,12 +5451,18 @@ export function createTokenDiagnosticsEngine(deps: {
 
       const claimCtx = buildSharedPrimaryClaimContext(targets)
 
+      const isOverBudgetOrAborted = (): boolean =>
+        Boolean(signal?.aborted) || now() - startTime > softBudgetMs
+
       for (const target of targets) {
-        if (signal?.aborted || now() - startTime > softBudgetMs) {
+        if (isOverBudgetOrAborted()) {
           break
         }
         try {
           const { candidates, reusedMeta } = await resolveSessionsForTarget(target, claimCtx)
+          if (isOverBudgetOrAborted()) {
+            break
+          }
           if (candidates.length === 0) {
             badgesByPipelineKey.set(
               target.pipelineKey,
@@ -5435,10 +5471,16 @@ export function createTokenDiagnosticsEngine(deps: {
             continue
           }
           const metas = await readSessionRecordMetas(candidates.map((c) => c.sessionId))
+          if (isOverBudgetOrAborted()) {
+            break
+          }
           const summaryItems: SessionSummaryWithNode[] = []
+          const pendingCacheUpdates: TokenSummaryCacheEntry[] = []
+          let targetAborted = false
 
           for (const candidate of candidates) {
-            if (signal?.aborted || now() - startTime > softBudgetMs) {
+            if (isOverBudgetOrAborted()) {
+              targetAborted = true
               break
             }
             const meta = metas.get(candidate.sessionId) ?? null
@@ -5452,22 +5494,35 @@ export function createTokenDiagnosticsEngine(deps: {
                 isPipelineCompleted: target.isCompleted
               }
             )
+            if (signal?.aborted) {
+              targetAborted = true
+              break
+            }
             summaryItems.push({
               summary: evaluation.summary,
               nodeLabel: candidate.nodeLabel,
               affiliation: candidate.affiliation
             })
             if (cacheUpdatedEntry) {
-              const prev = nextPersistedCache[cacheUpdatedEntry.cacheKey]
-              if (
-                !prev ||
-                prev.fingerprint !== cacheUpdatedEntry.fingerprint ||
-                prev.llmCalls !== cacheUpdatedEntry.llmCalls
-              ) {
-                cacheChanged = true
-              }
-              nextPersistedCache[cacheUpdatedEntry.cacheKey] = cacheUpdatedEntry
+              pendingCacheUpdates.push(cacheUpdatedEntry)
             }
+          }
+
+          if (targetAborted) {
+            // Soft-budget or abort fired mid-pipeline: never cache or emit partial candidate subsets as complete!
+            break
+          }
+
+          for (const cacheUpdatedEntry of pendingCacheUpdates) {
+            const prev = nextPersistedCache[cacheUpdatedEntry.cacheKey]
+            if (
+              !prev ||
+              prev.fingerprint !== cacheUpdatedEntry.fingerprint ||
+              prev.llmCalls !== cacheUpdatedEntry.llmCalls
+            ) {
+              cacheChanged = true
+            }
+            nextPersistedCache[cacheUpdatedEntry.cacheKey] = cacheUpdatedEntry
           }
 
           if (summaryItems.length > 0) {
@@ -5504,19 +5559,46 @@ export function createTokenDiagnosticsEngine(deps: {
       const metas = await readSessionRecordMetas(candidates.map((c) => c.sessionId))
 
       const sessDbFp = getSqliteFingerprintSync(sessDbPath) ?? 'none'
+      const botItemsDbFp = getSqliteFingerprintSync(botItemsDbPath) ?? 'none'
+      const orchDbFp = getSqliteFingerprintSync(orchDbPath) ?? 'none'
+      const serializeAffiliation = (
+        aff: CandidateNodeAffiliation | undefined
+      ): string =>
+        aff
+          ? `${aff.nodeId ?? ''}:${aff.botId ?? ''}:${aff.botDisplayName}:${aff.round}:${aff.hopOrder}:${aff.scopeHint ?? ''}`
+          : 'noaff'
       const candSigParts: string[] = [
         target.pipelineKey,
         target.taskKey ?? '',
         target.title,
         target.isCompleted ? '1' : '0',
-        sessDbFp
+        sessDbFp,
+        botItemsDbFp,
+        orchDbFp,
+        JSON.stringify(reusedMeta ?? null)
       ]
       for (const candidate of candidates) {
         const meta = metas.get(candidate.sessionId) ?? null
         const located = await locateBillFileForFingerprint(candidate, meta)
-        const winSig = candidate.isHomeChat ? buildHomeWindowSignature(candidate.timeWindows) : ''
+        const winSig =
+          candidate.timeWindows.length > 0
+            ? candidate.timeWindows
+                .map(
+                  (w) =>
+                    `${w.stableKey}@${w.startMs}..${w.endMs}:${w.isOpenEnded ? 1 : 0}`
+                )
+                .join(',')
+            : 'nowin'
+        const primaryAffSig = serializeAffiliation(candidate.affiliation)
+        const allAffsSig =
+          candidate.allAffiliations && candidate.allAffiliations.length > 0
+            ? candidate.allAffiliations.map(serializeAffiliation).join(';')
+            : primaryAffSig
+        const metaSig = meta
+          ? `${meta.provider}:${meta.adoptedNativeId ?? ''}:${meta.optionsModel ?? ''}:${meta.resumeCursorModel ?? ''}:${meta.effort ?? ''}:${meta.isSettled ? 1 : 0}`
+          : 'nometa'
         candSigParts.push(
-          `${candidate.sessionId}:${candidate.nodeLabel}:${winSig}:${located?.fingerprint ?? 'nofp'}`
+          `${candidate.sessionId}:${candidate.nodeLabel}:${candidate.isHomeChat ? 'home' : 'ded'}:${winSig}:${primaryAffSig}:[${allAffsSig}]:${metaSig}:${located?.fingerprint ?? 'nofp'}`
         )
       }
       const diagSig = candSigParts.join('|')

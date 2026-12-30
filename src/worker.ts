@@ -1046,6 +1046,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   const syncSettingsFromHost = async (opts?: {
     preserveInFlightPoll?: boolean
+    onPreserveEnvironmentSwitch?: (nextTargetEnv: string, nextEpoch: number) => void
   }): Promise<{
     settings: PluginSettingsValues
     environmentChanged: boolean
@@ -1059,6 +1060,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       }
       if (nextSettings.targetEnvironment !== currentSettings.targetEnvironment) {
         envEpoch += 1
+        if (opts?.preserveInFlightPoll) {
+          opts.onPreserveEnvironmentSwitch?.(nextSettings.targetEnvironment, envEpoch)
+        }
         await applyEnvironmentSwitchLocked(nextSettings, {
           preserveInFlightPoll: opts?.preserveInFlightPoll === true
         })
@@ -1465,7 +1469,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
 
     try {
-      const syncRes = await syncSettingsFromHost({ preserveInFlightPoll: true })
+      const syncRes = await syncSettingsFromHost({
+        preserveInFlightPoll: true,
+        onPreserveEnvironmentSwitch: (nextTargetEnv, nextEpoch) => {
+          execCtx?.updateEnvironment(nextTargetEnv, nextEpoch)
+        }
+      })
       if (disposed || lifecycleController.signal.aborted || controller.signal.aborted || syncRes.stale) {
         return currentSnapshot
       }

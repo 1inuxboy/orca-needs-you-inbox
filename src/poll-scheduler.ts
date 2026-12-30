@@ -328,6 +328,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     hasPotentialColdCache: boolean
     startMutationSeq: number
     onIdle?: () => void
+    supersededTrailings: TrailingState[]
     promise: Promise<TSnapshot>
   }
 
@@ -412,6 +413,27 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     return mutationSeq
   }
 
+  const settleTrailingWaiter = (
+    waiter: TrailingState,
+    outcome: { ok: true; value: TSnapshot } | { ok: false; error: unknown }
+  ): void => {
+    if (outcome.ok) {
+      waiter.resolve(outcome.value)
+    } else {
+      waiter.reject(outcome.error)
+    }
+  }
+
+  const drainSupersededTrailings = (
+    waiters: TrailingState[],
+    outcome: { ok: true; value: TSnapshot } | { ok: false; error: unknown }
+  ): void => {
+    while (waiters.length > 0) {
+      const waiter = waiters.shift()!
+      settleTrailingWaiter(waiter, outcome)
+    }
+  }
+
   const launchExecution = (params: {
     targetEnvironment: string
     epoch: number
@@ -420,6 +442,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     onIdle?: () => void
     executor: (ctx: PollExecutionContext) => Promise<TSnapshot>
     isTrailing: boolean
+    inheritedSupersededTrailings?: TrailingState[]
   }): Promise<TSnapshot> => {
     const runId = nextRunId++
     const envKey = normalizeEnvKey(params.targetEnvironment)
@@ -435,6 +458,9 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       hasPotentialColdCache: potentialCold,
       startMutationSeq,
       onIdle: params.onIdle,
+      supersededTrailings: params.inheritedSupersededTrailings
+        ? [...params.inheritedSupersededTrailings]
+        : [],
       promise: undefined as unknown as Promise<TSnapshot>
     }
 
@@ -452,6 +478,19 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
         const nextEnvKey = normalizeEnvKey(nextTargetEnvironment)
         state.targetEnvironment = nextEnvKey
         state.epoch = nextEpoch
+        // Any trailing poll queued under the prior (environment, epoch) before this self-switch
+        // must never be orphaned: park it on this execution so it settles deterministically with
+        // this self-switched run (and frees `pendingTrailing` for new epoch requests).
+        if (
+          pendingTrailing &&
+          (pendingTrailing.targetEnvironment !== nextEnvKey ||
+            pendingTrailing.epoch !== nextEpoch)
+        ) {
+          state.supersededTrailings.push(pendingTrailing)
+          pendingTrailing = null
+        }
+        // Self-switching into a new environment should always do a fresh full-coverage pass
+        // unless cold cache already exists on that target environment.
         if (!state.forceFull) {
           state.hasPotentialColdCache = hasPotentialColdBots(nextEnvKey)
         }
@@ -475,37 +514,55 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       return await params.executor(ctx)
     })()
 
-    const trackedPromise = execPromise.finally(() => {
+    const handlePostExecution = (
+      outcome: { ok: true; value: TSnapshot } | { ok: false; error: unknown }
+    ): void => {
       metrics.activeConcurrentRuns = Math.max(0, metrics.activeConcurrentRuns - 1)
+      drainSupersededTrailings(state.supersededTrailings, outcome)
       if (inFlight?.id !== runId) {
         return
       }
       inFlight = null
 
-      if (
-        pendingTrailing &&
-        pendingTrailing.targetEnvironment === state.targetEnvironment &&
-        pendingTrailing.epoch === state.epoch
-      ) {
-        const trailing = pendingTrailing
+      if (pendingTrailing) {
+        if (
+          pendingTrailing.targetEnvironment === state.targetEnvironment &&
+          pendingTrailing.epoch === state.epoch
+        ) {
+          const trailing = pendingTrailing
+          pendingTrailing = null
+          const trailingRun = launchExecution({
+            targetEnvironment: trailing.targetEnvironment,
+            epoch: trailing.epoch,
+            forceFull: trailing.forceFull,
+            reason: trailing.reason,
+            onIdle: trailing.onIdle ?? state.onIdle,
+            executor: trailing.executor,
+            isTrailing: true
+          })
+          trailingRun.then(trailing.resolve, trailing.reject)
+          return
+        }
+
+        // Never drop a mismatched trailing waiter without settling its Promise.
+        const mismatchedTrailing = pendingTrailing
         pendingTrailing = null
-        const trailingRun = launchExecution({
-          targetEnvironment: trailing.targetEnvironment,
-          epoch: trailing.epoch,
-          forceFull: trailing.forceFull,
-          reason: trailing.reason,
-          onIdle: trailing.onIdle ?? state.onIdle,
-          executor: trailing.executor,
-          isTrailing: true
-        })
-        trailingRun.then(trailing.resolve, trailing.reject)
-        return
+        settleTrailingWaiter(mismatchedTrailing, outcome)
       }
 
-      // Clean up any stale trailing request from a mismatched epoch before firing onIdle
-      pendingTrailing = null
       state.onIdle?.()
-    })
+    }
+
+    const trackedPromise = execPromise.then(
+      (value) => {
+        handlePostExecution({ ok: true, value })
+        return value
+      },
+      (error) => {
+        handlePostExecution({ ok: false, error })
+        throw error
+      }
+    )
 
     state.promise = trackedPromise
     inFlight = state
@@ -566,6 +623,11 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
         return pendingTrailing.promise
       }
 
+      if (pendingTrailing) {
+        inFlight.supersededTrailings.push(pendingTrailing)
+        pendingTrailing = null
+      }
+
       let resolveTrailing!: (value: TSnapshot | PromiseLike<TSnapshot>) => void
       let rejectTrailing!: (reason?: unknown) => void
       const trailingPromise = new Promise<TSnapshot>((resolve, reject) => {
@@ -587,6 +649,19 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       return trailingPromise
     }
 
+    // Superseding an active inFlight across an environment/epoch boundary without explicit
+    // cancelInFlight: transfer any pendingTrailing waiter so it settles deterministically when
+    // its paired inFlight (or the superseding execution) finishes.
+    const orphanedTrailings: TrailingState[] = []
+    if (pendingTrailing) {
+      if (inFlight) {
+        inFlight.supersededTrailings.push(pendingTrailing)
+      } else {
+        orphanedTrailings.push(pendingTrailing)
+      }
+      pendingTrailing = null
+    }
+
     return launchExecution({
       targetEnvironment: envKey,
       epoch: params.epoch,
@@ -594,12 +669,20 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       reason,
       onIdle: params.onIdle,
       executor,
-      isTrailing: false
+      isTrailing: false,
+      inheritedSupersededTrailings: orphanedTrailings
     })
   }
 
   const cancelInFlight = (fallbackResult: TSnapshot): void => {
-    inFlight = null
+    if (inFlight) {
+      const cancelled = inFlight
+      inFlight = null
+      drainSupersededTrailings(cancelled.supersededTrailings, {
+        ok: true,
+        value: fallbackResult
+      })
+    }
     if (pendingTrailing) {
       const staleTrailing = pendingTrailing
       pendingTrailing = null

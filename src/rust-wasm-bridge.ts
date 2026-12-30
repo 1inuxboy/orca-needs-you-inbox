@@ -122,6 +122,7 @@ const FORMAT_CODE_MAP: Record<JsonlScanFormat, number> = {
 
 const RECORD_KIND_STEP = 1
 const RECORD_KIND_SESSION_META = 2
+const RECORD_KIND_FALLBACK_LINE = 3
 
 const FLAG_HAS_TIMESTAMP_MS = 1 << 0
 const FLAG_HAS_THINKING_TOKENS = 1 << 1
@@ -139,6 +140,9 @@ const FNV_MASK_64 = 0xffffffffffffffffn
 const MAX_RETAINED_SCRATCH_BYTES = 8 * 1024 * 1024
 const INITIAL_SCRATCH_BYTES = 64 * 1024
 const MAX_CACHED_HOME_BYTES = 1024
+
+const SENSITIVE_OBJECT_KEY_RE =
+  /^[A-Za-z0-9_.-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret|authorization|auth)$/i
 
 const utf8Encoder = new TextEncoder()
 const utf8Decoder = new TextDecoder('utf-8')
@@ -166,6 +170,125 @@ function toUtf8Bytes(input: string | Uint8Array): Uint8Array {
   return typeof input === 'string' ? Buffer.from(input, 'utf8') : input
 }
 
+/**
+ * Replaces unpaired UTF-16 high/low surrogates with `U+FFFD` (`\uFFFD`) while preserving
+ * valid surrogate pairs, guaranteeing well-formed UTF-16 parity between JS and UTF-8 WASM.
+ */
+function normalizeWellFormedUtf16(input: string): string {
+  let hasLone = false
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < input.length ? input.charCodeAt(i + 1) : 0
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++
+      } else {
+        hasLone = true
+        break
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      hasLone = true
+      break
+    }
+  }
+  if (!hasLone) {
+    return input
+  }
+  let out = ''
+  let last = 0
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < input.length ? input.charCodeAt(i + 1) : 0
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++
+      } else {
+        out += `${input.slice(last, i)}\ufffd`
+        last = i + 1
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += `${input.slice(last, i)}\ufffd`
+      last = i + 1
+    }
+  }
+  return out + input.slice(last)
+}
+
+/**
+ *Truncates to `<= maxChars` UTF-16 code units without splitting an emoji/astral surrogate pair.
+ */
+function truncateUtf16Safe(cleaned: string, maxChars: number): string {
+  if (maxChars <= 0 || cleaned.length <= maxChars) {
+    return cleaned
+  }
+  if (maxChars <= 3) {
+    return '.'.repeat(maxChars)
+  }
+  let keep = maxChars - 3
+  const lastCode = cleaned.charCodeAt(keep - 1)
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    const nextCode = cleaned.charCodeAt(keep)
+    if (nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+      keep -= 1
+    }
+  }
+  return `${cleaned.slice(0, keep)}...`
+}
+
+function isSensitiveObjectKey(key: string): boolean {
+  const trimmed = key.trim()
+  return trimmed.length >= 3 && SENSITIVE_OBJECT_KEY_RE.test(trimmed)
+}
+
+function redactStructuredValueRecursive(value: unknown, seen: WeakSet<object>): unknown {
+  if (value === null || value === undefined) {
+    return value
+  }
+  if (typeof value === 'bigint') {
+    return value.toString()
+  }
+  if (typeof value !== 'object') {
+    return value
+  }
+  if (value instanceof Date || value instanceof RegExp || value instanceof Error) {
+    return String(value)
+  }
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    return '[Binary]'
+  }
+  if (seen.has(value)) {
+    return '[Circular]'
+  }
+  seen.add(value)
+
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => redactStructuredValueRecursive(item, seen))
+    }
+    if (value instanceof Map) {
+      const mapped: Record<string, unknown> = {}
+      for (const [k, v] of value.entries()) {
+        const keyStr = String(k)
+        mapped[keyStr] = isSensitiveObjectKey(keyStr)
+          ? '[REDACTED]'
+          : redactStructuredValueRecursive(v, seen)
+      }
+      return mapped
+    }
+    if (value instanceof Set) {
+      return Array.from(value, (item) => redactStructuredValueRecursive(item, seen))
+    }
+
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = isSensitiveObjectKey(k) ? '[REDACTED]' : redactStructuredValueRecursive(v, seen)
+    }
+    return out
+  } finally {
+    seen.delete(value)
+  }
+}
+
 function stringifyUnknownForRedaction(rawInput: unknown): string {
   if (typeof rawInput === 'string') {
     return rawInput
@@ -174,7 +297,11 @@ function stringifyUnknownForRedaction(rawInput: unknown): string {
     return ''
   }
   try {
-    return JSON.stringify(rawInput) ?? ''
+    const sanitizedStruct =
+      typeof rawInput === 'object'
+        ? redactStructuredValueRecursive(rawInput, new WeakSet<object>())
+        : rawInput
+    return JSON.stringify(sanitizedStruct) ?? ''
   } catch {
     return String(rawInput)
   }
@@ -183,14 +310,18 @@ function stringifyUnknownForRedaction(rawInput: unknown): string {
 function resolveCandidateWasmPaths(): string[] {
   const candidates: string[] = []
   try {
-    candidates.push(fileURLToPath(new URL('./needs_you_core.wasm', import.meta.url)))
+    const selfFile = fileURLToPath(import.meta.url)
+    let dir = path.dirname(selfFile)
+    candidates.push(path.join(dir, 'needs_you_core.wasm'))
+    for (let depth = 0; depth < 4; depth++) {
+      candidates.push(path.join(dir, 'src', 'needs_you_core.wasm'))
+      candidates.push(path.join(dir, 'needs_you_core.wasm'))
+      const parent = path.dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
   } catch {
     // ignore URL resolution error in synthetic environments
-  }
-  try {
-    candidates.push(fileURLToPath(new URL('../src/needs_you_core.wasm', import.meta.url)))
-  } catch {
-    // ignore
   }
   try {
     const cwd = process.cwd()
@@ -256,6 +387,293 @@ export function hashSnapshotFnv1a64JsFallback(input: string | Uint8Array): strin
   return hashSnapshotFnv1a64BigIntJsFallback(input).toString(16).padStart(16, '0')
 }
 
+function scanQuotedSecretEndJs(s: string, start: number): number {
+  if (start >= s.length) return -1
+  const first = s[start]
+  if (first === '"' || first === "'") {
+    let p = start + 1
+    while (p < s.length) {
+      const c = s[p]
+      if (c === '\\') {
+        p = Math.min(s.length, p + 2)
+      } else if (c === first) {
+        return p + 1
+      } else {
+        p++
+      }
+    }
+    return s.length
+  }
+  if (first === '\\' && start + 1 < s.length && (s[start + 1] === '"' || s[start + 1] === "'")) {
+    const q = s[start + 1]
+    let p = start + 2
+    while (p < s.length) {
+      if (s[p] === '\\') {
+        let bs = 0
+        while (p + bs < s.length && s[p + bs] === '\\') bs++
+        if (p + bs < s.length && s[p + bs] === q) {
+          if (bs % 4 === 1) {
+            return p + bs + 1
+          }
+          p += bs + 1
+          continue
+        }
+        p += bs
+        continue
+      }
+      if (s[p] === q) {
+        return p
+      }
+      p++
+    }
+    return s.length
+  }
+  return -1
+}
+
+function scanBalancedJsonContainerEndJs(s: string, start: number): number {
+  if (start >= s.length || (s[start] !== '{' && s[start] !== '[')) {
+    return -1
+  }
+  let depth = 0
+  let p = start
+  while (p < s.length) {
+    const c = s[p]
+    if (c === '"' || c === "'") {
+      const qEnd = scanQuotedSecretEndJs(s, p)
+      p = qEnd > p ? qEnd : s.length
+      continue
+    }
+    if (c === '{' || c === '[') {
+      depth++
+    } else if (c === '}' || c === ']') {
+      depth = Math.max(0, depth - 1)
+      if (depth === 0) {
+        return p + 1
+      }
+    }
+    p++
+  }
+  return s.length
+}
+
+function isIdentKeyCharJs(ch: string, allowDot: boolean): boolean {
+  const code = ch.charCodeAt(0)
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 || // _
+    code === 45 || // -
+    (allowDot && code === 46)
+  )
+}
+
+function isWordCharJs(ch: string): boolean {
+  const code = ch.charCodeAt(0)
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  )
+}
+
+function isWordBoundaryJs(s: string, pos: number): boolean {
+  const left = pos > 0 && isWordCharJs(s[pos - 1])
+  const right = pos < s.length && isWordCharJs(s[pos])
+  return left !== right
+}
+
+const CLI_SECRET_KEY_RE =
+  /^[A-Za-z0-9_-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret)$/i
+
+function replaceAuthorizationJs(s: string): string {
+  const kw = 'authorization'
+  if (s.length <= kw.length) return s
+  let out = ''
+  let lastEmit = 0
+  let i = 0
+  while (i + kw.length < s.length) {
+    const c = s[i]
+    if (
+      (c === 'a' || c === 'A') &&
+      isWordBoundaryJs(s, i) &&
+      s.slice(i, i + kw.length).toLowerCase() === kw
+    ) {
+      let p = i + kw.length
+      while (p < s.length && s[p] === ' ') p++
+      if (p < s.length && (s[p] === ':' || s[p] === '=')) {
+        p++
+        while (p < s.length && s[p] === ' ') p++
+        const valStart = p
+        if (valStart < s.length) {
+          let valEnd = scanQuotedSecretEndJs(s, valStart)
+          if (valEnd < 0) {
+            const schemeMatch = /^(?:Bearer|Basic|Digest|Token) +/i.exec(s.slice(valStart))
+            const afterScheme = valStart + (schemeMatch ? schemeMatch[0].length : 0)
+            let e = afterScheme
+            while (e < s.length && !' "\';,&}'.includes(s[e])) e++
+            if (e > afterScheme) {
+              valEnd = e
+            } else {
+              let e2 = valStart
+              while (e2 < s.length && !' "\';,&}'.includes(s[e2])) e2++
+              if (e2 > valStart) valEnd = e2
+            }
+          }
+          if (valEnd > valStart) {
+            out += `${s.slice(lastEmit, valStart)}[REDACTED]`
+            i = valEnd
+            lastEmit = i
+            continue
+          }
+        }
+      }
+    }
+    i++
+  }
+  return lastEmit === 0 ? s : out + s.slice(lastEmit)
+}
+
+function replaceJsonSecretKeysJs(s: string): string {
+  if (s.length < 6) return s
+  let out = ''
+  let lastEmit = 0
+  let i = 0
+  while (i < s.length) {
+    const qIdx = s.indexOf('"', i)
+    if (qIdx < 0) break
+    i = qIdx
+    const keyStart = i + 1
+    let k = keyStart
+    while (k < s.length && isIdentKeyCharJs(s[k], true)) k++
+    if (k > keyStart && k < s.length && s[k] === '"' && SENSITIVE_OBJECT_KEY_RE.test(s.slice(keyStart, k))) {
+      let p = k + 1
+      while (p < s.length && s[p] === ' ') p++
+      if (p < s.length && s[p] === ':') {
+        p++
+        while (p < s.length && s[p] === ' ') p++
+        const valStart = p
+        if (valStart < s.length) {
+          let valEnd = scanQuotedSecretEndJs(s, valStart)
+          if (valEnd < 0) {
+            valEnd = scanBalancedJsonContainerEndJs(s, valStart)
+          }
+          if (valEnd < 0) {
+            let e = valStart
+            while (e < s.length && !' ,}]'.includes(s[e])) e++
+            if (e > valStart) valEnd = e
+          }
+          if (valEnd > valStart) {
+            out += `${s.slice(lastEmit, valStart)}"[REDACTED]"`
+            i = valEnd
+            lastEmit = i
+            continue
+          }
+        }
+      }
+    }
+    i++
+  }
+  return lastEmit === 0 ? s : out + s.slice(lastEmit)
+}
+
+function matchCliFlagValueJs(s: string, valStart: number, allowDoubleDash: boolean): number {
+  if (valStart >= s.length) return -1
+  const qEnd = scanQuotedSecretEndJs(s, valStart)
+  if (qEnd > valStart) return qEnd
+  if (!allowDoubleDash && s.startsWith('--', valStart)) return -1
+  let e = valStart
+  while (e < s.length && !' "\';,&)'.includes(s[e])) e++
+  return e > valStart ? e : -1
+}
+
+function replaceCliSecretFlagsJs(s: string): string {
+  if (s.length < 5) return s
+  let out = ''
+  let lastEmit = 0
+  let i = 0
+  while (i < s.length) {
+    const dashIdx = s.indexOf('-', i)
+    if (dashIdx < 0) break
+    const validPre = dashIdx === 0 || ' (;"\''.includes(s[dashIdx - 1])
+    if (validPre) {
+      const dashes = dashIdx + 1 < s.length && s[dashIdx + 1] === '-' ? 2 : 1
+      const nameStart = dashIdx + dashes
+      let k = nameStart
+      while (k < s.length && isIdentKeyCharJs(s[k], false)) k++
+      if (k > nameStart && CLI_SECRET_KEY_RE.test(s.slice(nameStart, k))) {
+        let p = k
+        while (p < s.length && s[p] === ' ') p++
+        if (p < s.length && s[p] === '=') {
+          p++
+          while (p < s.length && s[p] === ' ') p++
+          const valEnd = matchCliFlagValueJs(s, p, true)
+          if (valEnd > p) {
+            out += `${s.slice(lastEmit, p)}[REDACTED]`
+            i = valEnd
+            lastEmit = i
+            continue
+          }
+        } else if (p > k && p < s.length) {
+          const valEnd = matchCliFlagValueJs(s, p, false)
+          if (valEnd > p) {
+            out += `${s.slice(lastEmit, p)}[REDACTED]`
+            i = valEnd
+            lastEmit = i
+            continue
+          }
+        }
+      }
+      i = Math.max(k, dashIdx + 1)
+    } else {
+      i = dashIdx + 1
+    }
+  }
+  return lastEmit === 0 ? s : out + s.slice(lastEmit)
+}
+
+function replaceUnquotedSecretAssignmentsJs(s: string): string {
+  if (s.length < 5) return s
+  let out = ''
+  let lastEmit = 0
+  let i = 0
+  while (i < s.length) {
+    if (isIdentKeyCharJs(s[i], true) && isWordBoundaryJs(s, i)) {
+      let k = i
+      while (k < s.length && isIdentKeyCharJs(s[k], true)) k++
+      if (SENSITIVE_OBJECT_KEY_RE.test(s.slice(i, k))) {
+        let p = k
+        while (p < s.length && s[p] === ' ') p++
+        if (p < s.length && (s[p] === ':' || s[p] === '=')) {
+          p++
+          while (p < s.length && s[p] === ' ') p++
+          const sepEnd = p
+          if (sepEnd < s.length) {
+            let valEnd = scanQuotedSecretEndJs(s, sepEnd)
+            if (valEnd < 0) {
+              let e = sepEnd
+              while (e < s.length && !' "\';,&}'.includes(s[e])) e++
+              if (e > sepEnd) valEnd = e
+            }
+            if (valEnd > sepEnd) {
+              out += `${s.slice(lastEmit, sepEnd)}[REDACTED]`
+              i = valEnd
+              lastEmit = i
+              continue
+            }
+          }
+        }
+      }
+      i = k
+    } else {
+      i++
+    }
+  }
+  return lastEmit === 0 ? s : out + s.slice(lastEmit)
+}
+
 export function redactSensitiveTextJsFallback(
   rawInput: string,
   homeDirOverride?: string,
@@ -264,10 +682,11 @@ export function redactSensitiveTextJsFallback(
   if (!rawInput) {
     return ''
   }
-  const rawHome = homeDirOverride ?? os.homedir()
+  const wellFormedInput = normalizeWellFormedUtf16(rawInput)
+  const rawHome = normalizeWellFormedUtf16(homeDirOverride ?? os.homedir())
   const home = rawHome ? rawHome.replace(/[\\/]+$/, '') : ''
 
-  let cleaned = rawInput.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim()
+  let cleaned = wellFormedInput.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim()
   if (!cleaned) {
     return ''
   }
@@ -290,24 +709,14 @@ export function redactSensitiveTextJsFallback(
     .replace(/[A-Za-z]:\\\\Users\\\\[^\\\s"';,)}]+/g, '~')
     .replace(/[A-Za-z]:\\Users\\[^\\\s"';,)}]+/g, '~')
     .replace(/\b(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@')
-    .replace(
-      /\b(Authorization\s*[:=]\s*)(?:"(?:(?:Bearer|Basic|Digest|Token)\s+)?[^"]*"|'(?:(?:Bearer|Basic|Digest|Token)\s+)?[^']*'|(?:(?:Bearer|Basic|Digest|Token)\s+)?[^\s"';,&}]+)/gi,
-      '$1[REDACTED]'
-    )
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-    .replace(
-      /("(?:[A-Za-z0-9_.-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret|authorization|auth))"\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s,}\]]+)/gi,
-      '$1"[REDACTED]"'
-    )
-    .replace(
-      /(^|[\s(;])(--?(?:[A-Za-z0-9_-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret)))(?:(\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"';,&)]+)|(\s+)(?:"[^"]*"|'[^']*'|(?!--)[^\s"';,&)]+))/gi,
-      (_m, pre: string, flag: string, eqSep?: string, wsSep?: string) =>
-        `${pre}${flag}${eqSep ?? wsSep ?? ' '}[REDACTED]`
-    )
-    .replace(
-      /\b([A-Za-z0-9_.-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret|authorization|auth))(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"';,&}]+)/gi,
-      '$1$2[REDACTED]'
-    )
+
+  cleaned = replaceAuthorizationJs(cleaned)
+  cleaned = cleaned.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+  cleaned = replaceJsonSecretKeysJs(cleaned)
+  cleaned = replaceCliSecretFlagsJs(cleaned)
+  cleaned = replaceUnquotedSecretAssignmentsJs(cleaned)
+
+  cleaned = cleaned
     .replace(/\bgh[pousr]_[A-Za-z0-9_]{16,}\b/g, '[REDACTED]')
     .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED]')
     .replace(/\bsk-[A-Za-z0-9_-]{10,}\b/g, '[REDACTED]')
@@ -316,13 +725,7 @@ export function redactSensitiveTextJsFallback(
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}\b/g, '[REDACTED]')
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED]')
 
-  if (maxChars <= 0 || cleaned.length <= maxChars) {
-    return cleaned
-  }
-  if (maxChars <= 3) {
-    return '.'.repeat(maxChars)
-  }
-  return `${cleaned.slice(0, maxChars - 3)}...`
+  return truncateUtf16Safe(cleaned, maxChars)
 }
 
 function toPositiveIntJs(v: unknown): number {
@@ -338,6 +741,56 @@ function parseTimestampMsJs(raw: unknown): number | null {
     return Number.isFinite(ms) && ms > 0 ? ms : null
   }
   return null
+}
+
+function parseSingleLineJsFallback(
+  chunkBytes: Uint8Array,
+  lineStartOffset: number,
+  lineEndOffset: number,
+  format: JsonlScanFormat,
+  codexLastTotal: number,
+  codexLatestModel: string | null
+): {
+  record: ScannedJsonlRecord | null
+  nextLastTotal: number
+  nextLatestModel: string | null
+} {
+  if (lineEndOffset <= lineStartOffset) {
+    return { record: null, nextLastTotal: codexLastTotal, nextLatestModel: codexLatestModel }
+  }
+  const lineStr = utf8Decoder.decode(chunkBytes.subarray(lineStartOffset, lineEndOffset)).trim()
+  if (lineStr.length < 2 || !lineStr.startsWith('{') || !lineStr.endsWith('}')) {
+    return { record: null, nextLastTotal: codexLastTotal, nextLatestModel: codexLatestModel }
+  }
+  try {
+    const obj = JSON.parse(lineStr) as Record<string, unknown>
+    if (!obj || typeof obj !== 'object') {
+      return { record: null, nextLastTotal: codexLastTotal, nextLatestModel: codexLatestModel }
+    }
+    if (format === 'antigravity') {
+      return {
+        record: extractAntigravityRecordJs(obj, lineStartOffset, lineEndOffset),
+        nextLastTotal: codexLastTotal,
+        nextLatestModel: codexLatestModel
+      }
+    }
+    if (format === 'claude') {
+      return {
+        record: extractClaudeRecordJs(obj, lineStartOffset, lineEndOffset),
+        nextLastTotal: codexLastTotal,
+        nextLatestModel: codexLatestModel
+      }
+    }
+    return extractCodexRecordJs(
+      obj,
+      lineStartOffset,
+      lineEndOffset,
+      codexLastTotal,
+      codexLatestModel
+    )
+  } catch {
+    return { record: null, nextLastTotal: codexLastTotal, nextLatestModel: codexLatestModel }
+  }
 }
 
 export function scanJsonlChunkJsFallback(
@@ -397,33 +850,18 @@ export function scanJsonlChunkJsFallback(
     scannedLineCount++
 
     if (lineEnd > lineStart) {
-      const lineStr = utf8Decoder.decode(chunk.subarray(lineStart, lineEnd)).trim()
-      if (lineStr.length >= 2 && lineStr.startsWith('{') && lineStr.endsWith('}')) {
-        try {
-          const obj = JSON.parse(lineStr) as Record<string, unknown>
-          if (obj && typeof obj === 'object') {
-            if (format === 'antigravity') {
-              const rec = extractAntigravityRecordJs(obj, lineStart, lineEnd)
-              if (rec) records.push(rec)
-            } else if (format === 'claude') {
-              const rec = extractClaudeRecordJs(obj, lineStart, lineEnd)
-              if (rec) records.push(rec)
-            } else if (format === 'codex') {
-              const res = extractCodexRecordJs(
-                obj,
-                lineStart,
-                lineEnd,
-                codexLastTotal,
-                codexLatestModel
-              )
-              codexLastTotal = res.nextLastTotal
-              codexLatestModel = res.nextLatestModel
-              if (res.record) records.push(res.record)
-            }
-          }
-        } catch {
-          // ignore malformed JSONL line
-        }
+      const parsed = parseSingleLineJsFallback(
+        chunk,
+        lineStart,
+        lineEnd,
+        format,
+        codexLastTotal,
+        codexLatestModel
+      )
+      codexLastTotal = parsed.nextLastTotal
+      codexLatestModel = parsed.nextLatestModel
+      if (parsed.record) {
+        records.push(parsed.record)
       }
     }
 
@@ -778,7 +1216,6 @@ export function createRustWasmEngine(
       cachedHomeLen = res.written
       return { ptr: homeScratchPtr, len: res.written }
     }
-    // Fallback for unusually long >1024-byte homedir string
     const hb = Buffer.from(rawHome, 'utf8')
     const ptr = ensureScratchCapacity(w, hb.byteLength)
     getMemU8(w).set(hb, ptr)
@@ -809,7 +1246,13 @@ export function createRustWasmEngine(
     }
   }
 
-  function decodeScanResultFromMemory(w: RustCoreWasmExports, totalBytes: number): ScanJsonlChunkResult {
+  function decodeScanResultFromMemory(
+    w: RustCoreWasmExports,
+    totalBytes: number,
+    chunkBytes: Uint8Array,
+    format: JsonlScanFormat,
+    initialCodexLastTotal: number
+  ): ScanJsonlChunkResult {
     const resPtr = w.get_result_ptr()
     const memBuf = w.memory.buffer
     const view = new DataView(memBuf, resPtr, totalBytes)
@@ -818,11 +1261,15 @@ export function createRustWasmEngine(
     const trailingPartialBytes = view.getUint32(4, true)
     const scannedLineCount = view.getUint32(8, true)
     const recordCount = view.getUint32(12, true)
-    const nextCodexLastTotalTokens = view.getFloat64(16, true)
+    const wasmCodexLastTotal = view.getFloat64(16, true)
 
-    const records: ScannedJsonlRecord[] = new Array(recordCount)
+    const records: ScannedJsonlRecord[] = []
     const poolBase = resPtr + HEADER_BYTES + recordCount * RECORD_BYTES
-    const memBytes = new Uint8Array(memBuf)
+    const memBytes = getMemU8(w)
+
+    let hasFallbackRecord = false
+    let runningCodexLastTotal = initialCodexLastTotal
+    let runningCodexLatestModel: string | null = null
 
     const readPoolString = (off: number, len: number): string | null => {
       if (len === 0) return null
@@ -836,22 +1283,59 @@ export function createRustWasmEngine(
       const lineStartOffset = view.getUint32(base + 8, true)
       const lineEndOffset = view.getUint32(base + 12, true)
 
+      if (kindCode === RECORD_KIND_FALLBACK_LINE) {
+        hasFallbackRecord = true
+        const fb = parseSingleLineJsFallback(
+          chunkBytes,
+          lineStartOffset,
+          lineEndOffset,
+          format,
+          runningCodexLastTotal,
+          runningCodexLatestModel
+        )
+        runningCodexLastTotal = fb.nextLastTotal
+        runningCodexLatestModel = fb.nextLatestModel
+        if (fb.record) {
+          records.push(fb.record)
+        }
+        continue
+      }
+
       const dedupKeyOff = view.getUint32(base + 88, true)
       const dedupKeyLen = view.getUint32(base + 92, true)
       const modelOff = view.getUint32(base + 96, true)
       const modelLen = view.getUint32(base + 100, true)
 
-      const logModel = readPoolString(modelOff, modelLen)
+      const rawLogModel = readPoolString(modelOff, modelLen)
 
       if (kindCode === RECORD_KIND_SESSION_META) {
-        records[idx] = {
+        if (rawLogModel) {
+          runningCodexLatestModel = rawLogModel
+        }
+        records.push({
           kind: 'session_meta',
           lineStartOffset,
           lineEndOffset,
           sessionMetaId: readPoolString(dedupKeyOff, dedupKeyLen),
-          logModel
-        }
+          logModel: rawLogModel
+        })
         continue
+      }
+
+      const cumulativeTotalTokens =
+        (flags & FLAG_HAS_CUMULATIVE_TOTAL_TOKENS) !== 0 ? view.getFloat64(base + 80, true) : null
+
+      if (format === 'codex' && cumulativeTotalTokens !== null) {
+        if (cumulativeTotalTokens <= runningCodexLastTotal) {
+          continue
+        }
+        runningCodexLastTotal = cumulativeTotalTokens
+      }
+
+      const effectiveLogModel: string | null =
+        format === 'codex' ? (rawLogModel ?? runningCodexLatestModel) : rawLogModel
+      if (format === 'codex' && effectiveLogModel) {
+        runningCodexLatestModel = effectiveLogModel
       }
 
       let timestampMs: number | null = null
@@ -869,13 +1353,12 @@ export function createRustWasmEngine(
         }
       }
 
-      records[idx] = {
+      records.push({
         kind: 'step',
         lineStartOffset,
         lineEndOffset,
         dedupKey: readPoolString(dedupKeyOff, dedupKeyLen),
-        cumulativeTotalTokens:
-          (flags & FLAG_HAS_CUMULATIVE_TOTAL_TOKENS) !== 0 ? view.getFloat64(base + 80, true) : null,
+        cumulativeTotalTokens,
         timestampMs,
         uncachedInputTokens: view.getFloat64(base + 24, true),
         cacheWriteInputTokens: view.getFloat64(base + 32, true),
@@ -886,8 +1369,8 @@ export function createRustWasmEngine(
         visibleOutputTokens:
           (flags & FLAG_HAS_VISIBLE_OUTPUT_TOKENS) !== 0 ? view.getFloat64(base + 64, true) : null,
         totalInputTokens: view.getFloat64(base + 72, true),
-        logModel
-      }
+        logModel: effectiveLogModel
+      })
     }
 
     return {
@@ -895,7 +1378,7 @@ export function createRustWasmEngine(
       consumedBytes,
       trailingPartialBytes,
       scannedLineCount,
-      nextCodexLastTotalTokens,
+      nextCodexLastTotalTokens: hasFallbackRecord ? runningCodexLastTotal : wasmCodexLastTotal,
       engine: 'wasm'
     }
   }
@@ -1006,7 +1489,7 @@ export function createRustWasmEngine(
       if (outBytes < HEADER_BYTES) {
         throw new Error(`Unexpected scan_jsonl_chunk result size: ${outBytes}`)
       }
-      return decodeScanResultFromMemory(w, outBytes)
+      return decodeScanResultFromMemory(w, outBytes, bytes, format, initialCodexLastTotal)
     })
   }
 

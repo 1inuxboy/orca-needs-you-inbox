@@ -790,4 +790,465 @@ describe('Incremental File Cursor & Lazy Token Diagnostics', () => {
       assert.ok(redactedByDiag.length <= 120)
     })
   })
+
+  test('Codex R1 Repro P0-1: larger full-file overwrite ([1] -> [7,8]) and identical (size, mtimeMs) overwrite ([1,2,3] -> [4,5,6]) reset cursor to 0 without stale steps or stale Codex watermark', async () => {
+    await withTempDir(async (dir) => {
+      const cursor = createIncrementalFileCursor()
+
+      // Repro A1 (Claude): [line(1)] overwritten with larger [line(7), line(8)] (newSize > oldParsedByteOffset)
+      const claudeOverwritePath = path.join(dir, 'overwrite-larger.jsonl')
+      await fs.writeFile(
+        claudeOverwritePath,
+        makeClaudeJsonlLine({ id: 'msg-1', ts: 1000, input: 1111, output: 11 }) + '\n',
+        'utf8'
+      )
+      const rInitial = await cursor.readAndParse(claudeOverwritePath, 'claude')
+      assert.ok(rInitial)
+      assert.equal(rInitial.steps.length, 1)
+      assert.equal(rInitial.steps[0].uncachedInputTokens, 1111)
+
+      const largerReplacement =
+        [
+          makeClaudeJsonlLine({ id: 'msg-7', ts: 7000, input: 7777, output: 77 }),
+          makeClaudeJsonlLine({ id: 'msg-8', ts: 8000, input: 8888, output: 88 })
+        ].join('\n') + '\n'
+      await fs.writeFile(claudeOverwritePath, largerReplacement, 'utf8')
+      const rAfterLargerOverwrite = await cursor.readAndParse(claudeOverwritePath, 'claude')
+      assert.ok(rAfterLargerOverwrite)
+      assert.equal(rAfterLargerOverwrite.readMode, 'full')
+      assert.deepEqual(
+        rAfterLargerOverwrite.steps.map((s) => s.uncachedInputTokens),
+        [7777, 8888],
+        'larger overwrite must return [7, 8] and NEVER [1, 8]'
+      )
+
+      // Repro A2 (Codex): larger overwrite must ALSO reset lastTotalTokens watermark
+      const codexOverwritePath = path.join(dir, 'codex-overwrite-larger.jsonl')
+      await fs.writeFile(
+        codexOverwritePath,
+        [
+          makeCodexMetaLine('codex-old', 'gpt-5-codex'),
+          makeCodexTokenLine({
+            ts: '2026-12-30T01:00:00Z',
+            input: 50_000,
+            cachedInput: 0,
+            output: 1_000,
+            cumulativeTotal: 51_000
+          })
+        ].join('\n') + '\n',
+        'utf8'
+      )
+      const cx1 = await cursor.readAndParse(codexOverwritePath, 'codex')
+      assert.ok(cx1)
+      assert.equal(cx1.steps.length, 1)
+
+      // Overwrite with larger file whose cumulativeTotal starts smaller (2_000, 4_500 < old 51_000)
+      await fs.writeFile(
+        codexOverwritePath,
+        [
+          makeCodexMetaLine('codex-new-rotated', 'gpt-5.3-codex'),
+          makeCodexTokenLine({
+            ts: '2026-12-30T02:00:00Z',
+            input: 1_900,
+            cachedInput: 0,
+            output: 100,
+            cumulativeTotal: 2_000
+          }),
+          makeCodexTokenLine({
+            ts: '2026-12-30T02:01:00Z',
+            input: 2_400,
+            cachedInput: 0,
+            output: 100,
+            cumulativeTotal: 4_500
+          })
+        ].join('\n') + '\n',
+        'utf8'
+      )
+      const cx2 = await cursor.readAndParse(codexOverwritePath, 'codex')
+      assert.ok(cx2)
+      assert.equal(cx2.readMode, 'full')
+      assert.equal(cx2.sessionMetaId, 'codex-new-rotated')
+      assert.deepEqual(
+        cx2.steps.map((s) => s.uncachedInputTokens),
+        [1_900, 2_400],
+        'Codex overwrite must discard old lastTotalTokens watermark'
+      )
+
+      // Repro B: [1,2,3] overwritten with [4,5,6] of IDENTICAL byte length and IDENTICAL mtime (utimes(p, 1, 1))
+      const sameSizePath = path.join(dir, 'same-size-same-mtime.jsonl')
+      const payload123 =
+        [
+          makeClaudeJsonlLine({ id: 'id-1', ts: 1000, input: 1001, output: 10 }),
+          makeClaudeJsonlLine({ id: 'id-2', ts: 2000, input: 1002, output: 20 }),
+          makeClaudeJsonlLine({ id: 'id-3', ts: 3000, input: 1003, output: 30 })
+        ].join('\n') + '\n'
+      const payload456 =
+        [
+          makeClaudeJsonlLine({ id: 'id-4', ts: 4000, input: 1004, output: 40 }),
+          makeClaudeJsonlLine({ id: 'id-5', ts: 5000, input: 1005, output: 50 }),
+          makeClaudeJsonlLine({ id: 'id-6', ts: 6000, input: 1006, output: 60 })
+        ].join('\n') + '\n'
+      assert.equal(
+        Buffer.from(payload123, 'utf8').byteLength,
+        Buffer.from(payload456, 'utf8').byteLength,
+        'fixture payloads must have identical byte length'
+      )
+
+      await fs.writeFile(sameSizePath, payload123, 'utf8')
+      await fs.utimes(sameSizePath, 1, 1)
+      const s123 = await cursor.readAndParse(sameSizePath, 'claude')
+      assert.ok(s123)
+      assert.deepEqual(
+        s123.steps.map((s) => s.uncachedInputTokens),
+        [1001, 1002, 1003]
+      )
+
+      await fs.writeFile(sameSizePath, payload456, 'utf8')
+      await fs.utimes(sameSizePath, 1, 1)
+      const s456 = await cursor.readAndParse(sameSizePath, 'claude')
+      assert.ok(s456)
+      assert.equal(s456.readMode, 'full')
+      assert.deepEqual(
+        s456.steps.map((s) => s.uncachedInputTokens),
+        [1004, 1005, 1006],
+        'same-size same-mtime overwrite must detect boundary digest mismatch and return [4,5,6]'
+      )
+    })
+  })
+
+  test('Codex R1 Repro P0-2: concurrent Promise.all([readAndParse, readAndParse]) on appended anonymous Claude usage lines never mutates shared accumulator or double-counts', async () => {
+    await withTempDir(async (dir) => {
+      const cursor = createIncrementalFileCursor()
+      const anonPath = path.join(dir, 'claude-anon-concurrent.jsonl')
+
+      const makeAnonClaudeLine = (ts: number, input: number, output: number): string =>
+        JSON.stringify({
+          timestamp: ts,
+          message: {
+            model: 'claude-sonnet-4-5',
+            usage: {
+              input_tokens: input,
+              output_tokens: output
+            }
+          }
+        })
+
+      await fs.writeFile(anonPath, makeAnonClaudeLine(1000, 2000, 100) + '\n', 'utf8')
+      const first = await cursor.readAndParse(anonPath, 'claude')
+      assert.ok(first)
+      assert.equal(first.steps.length, 1)
+
+      // Append 1 anonymous line (no message.id) and fire 6 concurrent readAndParse calls
+      await fs.appendFile(anonPath, makeAnonClaudeLine(2000, 3500, 150) + '\n', 'utf8')
+      const t2 = new Date(Date.now() + 2000)
+      await fs.utimes(anonPath, t2, t2)
+
+      const concurrentResults = await Promise.all([
+        cursor.readAndParse(anonPath, 'claude'),
+        cursor.readAndParse(anonPath, 'claude'),
+        cursor.readAndParse(anonPath, 'claude'),
+        cursor.readAndParse(anonPath, 'claude'),
+        cursor.readAndParse(path.join(dir, '.', 'claude-anon-concurrent.jsonl'), 'claude'),
+        cursor.readAndParse(anonPath, 'claude')
+      ])
+
+      for (const res of concurrentResults) {
+        assert.ok(res)
+        assert.equal(res.steps.length, 2, 'every concurrent caller must see exactly 2 steps')
+        assert.deepEqual(
+          res.steps.map((s) => s.uncachedInputTokens),
+          [2000, 3500]
+        )
+      }
+      assert.equal(cursor.getMetrics().incrementalReads, 1)
+    })
+  })
+
+  test('Codex R1 Repro P1: diagnosePipeline memo invalidates on node affiliation/round change, real SQLite WAL+SHM commits invalidate fingerprint cache, and soft-budget aborts never cache partial pipeline badges', async () => {
+    await withTempDir(async (dir) => {
+      const orcaDataDir = path.join(dir, 'orca-data')
+      const claudeDir = path.join(dir, 'claude-projects')
+      const codexDir = path.join(dir, 'codex-sessions')
+      const projDir = path.join(claudeDir, 'proj-p1')
+      await fs.mkdir(orcaDataDir, { recursive: true })
+      await fs.mkdir(projDir, { recursive: true })
+      await fs.mkdir(codexDir, { recursive: true })
+
+      const s1Native = 'aaaaaaaa-1111-4111-8111-111111111111'
+      const s2Native = 'bbbbbbbb-2222-4222-8222-222222222222'
+      const s3Native = 'cccccccc-3333-4333-8333-333333333333'
+      for (const [nid, inp] of [
+        [s1Native, 10_000],
+        [s2Native, 20_000],
+        [s3Native, 30_000]
+      ] as const) {
+        await fs.writeFile(
+          path.join(projDir, `${nid}.jsonl`),
+          makeClaudeJsonlLine({ id: `m-${nid}`, ts: 1_700_000_001_000, input: inp, output: 200 }) +
+            '\n',
+          'utf8'
+        )
+      }
+
+      // Real SQLite DB in WAL mode (`PRAGMA journal_mode=WAL`)
+      const sessDbPath = path.join(orcaDataDir, 'agent-session-domain.db')
+      const sessDb = new DatabaseSync(sessDbPath)
+      sessDb.exec('PRAGMA journal_mode = WAL;')
+      sessDb.exec(`
+        CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT);
+        CREATE TABLE journal_items (
+          ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT,
+          kind TEXT,
+          payload_json TEXT,
+          turn_completed_at TEXT
+        );
+      `)
+      for (const [sid, nid] of [
+        ['sess-1', s1Native],
+        ['sess-2', s2Native],
+        ['sess-3', s3Native]
+      ] as const) {
+        sessDb
+          .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+          .run(
+            sid,
+            JSON.stringify({
+              provider: 'claude',
+              providerHandleChain: [{ handle: { provider: 'claude', sessionId: nid } }],
+              lastTurn: { state: 'settled' }
+            })
+          )
+      }
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-wal-codex',
+          JSON.stringify({
+            provider: 'codex',
+            providerHandleChain: [{ handle: { provider: 'codex', sessionId: 'no-jsonl-yet' } }],
+            lastTurn: { state: 'running' }
+          })
+        )
+      sessDb
+        .prepare(
+          'INSERT INTO journal_items (session_id, kind, payload_json, turn_completed_at) VALUES (?, ?, ?, ?)'
+        )
+        .run(
+          'sess-wal-codex',
+          'turn',
+          JSON.stringify({
+            contextUsage: { used: { usage: { inputTokens: 8_000, outputTokens: 200 } } }
+          }),
+          '2026-12-30T03:00:01Z'
+        )
+
+      // 1. Affiliation & round change invalidates diagnosePipeline memo even when bill file & pipelineKey are unchanged
+      const engine = createTokenDiagnosticsEngine({
+        sources: { orcaDataDir, claudeProjectsDir: claudeDir, codexSessionsDir: codexDir }
+      })
+
+      const targetRound1: TokenPipelineTarget = {
+        pipelineKey: 'task:AFF-MEMO',
+        taskKey: 'AFF-MEMO',
+        title: 'Affiliation Memo Test',
+        isCompleted: false,
+        relayChain: [
+          {
+            nodeId: 'bot-a:1',
+            roleKind: 'bot',
+            botId: 'bot-alpha',
+            displayName: 'AlphaBot',
+            visualState: 'working',
+            round: 1,
+            chatId: 'sess-1',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_000_000,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: 1_700_000_005_000
+      }
+
+      const diagR1 = await engine.diagnosePipeline(targetRound1)
+      assert.equal(diagR1.botSummaries?.[0]?.botId, 'bot-alpha')
+      assert.equal(diagR1.botSummaries?.[0]?.displayName, 'AlphaBot')
+      assert.deepEqual(diagR1.botSummaries?.[0]?.rounds, [1])
+
+      // Re-affiliate the same sessionId & pipelineKey to BetaBot Round 2 without touching JSONL or SQLite
+      const targetRound2: TokenPipelineTarget = {
+        ...targetRound1,
+        relayChain: [
+          {
+            nodeId: 'bot-b:2',
+            roleKind: 'bot',
+            botId: 'bot-beta',
+            displayName: 'BetaBot',
+            visualState: 'working',
+            round: 2,
+            chatId: 'sess-1',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_000_000,
+            handoffSummary: null,
+            links: []
+          }
+        ]
+      }
+      const hitsBeforeReaff = engine.getMetrics().diagnosisMemoHits ?? 0
+      const diagR2 = await engine.diagnosePipeline(targetRound2)
+      assert.equal(
+        engine.getMetrics().diagnosisMemoHits ?? 0,
+        hitsBeforeReaff,
+        'changed node affiliation/round must NOT hit stale diagnosis memo'
+      )
+      assert.equal(diagR2.botSummaries?.[0]?.botId, 'bot-beta')
+      assert.equal(diagR2.botSummaries?.[0]?.displayName, 'BetaBot')
+      assert.deepEqual(diagR2.botSummaries?.[0]?.rounds, [2])
+
+      // 2. Live WAL commit without closing/checkpointing main .db invalidates SQLite fingerprint cache immediately
+      const walTarget: TokenPipelineTarget = {
+        pipelineKey: 'task:WAL-LIVE',
+        taskKey: 'WAL-LIVE',
+        title: 'Live WAL Update',
+        isCompleted: false,
+        relayChain: [
+          {
+            nodeId: 'w:1',
+            roleKind: 'bot',
+            botId: 'bot-w',
+            displayName: 'WalBot',
+            visualState: 'working',
+            round: 1,
+            chatId: 'sess-wal-codex',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_000_000,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: 1_700_000_005_000
+      }
+      const walPoll1 = await engine.collectPipelineBadges([walTarget], {})
+      assert.equal(walPoll1.badgesByPipelineKey.get('task:WAL-LIVE')?.llmCalls, 1)
+
+      // Append second turn in open WAL connection (writes only to -wal/-shm, main .db uncheckpointed)
+      sessDb
+        .prepare(
+          'INSERT INTO journal_items (session_id, kind, payload_json, turn_completed_at) VALUES (?, ?, ?, ?)'
+        )
+        .run(
+          'sess-wal-codex',
+          'turn',
+          JSON.stringify({
+            contextUsage: { used: { usage: { inputTokens: 14_000, outputTokens: 350 } } }
+          }),
+          '2026-12-30T03:00:09Z'
+        )
+
+      const walPoll2 = await engine.collectPipelineBadges([walTarget], {})
+      assert.equal(
+        walPoll2.badgesByPipelineKey.get('task:WAL-LIVE')?.llmCalls,
+        2,
+        'uncheckpointed WAL commit must invalidate SQLite fingerprint cache and reflect turn 2'
+      )
+      sessDb.close()
+
+      // 3. Soft-budget abort mid-pipeline (after 1 of 3 candidate sessions) must NEVER cache partial 1-session badge
+      let ticks = 0
+      const budgetClockValues = [0, 0, 0, 0, 5, 25, 25, 25]
+      const tightBudgetEngine = createTokenDiagnosticsEngine({
+        sources: { orcaDataDir, claudeProjectsDir: claudeDir, codexSessionsDir: codexDir },
+        softBudgetMs: 10,
+        now: () => {
+          const v = budgetClockValues[Math.min(ticks, budgetClockValues.length - 1)]
+          ticks++
+          return 1_700_000_100_000 + v
+        }
+      })
+
+      const multiSessionTarget: TokenPipelineTarget = {
+        pipelineKey: 'task:MULTI-BUDGET',
+        taskKey: 'MULTI-BUDGET',
+        title: 'Multi Session Soft Budget',
+        isCompleted: true,
+        relayChain: [
+          {
+            nodeId: 'n1',
+            roleKind: 'bot',
+            botId: 'b1',
+            displayName: 'B1',
+            visualState: 'completed',
+            round: 1,
+            chatId: 'sess-1',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_000_000,
+            handoffSummary: null,
+            links: []
+          },
+          {
+            nodeId: 'n2',
+            roleKind: 'bot',
+            botId: 'b2',
+            displayName: 'B2',
+            visualState: 'completed',
+            round: 2,
+            chatId: 'sess-2',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_001_000,
+            handoffSummary: null,
+            links: []
+          },
+          {
+            nodeId: 'n3',
+            roleKind: 'bot',
+            botId: 'b3',
+            displayName: 'B3',
+            visualState: 'completed',
+            round: 3,
+            chatId: 'sess-3',
+            chatAvailable: true,
+            handedOffAt: 1_700_000_002_000,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: 1_700_000_010_000
+      }
+
+      const abortedPoll = await tightBudgetEngine.collectPipelineBadges(
+        [multiSessionTarget],
+        {}
+      )
+      assert.equal(
+        abortedPoll.badgesByPipelineKey.has('task:MULTI-BUDGET'),
+        false,
+        'soft-budget abort mid-pipeline must NOT emit partial 1-of-3 badge'
+      )
+      assert.equal(
+        Object.keys(abortedPoll.nextPersistedCache).length,
+        0,
+        'soft-budget abort mid-pipeline must NOT persist partial target cache updates'
+      )
+      assert.equal(abortedPoll.cacheChanged, false)
+
+      // Subsequent poll with normal budget evaluates all 3/3 sessions completely (10k + 20k + 30k = 60k input)
+      const fullBudgetEngine = createTokenDiagnosticsEngine({
+        sources: { orcaDataDir, claudeProjectsDir: claudeDir, codexSessionsDir: codexDir },
+        softBudgetMs: 5_000
+      })
+      const completePoll = await fullBudgetEngine.collectPipelineBadges(
+        [multiSessionTarget],
+        abortedPoll.nextPersistedCache
+      )
+      const completeBadge = completePoll.badgesByPipelineKey.get('task:MULTI-BUDGET')
+      assert.ok(completeBadge)
+      assert.equal(completeBadge.llmCalls, 3)
+      assert.equal(completeBadge.totalInputTokens, 60_000)
+      assert.equal(Object.keys(completePoll.nextPersistedCache).length, 3)
+    })
+  })
 })
