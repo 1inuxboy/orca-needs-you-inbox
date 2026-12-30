@@ -5585,7 +5585,7 @@ export function createTokenDiagnosticsEngine(deps: {
             ? candidate.timeWindows
                 .map(
                   (w) =>
-                    `${w.stableKey}@${w.startMs}..${w.endMs}:${w.isOpenEnded ? 1 : 0}`
+                    `${w.stableKey}@${w.startMs}..${w.isOpenEnded ? 'open' : w.endMs}`
                 )
                 .join(',')
             : 'nowin'

@@ -1663,11 +1663,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         nowMs: prePollNow,
         forceFull: execCtx?.forceFull === true,
         activeWorkerBotIds,
-        externalWakeBotIds
+        externalWakeBotIds,
+        execCtx
       })
-      if (botPollPlan.coldSkippedBotIds.size > 0) {
-        execCtx?.markUsedColdCache()
-      }
 
       for (const cached of botPollPlan.cachedBots) {
         succeededBotIds.add(cached.bot.id)
@@ -1694,7 +1692,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             () => effectivePollBudgetMs,
             pollTargetEnv
           )
-          if (disposed || lifecycleController.signal.aborted) {
+          if (disposed || lifecycleController.signal.aborted || pollEnvEpoch !== envEpoch) {
             return
           }
           pollScheduler.recordBotPollSuccess({
@@ -1715,10 +1713,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             botClosedPairs.push({ bot, rawItem })
           }
         } catch (err) {
-          pollScheduler.recordBotPollFailure(pollTargetEnv, bot.id)
-          if (disposed || lifecycleController.signal.aborted) {
+          if (disposed || lifecycleController.signal.aborted || pollEnvEpoch !== envEpoch) {
             return
           }
+          pollScheduler.recordBotPollFailure(pollTargetEnv, bot.id)
           if (checkBudgetExceeded() || signal.aborted) {
             budgetExceeded = true
             return
@@ -2082,7 +2080,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
                 )
                 if (chats !== null) {
                   chatsByBotId.set(bot.id, chats)
-                  pollScheduler.recordBotChats(pollTargetEnv, bot.id, chats)
+                  if (!disposed && !lifecycleController.signal.aborted && pollEnvEpoch === envEpoch) {
+                    pollScheduler.recordBotChats(pollTargetEnv, bot.id, chats)
+                  }
                 }
                 if (warning) {
                   partialWarnings.push(warning)

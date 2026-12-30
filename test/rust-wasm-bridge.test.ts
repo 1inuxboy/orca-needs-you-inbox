@@ -1,4 +1,6 @@
+import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
+import * as path from 'node:path'
 import { assert, describe, test } from 'orca/testing'
 
 import {
@@ -47,7 +49,7 @@ function buildDeeplyNestedArrayJson(depth: number, leaf: string = '"leaf"'): str
 }
 
 describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
-  test('loads compiled src/needs_you_core.wasm synchronously (< 250 KB) and independently of process.cwd()', () => {
+  test('loads compiled src/needs_you_core.wasm synchronously (< 250 KB) and ignores untrusted files in process.cwd()', async () => {
     assert.equal(
       isRustWasmLoaded(),
       true,
@@ -61,21 +63,31 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
       `Expected WASM binary < 250 KB, got ${(byteLen / 1024).toFixed(2)} KB`
     )
 
-    // Verify cwd independence: loading a fresh engine from os.tmpdir() still resolves needs_you_core.wasm via import.meta.url
+    // Verify cwd independence & untrusted-cwd immunity: even if process.cwd() contains corrupt
+    // `needs_you_core.wasm` and `src/needs_you_core.wasm`, authoritative `import.meta.url` wins.
     const procWithChdir = process as unknown as { cwd(): string; chdir?(dir: string): void }
     if (typeof procWithChdir.chdir === 'function') {
       const origCwd = procWithChdir.cwd()
+      const bogusDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wasm-cwd-guard-'))
       try {
-        procWithChdir.chdir(os.tmpdir())
+        await fs.mkdir(path.join(bogusDir, 'src'), { recursive: true })
+        await fs.writeFile(path.join(bogusDir, 'needs_you_core.wasm'), 'CORRUPT_WASM_ROOT', 'utf8')
+        await fs.writeFile(
+          path.join(bogusDir, 'src', 'needs_you_core.wasm'),
+          'CORRUPT_WASM_SRC',
+          'utf8'
+        )
+        procWithChdir.chdir(bogusDir)
         const cwdIndependentEngine = createRustWasmEngine()
         assert.equal(
           cwdIndependentEngine.isWasmLoaded,
           true,
-          `Expected WASM load to succeed from os.tmpdir(), got: ${cwdIndependentEngine.loadError}`
+          `Expected WASM load to succeed from bogus cwd, got: ${cwdIndependentEngine.loadError}`
         )
         assert.equal(cwdIndependentEngine.hashSnapshotFnv1a64('foobar'), '85944171f73967e8')
       } finally {
         procWithChdir.chdir(origCwd)
+        await fs.rm(bogusDir, { recursive: true, force: true })
       }
     }
   })
@@ -337,6 +349,131 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
     assert.equal(truncLoneWasm, truncLoneJs)
     assert.equal(hasUnpairedUtf16Surrogate(truncLoneWasm), false)
     assert.equal(truncLoneWasm.length, 120)
+  })
+
+  test('regression (R2 P0 & P1): Codex zero-usage watermark + A->B->omitted model sync across fallback, \\uXXXX-escaped JSON keys, and unquoted backslash-escaped secrets', () => {
+    const ultraDeep2500 = buildDeeplyNestedArrayJson(2500, '7')
+
+    // 1. P0: Codex zero-usage cumulative total_tokens=10 followed by 2500-deep fallback total_tokens=10,
+    // PLUS model sequence `model-A` (session_meta) -> `model-B` (2500-deep fallback step) -> omitted (normal WASM step)
+    const codexInterleavedJsonl = [
+      JSON.stringify({
+        type: 'session_meta',
+        payload: { id: 'codex-r2-sync', model: 'model-A' }
+      }),
+      // Zero-usage line advances cumulative watermark to 10 without emitting a step
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-22T10:00:01.000Z',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { total_tokens: 10 },
+            last_token_usage: { input_tokens: 0, output_tokens: 0 }
+          }
+        }
+      }),
+      // 2500-deep line with same cumulative total_tokens=10 MUST be deduplicated (not double-counted!)
+      `{"type":"event_msg","timestamp":"2026-12-22T10:00:02.000Z","ultra":${ultraDeep2500},"payload":{"type":"token_count","info":{"model":"model-X","total_token_usage":{"total_tokens":10},"last_token_usage":{"input_tokens":5,"output_tokens":5}}}}`,
+      // 2500-deep line advancing total_tokens=50 and switching model to `model-B`
+      `{"type":"event_msg","timestamp":"2026-12-22T10:00:03.000Z","ultra":${ultraDeep2500},"payload":{"type":"token_count","info":{"model":"model-B","total_token_usage":{"total_tokens":50},"last_token_usage":{"input_tokens":30,"output_tokens":10}}}}`,
+      // Normal WASM line with model OMITTED must inherit `model-B` (NOT revert to `model-A`!)
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-22T10:00:04.000Z',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { total_tokens: 90 },
+            last_token_usage: { input_tokens: 35, output_tokens: 5 }
+          }
+        }
+      })
+    ].join('\n')
+
+    const codexExpected = parseCodexJsonlContent(codexInterleavedJsonl)
+    const codexWasmScan = scanJsonlChunk(codexInterleavedJsonl, 'codex', {
+      flushTrailingLine: true
+    })
+    assert.equal(codexWasmScan.engine, 'wasm')
+    assert.equal(codexWasmScan.nextCodexLastTotalTokens, 90)
+    const codexFast = accumulateScannedJsonlRecords(
+      codexWasmScan.records,
+      'codex',
+      codexWasmScan.engine
+    )
+    assert.equal(codexFast.steps.length, 2, 'zero-usage total_tokens=10 watermark must suppress duplicate fallback step')
+    assert.equal(codexFast.steps[0].logModel, 'model-B')
+    assert.equal(codexFast.steps[1].logModel, 'model-B', 'omitted model after fallback B must stay model-B, not revert to model-A')
+    assert.deepEqual(codexFast.steps, codexExpected.steps)
+    assert.equal(codexFast.logModel, codexExpected.logModel)
+
+    // Also verify pure-WASM Codex path (without 2500-deep fallback) on the exact same watermark + A->B->omitted rules
+    const codexPureWasmJsonl = codexInterleavedJsonl.replaceAll(`"ultra":${ultraDeep2500},`, '')
+    const codexPureExpected = parseCodexJsonlContent(codexPureWasmJsonl)
+    const codexPureFast = parseJsonlTranscriptFast(codexPureWasmJsonl, 'codex')
+    assert.deepEqual(codexPureFast.steps, codexPureExpected.steps)
+    assert.equal(codexPureFast.logModel, 'model-B')
+
+    // 2. P1: `\uXXXX`-escaped JSON key names & enum values across Claude, Codex, and Antigravity
+    const claudeEscapedKeys =
+      '{"timestamp":"2026-12-22T10:00:01.000Z","m\\u0065ssage":{"id":"msg_esc_1","model":"claude-sonnet-4-6","us\\u0061ge":{"input_\\u0074okens":420,"output_tokens":80}}}\n'
+    assert.deepEqual(
+      parseJsonlTranscriptFast(claudeEscapedKeys, 'claude').steps,
+      parseClaudeJsonlContent(claudeEscapedKeys).steps
+    )
+    assert.equal(parseJsonlTranscriptFast(claudeEscapedKeys, 'claude').steps.length, 1)
+
+    const codexEscapedKeys = [
+      '{"type":"session_\\u006deta","payload":{"id":"codex-esc-1","model":"gpt-5-codex"}}',
+      '{"type":"event_msg","timestamp":"2026-12-22T10:01:00.000Z","payload":{"type":"token_\\u0063ount","info":{"total_token_usage":{"total_tokens":500},"last_token_\\u0075sage":{"input_tokens":400,"output_tokens":100}}}}'
+    ].join('\n')
+    const codexEscFast = parseJsonlTranscriptFast(codexEscapedKeys, 'codex')
+    const codexEscExpected = parseCodexJsonlContent(codexEscapedKeys)
+    assert.equal(codexEscFast.steps.length, 1)
+    assert.equal(codexEscFast.sessionMetaId, 'codex-esc-1')
+    assert.deepEqual(codexEscFast.steps, codexEscExpected.steps)
+
+    const agyEscapedKeys =
+      '{"type":"PLANNER_\\u0052ESPONSE","step_index":0,"created_at":"2026-12-23T02:00:10Z","model":"gemini-3-pro","input_\\u0074okens":700,"cache_\\u0072ead_tokens":1300,"output_\\u0074okens":90}\n'
+    assert.deepEqual(
+      parseJsonlTranscriptFast(agyEscapedKeys, 'antigravity').steps,
+      parseAntigravityTranscriptJsonl(agyEscapedKeys).steps
+    )
+    assert.equal(parseJsonlTranscriptFast(agyEscapedKeys, 'antigravity').steps.length, 1)
+
+    // 3. P1: Unquoted backslash-escaped spaces & delimiters in CLI flags, key=val assignments, and Authorization
+    const home = '/Users/dev'
+    const unquotedCliEsc = 'cli --password secret\\ tail123 --api-key=tok\\;part2 --user bob'
+    assert.equal(
+      redactSensitiveText(unquotedCliEsc, home, 200),
+      'cli --password [REDACTED] --api-key=[REDACTED] --user bob'
+    )
+    assert.equal(
+      redactSensitiveTextJsFallback(unquotedCliEsc, home, 200),
+      'cli --password [REDACTED] --api-key=[REDACTED] --user bob'
+    )
+
+    const unquotedAssignEsc =
+      'password=secret\\ tail123 secret=alpha\\,beta456, pwd=ends_with_bs\\\\ next=ok'
+    assert.equal(
+      redactSensitiveText(unquotedAssignEsc, home, 200),
+      'password=[REDACTED] secret=[REDACTED], pwd=[REDACTED] next=ok'
+    )
+    assert.equal(
+      redactSensitiveTextJsFallback(unquotedAssignEsc, home, 200),
+      'password=[REDACTED] secret=[REDACTED], pwd=[REDACTED] next=ok'
+    )
+
+    const unquotedAuthEsc = 'Authorization: Basic cred\\ tail789; status=200'
+    assert.equal(
+      redactSensitiveText(unquotedAuthEsc, home, 200),
+      'Authorization: [REDACTED]; status=200'
+    )
+    assert.equal(
+      redactSensitiveTextJsFallback(unquotedAuthEsc, home, 200),
+      'Authorization: [REDACTED]; status=200'
+    )
   })
 
   test('scanJsonlChunk & parseJsonlTranscriptFast match existing Antigravity, Claude Code, and Codex parsers 100%', () => {

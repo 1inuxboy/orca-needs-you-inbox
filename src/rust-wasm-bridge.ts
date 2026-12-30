@@ -22,6 +22,10 @@ export type ScanJsonlChunkOptions = {
    * Defaults to `-1`.
    */
   codexLastTotalTokens?: number
+  /**
+   * Optional inherited Codex model carried from a prior incremental chunk.
+   */
+  codexInitialModel?: string | null
 }
 
 export type ScannedTokenUsageRecord = {
@@ -310,25 +314,21 @@ function stringifyUnknownForRedaction(rawInput: unknown): string {
 function resolveCandidateWasmPaths(): string[] {
   const candidates: string[] = []
   try {
+    // Authoritative module-relative path (immune to arbitrary process.cwd() changes)
+    const directUrlPath = fileURLToPath(new URL('./needs_you_core.wasm', import.meta.url))
+    candidates.push(directUrlPath)
+
+    // Bounded bundle fallback ONLY if executing from inside `<pluginRoot>/.orca/...`
     const selfFile = fileURLToPath(import.meta.url)
-    let dir = path.dirname(selfFile)
-    candidates.push(path.join(dir, 'needs_you_core.wasm'))
-    for (let depth = 0; depth < 4; depth++) {
-      candidates.push(path.join(dir, 'src', 'needs_you_core.wasm'))
-      candidates.push(path.join(dir, 'needs_you_core.wasm'))
-      const parent = path.dirname(dir)
-      if (parent === dir) break
-      dir = parent
+    const normalizedSelf = path.normalize(selfFile)
+    const orcaMarker = `${path.sep}.orca${path.sep}`
+    const markerIdx = normalizedSelf.lastIndexOf(orcaMarker)
+    if (markerIdx > 0) {
+      const pluginRoot = normalizedSelf.slice(0, markerIdx)
+      candidates.push(path.join(pluginRoot, 'src', 'needs_you_core.wasm'))
     }
   } catch {
     // ignore URL resolution error in synthetic environments
-  }
-  try {
-    const cwd = process.cwd()
-    candidates.push(path.resolve(cwd, 'src', 'needs_you_core.wasm'))
-    candidates.push(path.resolve(cwd, 'needs_you_core.wasm'))
-  } catch {
-    // ignore
   }
   return Array.from(new Set(candidates))
 }
@@ -485,6 +485,69 @@ function isWordBoundaryJs(s: string, pos: number): boolean {
   return left !== right
 }
 
+function isUnquotedSecretDelimJs(
+  ch: string,
+  stopOnParen: boolean,
+  stopOnBrace: boolean
+): boolean {
+  return (
+    ch === ' ' ||
+    ch === '"' ||
+    ch === "'" ||
+    ch === ';' ||
+    ch === ',' ||
+    ch === '&' ||
+    (stopOnParen && ch === ')') ||
+    (stopOnBrace && ch === '}')
+  )
+}
+
+function scanUnquotedSecretEndJs(
+  s: string,
+  start: number,
+  stopOnParen: boolean,
+  stopOnBrace: boolean
+): number {
+  let e = start
+  while (e < s.length) {
+    const c = s[e]
+    if (c === '\\') {
+      if (e + 1 >= s.length) {
+        e++
+        break
+      }
+      const next = s[e + 1]
+      if (next === '\\') {
+        e += 2
+        continue
+      }
+      if (next === ' ') {
+        const startsLongFlag = e + 3 < s.length && s[e + 2] === '-' && s[e + 3] === '-'
+        if (e + 2 < s.length && s[e + 2] !== ' ' && !startsLongFlag) {
+          e += 2
+          continue
+        }
+        e++
+        break
+      }
+      if (next === '"' || next === "'") {
+        if (e + 2 < s.length && !isUnquotedSecretDelimJs(s[e + 2], stopOnParen, stopOnBrace)) {
+          e += 2
+          continue
+        }
+        break
+      }
+      e += 2
+      continue
+    }
+    if (isUnquotedSecretDelimJs(c, stopOnParen, stopOnBrace)) {
+      break
+    }
+    e++
+  }
+  return e
+}
+
 const CLI_SECRET_KEY_RE =
   /^[A-Za-z0-9_-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret)$/i
 
@@ -512,13 +575,11 @@ function replaceAuthorizationJs(s: string): string {
           if (valEnd < 0) {
             const schemeMatch = /^(?:Bearer|Basic|Digest|Token) +/i.exec(s.slice(valStart))
             const afterScheme = valStart + (schemeMatch ? schemeMatch[0].length : 0)
-            let e = afterScheme
-            while (e < s.length && !' "\';,&}'.includes(s[e])) e++
+            const e = scanUnquotedSecretEndJs(s, afterScheme, false, true)
             if (e > afterScheme) {
               valEnd = e
             } else {
-              let e2 = valStart
-              while (e2 < s.length && !' "\';,&}'.includes(s[e2])) e2++
+              const e2 = scanUnquotedSecretEndJs(s, valStart, false, true)
               if (e2 > valStart) valEnd = e2
             }
           }
@@ -584,8 +645,7 @@ function matchCliFlagValueJs(s: string, valStart: number, allowDoubleDash: boole
   const qEnd = scanQuotedSecretEndJs(s, valStart)
   if (qEnd > valStart) return qEnd
   if (!allowDoubleDash && s.startsWith('--', valStart)) return -1
-  let e = valStart
-  while (e < s.length && !' "\';,&)'.includes(s[e])) e++
+  const e = scanUnquotedSecretEndJs(s, valStart, true, false)
   return e > valStart ? e : -1
 }
 
@@ -653,8 +713,7 @@ function replaceUnquotedSecretAssignmentsJs(s: string): string {
           if (sepEnd < s.length) {
             let valEnd = scanQuotedSecretEndJs(s, sepEnd)
             if (valEnd < 0) {
-              let e = sepEnd
-              while (e < s.length && !' "\';,&}'.includes(s[e])) e++
+              const e = scanUnquotedSecretEndJs(s, sepEnd, false, true)
               if (e > sepEnd) valEnd = e
             }
             if (valEnd > sepEnd) {
@@ -833,7 +892,10 @@ export function scanJsonlChunkJsFallback(
   const trailingPartialBytes = chunk.byteLength - consumedBytes
   const records: ScannedJsonlRecord[] = []
   let scannedLineCount = 0
-  let codexLatestModel: string | null = null
+  let codexLatestModel: string | null =
+    typeof options?.codexInitialModel === 'string' && options.codexInitialModel.trim()
+      ? options.codexInitialModel.trim()
+      : null
 
   let lineStart = 0
   while (lineStart < consumedBytes) {
@@ -1251,7 +1313,7 @@ export function createRustWasmEngine(
     totalBytes: number,
     chunkBytes: Uint8Array,
     format: JsonlScanFormat,
-    initialCodexLastTotal: number
+    options?: ScanJsonlChunkOptions
   ): ScanJsonlChunkResult {
     const resPtr = w.get_result_ptr()
     const memBuf = w.memory.buffer
@@ -1263,13 +1325,28 @@ export function createRustWasmEngine(
     const recordCount = view.getUint32(12, true)
     const wasmCodexLastTotal = view.getFloat64(16, true)
 
-    const records: ScannedJsonlRecord[] = []
+    // Pre-check if any line requested JS fallback (`RECORD_KIND_FALLBACK_LINE`).
+    // Replaying the chunk through the unified sequential JS state machine when a fallback
+    // line is present guarantees 100% single-machine consistency for Codex zero-usage
+    // cumulative watermarks and `A -> B -> omitted` model inheritance.
+    for (let idx = 0; idx < recordCount; idx++) {
+      const kindCode = view.getUint32(HEADER_BYTES + idx * RECORD_BYTES, true)
+      if (kindCode === RECORD_KIND_FALLBACK_LINE) {
+        const replayed = scanJsonlChunkJsFallback(chunkBytes, format, options)
+        return {
+          ...replayed,
+          engine: 'wasm'
+        }
+      }
+    }
+
+    const records: ScannedJsonlRecord[] = new Array(recordCount)
     const poolBase = resPtr + HEADER_BYTES + recordCount * RECORD_BYTES
     const memBytes = getMemU8(w)
-
-    let hasFallbackRecord = false
-    let runningCodexLastTotal = initialCodexLastTotal
-    let runningCodexLatestModel: string | null = null
+    let inheritedCodexModel: string | null =
+      typeof options?.codexInitialModel === 'string' && options.codexInitialModel.trim()
+        ? options.codexInitialModel.trim()
+        : null
 
     const readPoolString = (off: number, len: number): string | null => {
       if (len === 0) return null
@@ -1283,24 +1360,6 @@ export function createRustWasmEngine(
       const lineStartOffset = view.getUint32(base + 8, true)
       const lineEndOffset = view.getUint32(base + 12, true)
 
-      if (kindCode === RECORD_KIND_FALLBACK_LINE) {
-        hasFallbackRecord = true
-        const fb = parseSingleLineJsFallback(
-          chunkBytes,
-          lineStartOffset,
-          lineEndOffset,
-          format,
-          runningCodexLastTotal,
-          runningCodexLatestModel
-        )
-        runningCodexLastTotal = fb.nextLastTotal
-        runningCodexLatestModel = fb.nextLatestModel
-        if (fb.record) {
-          records.push(fb.record)
-        }
-        continue
-      }
-
       const dedupKeyOff = view.getUint32(base + 88, true)
       const dedupKeyLen = view.getUint32(base + 92, true)
       const modelOff = view.getUint32(base + 96, true)
@@ -1310,32 +1369,25 @@ export function createRustWasmEngine(
 
       if (kindCode === RECORD_KIND_SESSION_META) {
         if (rawLogModel) {
-          runningCodexLatestModel = rawLogModel
+          inheritedCodexModel = rawLogModel
         }
-        records.push({
+        records[idx] = {
           kind: 'session_meta',
           lineStartOffset,
           lineEndOffset,
           sessionMetaId: readPoolString(dedupKeyOff, dedupKeyLen),
           logModel: rawLogModel
-        })
+        }
         continue
       }
 
       const cumulativeTotalTokens =
         (flags & FLAG_HAS_CUMULATIVE_TOTAL_TOKENS) !== 0 ? view.getFloat64(base + 80, true) : null
 
-      if (format === 'codex' && cumulativeTotalTokens !== null) {
-        if (cumulativeTotalTokens <= runningCodexLastTotal) {
-          continue
-        }
-        runningCodexLastTotal = cumulativeTotalTokens
-      }
-
       const effectiveLogModel: string | null =
-        format === 'codex' ? (rawLogModel ?? runningCodexLatestModel) : rawLogModel
+        format === 'codex' ? (rawLogModel ?? inheritedCodexModel) : rawLogModel
       if (format === 'codex' && effectiveLogModel) {
-        runningCodexLatestModel = effectiveLogModel
+        inheritedCodexModel = effectiveLogModel
       }
 
       let timestampMs: number | null = null
@@ -1353,7 +1405,7 @@ export function createRustWasmEngine(
         }
       }
 
-      records.push({
+      records[idx] = {
         kind: 'step',
         lineStartOffset,
         lineEndOffset,
@@ -1370,7 +1422,7 @@ export function createRustWasmEngine(
           (flags & FLAG_HAS_VISIBLE_OUTPUT_TOKENS) !== 0 ? view.getFloat64(base + 64, true) : null,
         totalInputTokens: view.getFloat64(base + 72, true),
         logModel: effectiveLogModel
-      })
+      }
     }
 
     return {
@@ -1378,7 +1430,7 @@ export function createRustWasmEngine(
       consumedBytes,
       trailingPartialBytes,
       scannedLineCount,
-      nextCodexLastTotalTokens: hasFallbackRecord ? runningCodexLastTotal : wasmCodexLastTotal,
+      nextCodexLastTotalTokens: wasmCodexLastTotal,
       engine: 'wasm'
     }
   }
@@ -1489,7 +1541,7 @@ export function createRustWasmEngine(
       if (outBytes < HEADER_BYTES) {
         throw new Error(`Unexpected scan_jsonl_chunk result size: ${outBytes}`)
       }
-      return decodeScanResultFromMemory(w, outBytes, bytes, format, initialCodexLastTotal)
+      return decodeScanResultFromMemory(w, outBytes, bytes, format, options)
     })
   }
 

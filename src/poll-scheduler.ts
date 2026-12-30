@@ -327,6 +327,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     usedColdCache: boolean
     hasPotentialColdCache: boolean
     startMutationSeq: number
+    superseded: boolean
     onIdle?: () => void
     supersededTrailings: TrailingState[]
     promise: Promise<TSnapshot>
@@ -457,12 +458,16 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       usedColdCache: false,
       hasPotentialColdCache: potentialCold,
       startMutationSeq,
+      superseded: false,
       onIdle: params.onIdle,
       supersededTrailings: params.inheritedSupersededTrailings
         ? [...params.inheritedSupersededTrailings]
         : [],
       promise: undefined as unknown as Promise<TSnapshot>
     }
+
+    const isCurrentActiveInFlight = (): boolean =>
+      inFlight === state && inFlight.id === runId && !state.superseded
 
     const ctx: PollExecutionContext = {
       get forceFull() {
@@ -475,6 +480,11 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
         return state.startMutationSeq
       },
       updateEnvironment(nextTargetEnvironment: string, nextEpoch: number): void {
+        // Strict ownership guard: once superseded, cancelled, or completed, a stale executor
+        // must NEVER mutate shared scheduler queues (`pendingTrailing` / `inFlight`).
+        if (!isCurrentActiveInFlight()) {
+          return
+        }
         const nextEnvKey = normalizeEnvKey(nextTargetEnvironment)
         state.targetEnvironment = nextEnvKey
         state.epoch = nextEpoch
@@ -496,10 +506,26 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
         }
       },
       markUsedColdCache(): void {
+        if (!isCurrentActiveInFlight()) {
+          return
+        }
         state.usedColdCache = true
         state.hasPotentialColdCache = true
       }
     }
+
+    if (inFlight) {
+      inFlight.superseded = true
+    }
+
+    let resolveTracked!: (value: TSnapshot | PromiseLike<TSnapshot>) => void
+    let rejectTracked!: (reason?: unknown) => void
+    const trackedPromise = new Promise<TSnapshot>((resolve, reject) => {
+      resolveTracked = resolve
+      rejectTracked = reject
+    })
+    state.promise = trackedPromise
+    inFlight = state
 
     metrics.totalRunsStarted += 1
     if (params.isTrailing) {
@@ -518,8 +544,10 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       outcome: { ok: true; value: TSnapshot } | { ok: false; error: unknown }
     ): void => {
       metrics.activeConcurrentRuns = Math.max(0, metrics.activeConcurrentRuns - 1)
+      const wasActiveOwner = isCurrentActiveInFlight()
+      state.superseded = true
       drainSupersededTrailings(state.supersededTrailings, outcome)
-      if (inFlight?.id !== runId) {
+      if (!wasActiveOwner) {
         return
       }
       inFlight = null
@@ -553,19 +581,17 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       state.onIdle?.()
     }
 
-    const trackedPromise = execPromise.then(
+    execPromise.then(
       (value) => {
         handlePostExecution({ ok: true, value })
-        return value
+        resolveTracked(value)
       },
       (error) => {
         handlePostExecution({ ok: false, error })
-        throw error
+        rejectTracked(error)
       }
     )
 
-    state.promise = trackedPromise
-    inFlight = state
     return trackedPromise
   }
 
@@ -677,6 +703,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
   const cancelInFlight = (fallbackResult: TSnapshot): void => {
     if (inFlight) {
       const cancelled = inFlight
+      cancelled.superseded = true
       inFlight = null
       drainSupersededTrailings(cancelled.supersededTrailings, {
         ok: true,
@@ -699,6 +726,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     forceFull: boolean
     activeWorkerBotIds?: ReadonlySet<string>
     externalWakeBotIds?: ReadonlySet<string>
+    execCtx?: PollExecutionContext
   }): BotPollPlan => {
     const envKey = normalizeEnvKey(params.targetEnvironment)
     const botMap = getEnvBotMap(envKey)
@@ -763,9 +791,18 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       botsToPoll.push(bot)
     }
 
-    if (coldSkippedBotIds.size > 0 && inFlight && inFlight.targetEnvironment === envKey) {
-      inFlight.usedColdCache = true
-      inFlight.hasPotentialColdCache = true
+    if (coldSkippedBotIds.size > 0) {
+      if (params.execCtx) {
+        params.execCtx.markUsedColdCache()
+      } else if (
+        inFlight &&
+        !inFlight.superseded &&
+        !inFlight.forceFull &&
+        inFlight.targetEnvironment === envKey
+      ) {
+        inFlight.usedColdCache = true
+        inFlight.hasPotentialColdCache = true
+      }
     }
 
     return {

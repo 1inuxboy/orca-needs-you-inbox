@@ -463,6 +463,101 @@ describe('poll-scheduler unit & 70-bot fleet benchmarks', () => {
       assert.equal(await tail1, 'res-a', 'superseded epoch trailing waiter must never hang')
       assert.equal(s.isInFlight(), false)
     }
+
+    // 6. Codex Round-2 P1 regression:
+    // Stale superseded executor calling `ctx.updateEnvironment` (or `ctx.markUsedColdCache`) late
+    // while a newer run + new-environment `pendingTrailing` are active MUST be a strict no-op on
+    // shared scheduler queues and NEVER hijack the new environment's `pendingTrailing`!
+    {
+      const s = createPollScheduler<string>({ digestSnapshot: (v) => v })
+      let staleCtx!: PollExecutionContext
+      let releaseOldRun!: () => void
+      let releaseNewPrimary!: () => void
+
+      const oldRun = s.runPoll({ targetEnvironment: 'env-old', epoch: 1 }, async (ctx) => {
+        staleCtx = ctx
+        await new Promise<void>((r) => {
+          releaseOldRun = r
+        })
+        return 'old'
+      })
+
+      // Newer run takes over `inFlight` on ('env-new', 2), and a trailing refresh is queued on ('env-new', 2)
+      const newPrimary = s.runPoll({ targetEnvironment: 'env-new', epoch: 2 }, async () => {
+        await new Promise<void>((r) => {
+          releaseNewPrimary = r
+        })
+        return 'new'
+      })
+      const newTrailing = s.runPoll(
+        { targetEnvironment: 'env-new', epoch: 2, stateMutated: true, forceFull: true },
+        async () => 'new'
+      )
+
+      // Stale oldRun wakes up late and attempts to call `ctx.updateEnvironment` & `ctx.markUsedColdCache`!
+      staleCtx.updateEnvironment('env-other', 99)
+      staleCtx.updateEnvironment('env-old', 1)
+      staleCtx.markUsedColdCache()
+      releaseOldRun()
+      assert.equal(await oldRun, 'old')
+
+      // `newPrimary` MUST still own `inFlight` and `newTrailing` MUST still execute on ('env-new', 2) returning 'new'!
+      assert.equal(s.isInFlight(), true, 'stale run completion must not clear active newPrimary inFlight')
+      releaseNewPrimary()
+      const [primaryRes, trailingRes] = await Promise.all([newPrimary, newTrailing])
+      assert.equal(primaryRes, 'new')
+      assert.equal(
+        trailingRes,
+        'new',
+        'stale ctx.updateEnvironment must NEVER hijack new environment pendingTrailing and resolve it with old'
+      )
+      assert.equal(s.isInFlight(), false)
+    }
+
+    // 7. Same stale-executor guard after explicit `cancelInFlight` + new run takeover
+    {
+      const s = createPollScheduler<string>({ digestSnapshot: (v) => v })
+      let cancelledCtx!: PollExecutionContext
+      let releaseCancelled!: () => void
+      let releaseActive!: () => void
+
+      const cancelledRun = s.runPoll({ targetEnvironment: 'env-a', epoch: 1 }, async (ctx) => {
+        cancelledCtx = ctx
+        await new Promise<void>((r) => {
+          releaseCancelled = r
+        })
+        return 'stale-cancelled'
+      })
+      s.cancelInFlight('fallback-cancel')
+
+      const activeRun = s.runPoll(
+        { targetEnvironment: 'env-b', epoch: 2, forceFull: true },
+        async () => {
+          await new Promise<void>((r) => {
+            releaseActive = r
+          })
+          return 'fresh-b-1'
+        }
+      )
+      const activeTrailing = s.runPoll(
+        { targetEnvironment: 'env-b', epoch: 2, stateMutated: true, forceFull: true },
+        async () => 'fresh-b-2'
+      )
+
+      // Cancelled run calls `updateEnvironment` late before settling
+      cancelledCtx.updateEnvironment('env-a', 1)
+      releaseCancelled()
+      assert.equal(await cancelledRun, 'stale-cancelled')
+
+      releaseActive()
+      assert.equal(await activeRun, 'fresh-b-1')
+      assert.equal(
+        await activeTrailing,
+        'fresh-b-2',
+        'cancelled stale ctx.updateEnvironment must not hijack activeTrailing'
+      )
+      assert.equal(s.isInFlight(), false)
+    }
   })
 
   test('Tiered adaptive bot scheduling: 70-bot simulation cuts background CLI spawns by >74%, enforces hot-tier 0-skip rules, honors TTL, and deterministic forceFull bypass', () => {

@@ -1156,18 +1156,23 @@ describe('Incremental File Cursor & Lazy Token Diagnostics', () => {
       )
       sessDb.close()
 
-      // 3. Soft-budget abort mid-pipeline (after 1 of 3 candidate sessions) must NEVER cache partial 1-session badge
-      let ticks = 0
-      const budgetClockValues = [0, 0, 0, 0, 5, 25, 25, 25]
+      // 3. Soft-budget abort TRUE mid-pipeline (AFTER candidate #1 parses with billReads === 1, BEFORE candidate #2)
+      let tightEngineRef: ReturnType<typeof createTokenDiagnosticsEngine> | null = null
+      const baseBudgetClock = 1_700_000_100_000
+      let startObserved = false
       const tightBudgetEngine = createTokenDiagnosticsEngine({
         sources: { orcaDataDir, claudeProjectsDir: claudeDir, codexSessionsDir: codexDir },
         softBudgetMs: 10,
         now: () => {
-          const v = budgetClockValues[Math.min(ticks, budgetClockValues.length - 1)]
-          ticks++
-          return 1_700_000_100_000 + v
+          if (!startObserved) {
+            startObserved = true
+            return baseBudgetClock
+          }
+          const readsSoFar = tightEngineRef ? tightEngineRef.getMetrics().billReads : 0
+          return readsSoFar >= 1 ? baseBudgetClock + 25 : baseBudgetClock + 2
         }
       })
+      tightEngineRef = tightBudgetEngine
 
       const multiSessionTarget: TokenPipelineTarget = {
         pipelineKey: 'task:MULTI-BUDGET',
@@ -1224,6 +1229,11 @@ describe('Incremental File Cursor & Lazy Token Diagnostics', () => {
         {}
       )
       assert.equal(
+        tightBudgetEngine.getMetrics().billReads,
+        1,
+        'candidate #1 MUST parse before softBudgetMs triggers ahead of candidate #2'
+      )
+      assert.equal(
         abortedPoll.badgesByPipelineKey.has('task:MULTI-BUDGET'),
         false,
         'soft-budget abort mid-pipeline must NOT emit partial 1-of-3 badge'
@@ -1249,6 +1259,253 @@ describe('Incremental File Cursor & Lazy Token Diagnostics', () => {
       assert.equal(completeBadge.llmCalls, 3)
       assert.equal(completeBadge.totalInputTokens, 60_000)
       assert.equal(Object.keys(completePoll.nextPersistedCache).length, 3)
+    })
+  })
+
+  test('Codex R2 Repro P0 & P1: 400B-padded middle-of-prefix rewrite ([1]->[7,8] & equal-length utimes), bounded 256B chunk streaming across 64KB hash blocks, and open-ended Home window diagnosePipeline memo stability', async () => {
+    await withTempDir(async (dir) => {
+      // 1. P0: 400+ identical leading bytes AND 400+ identical trailing bytes around a middle mutation
+      const headComment = JSON.stringify({ type: 'log_comment', pad: 'H'.repeat(450) })
+      const tailComment = JSON.stringify({ type: 'log_comment', pad: 'T'.repeat(450) })
+      assert.ok(Buffer.from(headComment, 'utf8').byteLength > 400)
+      assert.ok(Buffer.from(tailComment, 'utf8').byteLength > 400)
+
+      const cursor = createIncrementalFileCursor()
+      const midLargerPath = path.join(dir, 'middle-larger-overwrite.jsonl')
+      await fs.writeFile(
+        midLargerPath,
+        [
+          headComment,
+          makeClaudeJsonlLine({ id: 'mid-1', ts: 1000, input: 1111, output: 10 }),
+          tailComment
+        ].join('\n') + '\n',
+        'utf8'
+      )
+
+      const m1 = await cursor.readAndParse(midLargerPath, 'claude')
+      assert.ok(m1)
+      assert.deepEqual(
+        m1.steps.map((s) => s.uncachedInputTokens),
+        [1111]
+      )
+
+      // Rewrite middle [1] -> [7, 8] while keeping >400B identical prefix AND >400B identical suffix!
+      await fs.writeFile(
+        midLargerPath,
+        [
+          headComment,
+          makeClaudeJsonlLine({ id: 'mid-7', ts: 7000, input: 7777, output: 70 }),
+          makeClaudeJsonlLine({ id: 'mid-8', ts: 8000, input: 8888, output: 80 }),
+          tailComment
+        ].join('\n') + '\n',
+        'utf8'
+      )
+      const m78 = await cursor.readAndParse(midLargerPath, 'claude')
+      assert.ok(m78)
+      assert.equal(m78.readMode, 'full')
+      assert.deepEqual(
+        m78.steps.map((s) => s.uncachedInputTokens),
+        [7777, 8888],
+        '400B-padded middle overwrite [1]->[7,8] must reset to 0 and return [7, 8], NEVER [1, 8]'
+      )
+
+      // Equal-length + identical mtime (utimes(p, 1, 1)) middle rewrite flanked by >400B identical head & tail
+      const midSameLenPath = path.join(dir, 'middle-eq-overwrite.jsonl')
+      const midBodyA = [
+        headComment,
+        makeClaudeJsonlLine({ id: 'eq-1', ts: 1000, input: 1001, output: 10 }),
+        makeClaudeJsonlLine({ id: 'eq-2', ts: 2000, input: 1002, output: 20 }),
+        makeClaudeJsonlLine({ id: 'eq-3', ts: 3000, input: 1003, output: 30 }),
+        tailComment
+      ].join('\n') + '\n'
+      const midBodyB = [
+        headComment,
+        makeClaudeJsonlLine({ id: 'eq-4', ts: 4000, input: 1004, output: 40 }),
+        makeClaudeJsonlLine({ id: 'eq-5', ts: 5000, input: 1005, output: 50 }),
+        makeClaudeJsonlLine({ id: 'eq-6', ts: 6000, input: 1006, output: 60 }),
+        tailComment
+      ].join('\n') + '\n'
+      assert.equal(
+        Buffer.from(midBodyA, 'utf8').byteLength,
+        Buffer.from(midBodyB, 'utf8').byteLength
+      )
+
+      await fs.writeFile(midSameLenPath, midBodyA, 'utf8')
+      await fs.utimes(midSameLenPath, 1, 1)
+      const eqA = await cursor.readAndParse(midSameLenPath, 'claude')
+      assert.ok(eqA)
+      assert.deepEqual(
+        eqA.steps.map((s) => s.uncachedInputTokens),
+        [1001, 1002, 1003]
+      )
+
+      await fs.writeFile(midSameLenPath, midBodyB, 'utf8')
+      await fs.utimes(midSameLenPath, 1, 1)
+      const eqB = await cursor.readAndParse(midSameLenPath, 'claude')
+      assert.ok(eqB)
+      assert.equal(eqB.readMode, 'full')
+      assert.deepEqual(
+        eqB.steps.map((s) => s.uncachedInputTokens),
+        [1004, 1005, 1006],
+        '400B-padded equal-size + utimes(1,1) middle rewrite must detect full rolling digest change'
+      )
+
+      // 2. Bounded small-window chunk streaming (256B stream window across >140KB multi-64KB hash blocks & 4-byte UTF-8 emojis)
+      const smallWindowCursor = createIncrementalFileCursor({ streamChunkBytes: 256 })
+      const streamPath = path.join(dir, 'bounded-stream.jsonl')
+      const streamLines: string[] = []
+      for (let i = 0; i < 220; i++) {
+        streamLines.push(
+          makeClaudeJsonlLine({
+            id: `str-${i}`,
+            ts: 1_700_000_000_000 + i * 1000,
+            input: 1000 + i,
+            cacheRead: 5000,
+            output: 50,
+            note: `流式窗口🚀跨块边界验证-${'p'.repeat(500)}-${i}`
+          })
+        )
+      }
+      const streamInitial = streamLines.join('\n') + '\n'
+      assert.ok(Buffer.from(streamInitial, 'utf8').byteLength > 140 * 1024)
+      await fs.writeFile(streamPath, streamInitial, 'utf8')
+
+      const st1 = await smallWindowCursor.readAndParse(streamPath, 'claude')
+      assert.ok(st1)
+      assert.equal(st1.steps.length, 220)
+
+      // Unchanged hit verifies >2x 64KB rolling hash blocks
+      const stHit = await smallWindowCursor.readAndParse(streamPath, 'claude')
+      assert.ok(stHit)
+      assert.equal(stHit.readMode, 'cache-hit')
+
+      // Append multi-KB chunk (> 256B window) and verify rolling digest stays synchronized across 64KB boundaries
+      const streamAppended =
+        [
+          makeClaudeJsonlLine({
+            id: 'str-220',
+            ts: 1_700_000_500_000,
+            input: 9001,
+            output: 80,
+            note: `追加跨窗口🚀-${'q'.repeat(600)}`
+          }),
+          makeClaudeJsonlLine({
+            id: 'str-221',
+            ts: 1_700_000_501_000,
+            input: 9002,
+            output: 90,
+            note: `追加第二行🚀-${'r'.repeat(600)}`
+          })
+        ].join('\n') + '\n'
+      await fs.appendFile(streamPath, streamAppended, 'utf8')
+      const stInc = await smallWindowCursor.readAndParse(streamPath, 'claude')
+      assert.ok(stInc)
+      assert.equal(stInc.readMode, 'incremental')
+      assert.equal(stInc.steps.length, 222)
+      const stPostIncHit = await smallWindowCursor.readAndParse(streamPath, 'claude')
+      assert.ok(stPostIncHit)
+      assert.equal(stPostIncHit.readMode, 'cache-hit')
+
+      // 3. P1: Open-ended Home Chat window `endMs` advancing with `now()` must NOT thrash `diagnosePipeline` memo
+      const orcaDataDir = path.join(dir, 'orca-open-memo')
+      const claudeDir = path.join(dir, 'claude-open-memo')
+      const codexDir = path.join(dir, 'codex-open-memo')
+      const projDir = path.join(claudeDir, 'proj')
+      await fs.mkdir(orcaDataDir, { recursive: true })
+      await fs.mkdir(projDir, { recursive: true })
+      await fs.mkdir(codexDir, { recursive: true })
+
+      const homeNativeId = '99999999-8888-4777-8666-555555555555'
+      const homeJsonl = path.join(projDir, `${homeNativeId}.jsonl`)
+      const baseTs = 1_700_000_000_000
+      await fs.writeFile(
+        homeJsonl,
+        [
+          makeClaudeJsonlLine({ id: 'h-1', ts: baseTs + 1_000, input: 12_000, output: 200 }),
+          makeClaudeJsonlLine({ id: 'h-2', ts: baseTs + 3_000, input: 18_000, cacheRead: 10_000, output: 300 })
+        ].join('\n') + '\n',
+        'utf8'
+      )
+
+      const sessDb = new DatabaseSync(path.join(orcaDataDir, 'agent-session-domain.db'))
+      sessDb.exec(`
+        CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT);
+        CREATE TABLE journal_items (
+          ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT,
+          kind TEXT,
+          payload_json TEXT,
+          turn_completed_at TEXT
+        );
+      `)
+      sessDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-home-open',
+          JSON.stringify({
+            provider: 'claude',
+            providerHandleChain: [{ handle: { provider: 'claude', sessionId: homeNativeId } }],
+            lastTurn: { state: 'running' }
+          })
+        )
+      sessDb.close()
+
+      let liveClock = baseTs + 10_000
+      const homeEngine = createTokenDiagnosticsEngine({
+        sources: { orcaDataDir, claudeProjectsDir: claudeDir, codexSessionsDir: codexDir },
+        now: () => liveClock
+      })
+
+      const openHomeTarget: TokenPipelineTarget = {
+        pipelineKey: 'task:OPEN-HOME-MEMO',
+        taskKey: 'OPEN-HOME-MEMO',
+        title: 'Open Home Memo Stability',
+        isCompleted: false,
+        homeChatIds: new Set(['sess-home-open']),
+        relayChain: [
+          {
+            nodeId: 'pm:1',
+            roleKind: 'bot',
+            botId: 'bot-pm',
+            displayName: 'PMBot',
+            visualState: 'working',
+            round: 1,
+            chatId: 'sess-home-open',
+            chatAvailable: true,
+            handedOffAt: baseTs,
+            handoffSummary: null,
+            links: []
+          }
+        ],
+        workerPods: [],
+        updatedAt: baseTs + 5_000
+      }
+
+      const d1 = await homeEngine.diagnosePipeline(openHomeTarget)
+      assert.equal(d1.badge.llmCalls, 2)
+      assert.equal(homeEngine.getMetrics().promptSyntheses, 1)
+      assert.equal(homeEngine.getMetrics().diagnosisMemoHits, 0)
+
+      // Advance clock +15s and +45s without transcript changes -> MUST hit diagnosis memo (zero thrashing!)
+      liveClock += 15_000
+      const d2 = await homeEngine.diagnosePipeline(openHomeTarget)
+      liveClock += 30_000
+      const d3 = await homeEngine.diagnosePipeline(openHomeTarget)
+      assert.equal(d2.badge.llmCalls, 2)
+      assert.equal(d3.badge.llmCalls, 2)
+      assert.equal(homeEngine.getMetrics().diagnosisMemoHits, 2)
+      assert.equal(homeEngine.getMetrics().promptSyntheses, 1)
+
+      // Appending a real new turn to open Home Chat JSONL immediately invalidates memo and updates to 3 calls
+      await fs.appendFile(
+        homeJsonl,
+        makeClaudeJsonlLine({ id: 'h-3', ts: liveClock - 1_000, input: 22_000, cacheRead: 16_000, output: 400 }) +
+          '\n',
+        'utf8'
+      )
+      const d4 = await homeEngine.diagnosePipeline(openHomeTarget)
+      assert.equal(d4.badge.llmCalls, 3)
+      assert.equal(homeEngine.getMetrics().promptSyntheses, 2)
     })
   })
 })

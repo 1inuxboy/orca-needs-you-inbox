@@ -484,7 +484,7 @@ pub fn scan_jsonl_chunk_into(
         if trimmed.len() >= 2 && trimmed[0] == b'{' && trimmed[trimmed.len() - 1] == b'}' {
             let outcome = match format {
                 FORMAT_ANTIGRAVITY => {
-                    if prefilter_antigravity(trimmed) {
+                    if prefilter_antigravity(trimmed) || has_ascii_ident_unicode_escape(trimmed) {
                         parse_antigravity_line(
                             trimmed,
                             line_start as u32,
@@ -497,7 +497,9 @@ pub fn scan_jsonl_chunk_into(
                     }
                 }
                 FORMAT_CLAUDE => {
-                    if contains_subslice_fast(trimmed, b"\"usage\"") {
+                    if contains_subslice_fast(trimmed, b"\"usage\"")
+                        || has_ascii_ident_unicode_escape(trimmed)
+                    {
                         parse_claude_line(
                             trimmed,
                             line_start as u32,
@@ -512,6 +514,7 @@ pub fn scan_jsonl_chunk_into(
                 FORMAT_CODEX => {
                     if contains_subslice_fast(trimmed, b"\"token_count\"")
                         || contains_subslice_fast(trimmed, b"\"session_meta\"")
+                        || has_ascii_ident_unicode_escape(trimmed)
                     {
                         parse_codex_line(
                             trimmed,
@@ -604,6 +607,33 @@ fn prefilter_antigravity(line: &[u8]) -> bool {
         || contains_subslice_fast(line, b"PLANNER_RESPONSE")
         || contains_subslice_fast(line, b"planner_response")
         || contains_subslice_fast(line, b"\"usage\"")
+}
+
+/// Detects `\u0020`..`\u007F` printable-ASCII JSON Unicode escapes (such as `"us\u0061ge"` or
+/// `"token_\u0063ount"`) while ignoring `\u0000`..`\u001F` control escapes (such as ANSI `\u001b`
+/// in terminal `tool_result` logs).
+#[inline]
+fn has_ascii_ident_unicode_escape(line: &[u8]) -> bool {
+    if line.len() < 6 {
+        return false;
+    }
+    let mut from = 0usize;
+    while from + 6 <= line.len() {
+        let Some(rel) = find_byte_fast(&line[from..line.len() - 5], b'\\') else {
+            return false;
+        };
+        let pos = from + rel;
+        if line[pos + 1] == b'u'
+            && line[pos + 2] == b'0'
+            && line[pos + 3] == b'0'
+            && matches!(line[pos + 4], b'2'..=b'7')
+            && line[pos + 5].is_ascii_hexdigit()
+        {
+            return true;
+        }
+        from = pos + 1;
+    }
+    false
 }
 
 fn push_pool_str(pool: &mut Vec<u8>, s: &str) -> (u32, u32) {
@@ -2189,6 +2219,66 @@ fn scan_balanced_json_container_end(ib: &[u8], start: usize) -> Option<usize> {
     Some(ib.len())
 }
 
+#[inline]
+fn is_unquoted_secret_delim(b: u8, stop_on_paren: bool, stop_on_brace: bool) -> bool {
+    matches!(b, b' ' | b'"' | b'\'' | b';' | b',' | b'&')
+        || (stop_on_paren && b == b')')
+        || (stop_on_brace && b == b'}')
+}
+
+/// Scans an unquoted secret value starting at `start`, treating backslash-escaped spaces and delimiters
+/// (`\ `, `\;`, `\,`, `\&`, `\)`, `\}`, `\\`, and mid-token `\"` / `\'`) as part of the secret token
+/// (unless `\ ` is at EOF or immediately precedes a `-` CLI flag).
+#[inline]
+fn scan_unquoted_secret_end(
+    ib: &[u8],
+    start: usize,
+    stop_on_paren: bool,
+    stop_on_brace: bool,
+) -> usize {
+    let mut e = start;
+    while e < ib.len() {
+        let c = ib[e];
+        if c == b'\\' {
+            if e + 1 >= ib.len() {
+                e += 1;
+                break;
+            }
+            let next = ib[e + 1];
+            if next == b'\\' {
+                e += 2;
+                continue;
+            }
+            if next == b' ' {
+                let starts_long_flag =
+                    e + 3 < ib.len() && ib[e + 2] == b'-' && ib[e + 3] == b'-';
+                if e + 2 < ib.len() && ib[e + 2] != b' ' && !starts_long_flag {
+                    e += 2;
+                    continue;
+                }
+                e += 1;
+                break;
+            }
+            if next == b'"' || next == b'\'' {
+                if e + 2 < ib.len()
+                    && !is_unquoted_secret_delim(ib[e + 2], stop_on_paren, stop_on_brace)
+                {
+                    e += 2;
+                    continue;
+                }
+                break;
+            }
+            e += 2;
+            continue;
+        }
+        if is_unquoted_secret_delim(c, stop_on_paren, stop_on_brace) {
+            break;
+        }
+        e += 1;
+    }
+    e
+}
+
 fn normalize_ws_and_scan_features(raw: &str, dst: &mut String) -> u32 {
     dst.clear();
     let rb = raw.as_bytes();
@@ -2475,27 +2565,11 @@ fn pass_authorization_header(src: &str, dst: &mut String) -> bool {
                     } else {
                         let scheme_off = match_auth_scheme_prefix(&ib[val_start..]);
                         let after_scheme = val_start + scheme_off;
-                        let mut e = after_scheme;
-                        while e < ib.len()
-                            && !matches!(
-                                ib[e],
-                                b' ' | b'"' | b'\'' | b';' | b',' | b'&' | b'}'
-                            )
-                        {
-                            e += 1;
-                        }
+                        let e = scan_unquoted_secret_end(ib, after_scheme, false, true);
                         if e > after_scheme {
                             Some(e)
                         } else {
-                            let mut e2 = val_start;
-                            while e2 < ib.len()
-                                && !matches!(
-                                    ib[e2],
-                                    b' ' | b'"' | b'\'' | b';' | b',' | b'&' | b'}'
-                                )
-                            {
-                                e2 += 1;
-                            }
+                            let e2 = scan_unquoted_secret_end(ib, val_start, false, true);
                             if e2 > val_start {
                                 Some(e2)
                             } else {
@@ -2704,15 +2778,7 @@ fn match_cli_flag_value(ib: &[u8], val_start: usize, allow_double_dash: bool) ->
     if !allow_double_dash && val_start + 2 <= ib.len() && &ib[val_start..val_start + 2] == b"--" {
         return None;
     }
-    let mut e = val_start;
-    while e < ib.len()
-        && !matches!(
-            ib[e],
-            b' ' | b'"' | b'\'' | b';' | b',' | b'&' | b')'
-        )
-    {
-        e += 1;
-    }
+    let e = scan_unquoted_secret_end(ib, val_start, true, false);
     if e > val_start {
         Some(e)
     } else {
@@ -2823,15 +2889,7 @@ fn pass_unquoted_secret_assignments(src: &str, dst: &mut String) -> bool {
                         let val_end = if let Some(q_end) = scan_quoted_secret_end(ib, sep_end) {
                             Some(q_end)
                         } else {
-                            let mut e = sep_end;
-                            while e < ib.len()
-                                && !matches!(
-                                    ib[e],
-                                    b' ' | b'"' | b'\'' | b';' | b',' | b'&' | b'}'
-                                )
-                            {
-                                e += 1;
-                            }
+                            let e = scan_unquoted_secret_end(ib, sep_end, false, true);
                             if e > sep_end {
                                 Some(e)
                             } else {
