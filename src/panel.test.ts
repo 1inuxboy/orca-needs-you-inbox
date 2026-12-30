@@ -9283,9 +9283,10 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     await ctrl.init()
     await flushMicrotasks()
 
-    // 1. L0 topbar shows unread indicator (2) inside Completed segment; section header shows 2 未阅 + 全部标为已阅
+    // 1. L0 topbar shows unread indicator (2) inside Completed segment; section header shows clickable 2 未读 pill + 全部标为已读
     assert.match(html, /class="telemetry-unread-badge"[^>]*>[\s\S]*?2<\/span>/)
-    assert.ok(html.includes('2 未阅'))
+    assert.ok(html.includes('2 未读'))
+    assert.ok(html.includes('data-action="toggle-completed-unread-only"'))
     assert.ok(html.includes('data-action="mark-all-completed-read"'))
 
     // 2. Unread cards sort ahead of readOld even though unreadSecond has older completedAt
@@ -9294,11 +9295,11 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     const idxReadOld = html.indexOf('completed:task:PROJ-801')
     assert.ok(idxUnreadFresh > 0 && idxUnreadSecond > idxUnreadFresh && idxReadOld > idxUnreadSecond)
 
-    // 3. Unread card renders L1.5 summary state (dot + preview + 展开详情 / 标为已阅); readOld renders L1 compact row
-    assert.match(html, /data-card-key="completed:task:PROJ-802" data-completed-level="summary"/)
+    // 3. Plan A compact result cards: unread has is-unread + dot + ✓ mark-read + incremental summary; read has is-read without ✓
+    assert.match(html, /class="inbox-card card-completed is-unread is-compact" data-card-key="completed:task:PROJ-802" data-completed-level="compact"/)
     assert.ok(html.includes('自动化回归 114/114 全绿通过'))
-    assert.match(html, /data-card-key="completed:task:PROJ-801" data-completed-level="compact"/)
-    assert.equal(html.includes('历史任务完整交付摘要内容'), false, 'read card in L1 compact state hides full L2 body')
+    assert.match(html, /class="inbox-card card-completed is-read is-compact" data-card-key="completed:task:PROJ-801" data-completed-level="compact"/)
+    assert.equal(html.includes('completed-expanded-body'), false, 'collapsed cards hide expanded Node Inspector body')
 
     // 4. Expanding readOld transitions to L2 full detail and persists across 15s refresh
     ctrl.toggleCompletedDetail('task:PROJ-801')
@@ -9308,13 +9309,13 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.equal(ctrl.getState().expandedCompletedByKey['task:PROJ-801'], true)
     assert.match(html, /data-card-key="completed:task:PROJ-801" data-completed-level="detail"/)
 
-    // 5. Expanding unreadFresh triggers auto-mark-read RPC
+    // 5. Expanding unreadFresh triggers auto-mark-read RPC for only that pipelineKey
     ctrl.toggleCompletedDetail('task:PROJ-802')
     await flushMicrotasks()
     assert.deepEqual(markReadCalls[0], { pipelineKeys: ['task:PROJ-802'] })
 
-    // 6. Opening chat on unreadSecond triggers auto-mark-read RPC
-    await ctrl.openChat('bot-dev', 'chat-done-803')
+    // 6. Opening chat on unreadSecond with pipelineKey triggers auto-mark-read RPC for only that pipelineKey
+    await ctrl.openChat('bot-dev', 'chat-done-803', { pipelineKey: 'task:PROJ-803' })
     await flushMicrotasks()
     assert.deepEqual(openChatCalls[0], { botId: 'bot-dev', chatId: 'chat-done-803' })
     assert.deepEqual(markReadCalls[1], { pipelineKeys: ['task:PROJ-803'] })
@@ -9887,7 +9888,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.match(html, /<svg class="zone-chevron-svg" width="12" height="12"[\s\S]*?<span class="zone-status-dot dot-active" aria-hidden="true"><\/span>\s*<span class="zone-title-text">正在执行<\/span>\s*<span class="zone-count">\(1\)<\/span>/)
     assert.match(html, /<span class="zone-status-dot dot-waiting" aria-hidden="true"><\/span>\s*<span class="zone-title-text">等待中<\/span>\s*<span class="zone-count">\(1\)<\/span>/)
     assert.match(html, /<span class="zone-status-dot dot-completed" aria-hidden="true"><\/span>\s*<span class="zone-title-text">已完成<\/span>\s*<span class="zone-count">\(20\)<\/span>/)
-    assert.ok(html.includes('全部标为已阅'))
+    assert.ok(html.includes('全部标为已读'))
 
     // 2. Zero coarse status emojis across the rendered panel HTML
     assert.equal(/[🟠🔵🟢🔴⚪⏳👤⚙️]/.test(html), false, 'Rendered panel must contain zero coarse status/icon emojis')
@@ -10602,5 +10603,436 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
       g.HTMLButtonElement = prevBtn
       g.orca = prevOrca
     }
+  })
+
+  test('Plan A Done zone: compact 2-line cards, smart title/summary dedup, precision jump targets, on-demand inspector, unread filter & scoped/per-pipeline read', async () => {
+    const NOW = 1_781_000_000_000
+    const openChatCalls: Array<{ botId: string; chatId: string }> = []
+    const focusWorkerCalls: Array<Record<string, unknown>> = []
+    const markReadCalls: Array<{ pipelineKeys?: string[]; all?: boolean }> = []
+    let failFocusWorker = false
+
+    // 1. Minimal done Bot Item whose summary duplicates title (with markdown & taskKey) -> Row 3 disappears, no expand button, no green 已完成 text
+    const dedupExactPipe: CompletedPipelineItem = {
+      pipelineKey: 'task:PROJ-A1',
+      taskKey: 'PROJ-A1',
+      title: '[PROJ-A1] 修复登录态刷新竞态',
+      status: 'done',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-shared-home',
+      itemNumber: 675,
+      completedAt: NOW - 60_000,
+      updatedAt: NOW - 60_000,
+      isUnreadCompleted: true,
+      closeNote: '**[PROJ-A1]** #675 修复登录态刷新竞态',
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-shared-home',
+          isHomeChat: true,
+          chatAvailable: true,
+          handedOffAt: NOW - 60_000,
+          handoffSummary: '修复登录态刷新竞态...',
+          outputMarkdown: null,
+          links: []
+        }
+      ]
+    }
+
+    // 2. Bot Item sharing the SAME chatId as dedupExactPipe, with title-prefixed incremental summary + canceled status + closed standalone chat
+    const prefixStripCanceledPipe: CompletedPipelineItem = {
+      pipelineKey: 'task:PROJ-A2',
+      taskKey: 'PROJ-A2',
+      title: '[PROJ-A2] 清理历史缓存键',
+      status: 'canceled',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-shared-home',
+      itemNumber: 676,
+      completedAt: NOW - 120_000,
+      updatedAt: NOW - 120_000,
+      isUnreadCompleted: true,
+      closeNote: '清理历史缓存键：已由运维脚本接管，取消重复任务',
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'canceled',
+          round: 1,
+          chatId: 'chat-shared-home',
+          isHomeChat: false,
+          chatAvailable: false,
+          handedOffAt: NOW - 120_000,
+          handoffSummary: '清理历史缓存键',
+          outputMarkdown: '已由运维脚本接管，取消重复任务',
+          links: []
+        }
+      ]
+    }
+
+    // 3. Bot Item missing chatId (must NEVER guess Home) -> shows gray 无会话
+    const missingChatBotPipe: CompletedPipelineItem = {
+      pipelineKey: 'task:PROJ-A3',
+      taskKey: 'PROJ-A3',
+      title: '[PROJ-A3] 缺失会话 ID 的已完成事项',
+      status: 'done',
+      currentBotId: 'bot-qa',
+      currentBotName: 'qa-bot',
+      currentChatId: null,
+      itemNumber: 677,
+      completedAt: NOW - 180_000,
+      updatedAt: NOW - 180_000,
+      isUnreadCompleted: true,
+      closeNote: '已通过回归验证',
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'bot-qa:1',
+          roleKind: 'bot',
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: null,
+          chatAvailable: false,
+          handedOffAt: NOW - 180_000,
+          handoffSummary: '已通过回归验证',
+          links: []
+        }
+      ]
+    }
+
+    // 4. Standalone Worker with valid non-Home open coordinator chat -> ↗ 会话
+    const workerWithOpenCoordPipe: CompletedPipelineItem = {
+      pipelineKey: 'worker:w-open-coord',
+      taskKey: null,
+      title: '构建脚本性能分析',
+      status: 'done',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-coord-open',
+      itemNumber: null,
+      completedAt: NOW - 240_000,
+      updatedAt: NOW - 240_000,
+      isUnreadCompleted: false,
+      closeNote: '构建耗时降低 35%',
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-coord-open',
+          isHomeChat: false,
+          chatAvailable: true,
+          handedOffAt: NOW - 240_000,
+          handoffSummary: '构建耗时降低 35%',
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-open-coord',
+              status: 'completed',
+              agentName: 'codex',
+              branch: 'perf/build',
+              taskSummary: '构建脚本性能分析',
+              startedAt: NOW - 300_000,
+              settledAt: NOW - 240_000,
+              sessionId: 'orca_session_id:w-1',
+              terminalHandle: null,
+              worktreeId: 'wt-open-coord',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            }
+          ]
+        }
+      ]
+    }
+
+    // 5. Standalone Worker with Home coordinator (forbidden) + uncleaned worktree -> ↗ 工作区 via inbox.focusWorker
+    const workerWithWorktreeOnlyPipe: CompletedPipelineItem = {
+      pipelineKey: 'worker:w-wt-only',
+      taskKey: null,
+      title: '补齐迁移脚本单测',
+      status: 'done',
+      currentBotId: '',
+      currentBotName: 'Worker',
+      currentChatId: null,
+      itemNumber: null,
+      completedAt: NOW - 300_000,
+      updatedAt: NOW - 300_000,
+      isUnreadCompleted: true,
+      closeNote: '新增 12 条边界单测全绿',
+      externalLinks: [],
+      tokenBadge: {
+        pipelineKey: 'worker:w-wt-only',
+        tone: 'healthy',
+        llmCalls: 4,
+        totalInputTokens: 50_000,
+        totalOutputTokens: 3_000,
+        peakContextTokens: 20_000,
+        over200kCalls: 0,
+        cacheHitRate: 85,
+        spikeCount: 0,
+        isEstimated: false,
+        alerts: [],
+        reusedSessionCount: 0
+      },
+      relayChain: [
+        {
+          nodeId: 'worker:1',
+          roleKind: 'bot',
+          botId: null,
+          displayName: 'Worker',
+          visualState: 'completed',
+          round: 1,
+          chatId: null,
+          isHomeChat: true,
+          chatAvailable: false,
+          handedOffAt: NOW - 300_000,
+          handoffSummary: '新增 12 条边界单测全绿',
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-wt-only',
+              status: 'completed',
+              agentName: 'codex',
+              branch: 'test/migration',
+              taskSummary: '补齐迁移脚本单测',
+              startedAt: NOW - 360_000,
+              settledAt: NOW - 300_000,
+              sessionId: 'orca_session_id:w-2',
+              terminalHandle: null,
+              worktreeId: 'wt-migration-1',
+              worktreeCleaned: false,
+              coordinatorUnavailableReason: 'home_chat',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            }
+          ]
+        }
+      ]
+    }
+
+    // 6. Standalone Worker with closed coordinator + cleaned worktree -> gray reason badge, no jump button
+    const workerDisabledPipe: CompletedPipelineItem = {
+      pipelineKey: 'worker:w-disabled',
+      taskKey: null,
+      title: '一次性数据核对脚本',
+      status: 'done',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-coord-closed',
+      itemNumber: null,
+      completedAt: NOW - 400_000,
+      updatedAt: NOW - 400_000,
+      isUnreadCompleted: false,
+      closeNote: null,
+      externalLinks: [],
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-coord-closed',
+          isHomeChat: false,
+          chatAvailable: false,
+          handedOffAt: NOW - 400_000,
+          handoffSummary: null,
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-cleaned',
+              status: 'completed',
+              agentName: 'claude',
+              branch: 'chore/check',
+              taskSummary: '一次性数据核对脚本',
+              startedAt: NOW - 450_000,
+              settledAt: NOW - 400_000,
+              sessionId: 'orca_session_id:w-3',
+              terminalHandle: null,
+              worktreeId: 'wt-cleaned-1',
+              worktreeCleaned: true,
+              coordinatorUnavailableReason: 'chat_closed',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            }
+          ]
+        }
+      ]
+    }
+
+    const snap = makeSnapshot({
+      targetEnvironment: 'desktop',
+      isRemoteEnvironment: true,
+      availableEnvironments: [{ id: 'env-1', name: 'desktop', hostPlatform: 'linux' }],
+      items: [],
+      activePipelines: [],
+      waitingPipelines: [],
+      completedPipelines: [
+        dedupExactPipe,
+        prefixStripCanceledPipe,
+        missingChatBotPipe,
+        workerWithOpenCoordPipe,
+        workerWithWorktreeOnlyPipe,
+        workerDisabledPipe
+      ],
+      unreadCompletedCount: 4,
+      lastSyncedAt: NOW
+    })
+
+    let html = ''
+    const bridge = createFakeFrameBridge({
+      requests: {
+        'inbox.getState': () => snap,
+        'inbox.refresh': () => snap,
+        'inbox.getBotAvatars': () => ({ avatars: {} }),
+        'inbox.openChat': (input) => {
+          openChatCalls.push(input as { botId: string; chatId: string })
+          return { ok: true }
+        },
+        'inbox.focusWorker': (input) => {
+          focusWorkerCalls.push(input as Record<string, unknown>)
+          if (failFocusWorker) {
+            throw new Error('worktree unavailable')
+          }
+          return { ok: true, method: 'worktree' }
+        },
+        'inbox.markCompletedRead': (input) => {
+          const rec = (input ?? {}) as { pipelineKeys?: string[]; all?: boolean }
+          markReadCalls.push(rec)
+          return { ok: true, markedCount: rec.pipelineKeys?.length ?? 0, unreadCompletedCount: 0 }
+        }
+      }
+    })
+
+    const ctrl = createPanelController({
+      orcaApi: bridge.orcaApi,
+      now: () => NOW,
+      onRender: (nextHtml) => {
+        html = nextHtml
+      }
+    })
+    await ctrl.init()
+    await flushMicrotasks()
+
+    const cardChunk = (key: string): string => {
+      const start = html.indexOf(`data-card-key="completed:${key}"`)
+      assert.ok(start >= 0, `Card ${key} must be rendered`)
+      const end = html.indexOf('</article>', start)
+      return html.slice(start, end)
+    }
+
+    // 1. Compact card structure, remote env tag, no inline green 已完成, canceled badge kept
+    const a1Html = cardChunk('task:PROJ-A1')
+    assert.ok(a1Html.includes('completed-unread-dot'), 'unread card renders blue dot')
+    assert.ok(a1Html.includes('completed-env-tag') && a1Html.includes('desktop'), 'remote env tag rendered')
+    assert.ok(a1Html.includes('#675'), 'item number rendered')
+    assert.ok(a1Html.includes('data-action="mark-completed-read"'), 'unread card renders lightweight ✓ button')
+    assert.equal(a1Html.includes('已完成'), false, 'done card must not render inline green 已完成 text')
+    assert.equal(a1Html.includes('展开详情'), false, 'permanent big 展开详情 button must be removed')
+
+    // 2. Smart dedup: A1 summary matches title / truncated title -> Row 3 completely omitted, no expand trigger
+    assert.equal(a1Html.includes('completed-result-row'), false, 'duplicate/truncated summary must omit Row 3 completely')
+    assert.equal(a1Html.includes('data-action="toggle-completed-detail"'), false, 'minimal card with no extra detail omits expand trigger')
+
+    // 3. A2: canceled badge kept, title prefix stripped leaving incremental summary, closed standalone chat still offers ↗ 会话, expand toggle present
+    const a2Html = cardChunk('task:PROJ-A2')
+    assert.ok(a2Html.includes('<span class="completed-canceled-badge">已取消</span>'))
+    assert.ok(a2Html.includes('已由运维脚本接管，取消重复任务'))
+    assert.equal(a2Html.includes('清理历史缓存键：已由运维脚本接管'), false, 'title prefix must be stripped from summary')
+    assert.ok(a2Html.includes('>↗ 会话</button>'))
+    assert.ok(a2Html.includes('>详情 ›</button>'))
+
+    // 4. Precision jump targets
+    assert.ok(a1Html.includes('>↗ 原 Home</button>'), 'Bot Item on Home chat must explicitly label ↗ 原 Home')
+    const a3Html = cardChunk('task:PROJ-A3')
+    assert.ok(a3Html.includes('class="completed-jump-disabled"') && a3Html.includes('无会话'), 'missing chatId Bot Item must never guess Home')
+    assert.equal(a3Html.includes('data-action="open-chat"'), false)
+
+    const wOpenHtml = cardChunk('worker:w-open-coord')
+    assert.ok(wOpenHtml.includes('data-action="open-chat"') && wOpenHtml.includes('>↗ 会话</button>'))
+    assert.equal(wOpenHtml.includes('data-action="mark-completed-read"'), false, 'read card hides ✓ mark-read icon')
+
+    const wWtHtml = cardChunk('worker:w-wt-only')
+    assert.ok(wWtHtml.includes('data-action="focus-worker"') && wWtHtml.includes('>↗ 工作区</button>'))
+    assert.ok(wWtHtml.includes('data-worktree-id="wt-migration-1"'))
+    assert.ok(wWtHtml.includes('token-health-badge'), 'Token health pill remains independent on completed card')
+
+    const wDisabledHtml = cardChunk('worker:w-disabled')
+    assert.ok(wDisabledHtml.includes('class="completed-jump-disabled"') && wDisabledHtml.includes('会话已关闭'))
+    assert.equal(wDisabledHtml.includes('data-action="open-chat"'), false)
+    assert.equal(wDisabledHtml.includes('data-action="focus-worker"'), false)
+
+    // 5. Precise per-pipeline read: openChat on A1 (sharing chat-shared-home with A2) marks ONLY A1, NOT A2!
+    await ctrl.openChat('bot-dev', 'chat-shared-home', { pipelineKey: 'task:PROJ-A1' })
+    await flushMicrotasks()
+    assert.deepEqual(openChatCalls[0], { botId: 'bot-dev', chatId: 'chat-shared-home' })
+    assert.deepEqual(markReadCalls[0], { pipelineKeys: ['task:PROJ-A1'] })
+    const a2AfterA1 = ctrl.getState().snapshot?.completedPipelines?.find((p) => p.pipelineKey === 'task:PROJ-A2')
+    assert.equal(a2AfterA1?.isUnreadCompleted, true, 'sibling item sharing same chatId must remain unread')
+
+    // 6. focusWorker failure must NOT mark read; success marks ONLY that pipelineKey
+    failFocusWorker = true
+    await ctrl.focusWorker({
+      podId: 'pod-wt-only',
+      agentName: 'codex',
+      terminalHandle: null,
+      worktreeId: 'wt-migration-1',
+      workspaceKind: 'worktree',
+      pipelineKey: 'worker:w-wt-only'
+    })
+    assert.equal(markReadCalls.length, 1, 'failed focusWorker must not mark item as read')
+    failFocusWorker = false
+    await ctrl.focusWorker({
+      podId: 'pod-wt-only',
+      agentName: 'codex',
+      terminalHandle: null,
+      worktreeId: 'wt-migration-1',
+      workspaceKind: 'worktree',
+      pipelineKey: 'worker:w-wt-only'
+    })
+    await flushMicrotasks()
+    assert.deepEqual(markReadCalls[1], { pipelineKeys: ['worker:w-wt-only'] })
+
+    // 7. Unread-only pill filter toggle & scoped batch mark-read
+    ctrl.toggleCompletedUnreadOnly()
+    assert.equal(ctrl.getState().completedUnreadOnly, true)
+    assert.equal(html.includes('data-card-key="completed:worker:w-open-coord"'), false, 'read card hidden when unread-only filter is active')
+    assert.ok(html.includes('data-card-key="completed:task:PROJ-A2"'), 'unread card remains visible')
+    assert.ok(html.includes('标当前 2 条已读'), 'scoped batch mark-read button clearly states current filtered count')
+
+    // Combine with Bot filter -> batch markVisibleCompletedRead only marks qa-bot's unread item (A3), NOT dev-bot's A2!
+    ctrl.setBotFilter('bot-qa')
+    assert.ok(html.includes('标当前 1 条已读'))
+    await ctrl.markVisibleCompletedRead()
+    await flushMicrotasks()
+    assert.deepEqual(markReadCalls[2], { pipelineKeys: ['task:PROJ-A3'] })
+    assert.ok(html.includes('当前筛选下已无未读项'), 'shows clear empty-unread hint with show-all button when 0 unread remain')
+    const a2StillUnread = ctrl.getState().snapshot?.completedPipelines?.find((p) => p.pipelineKey === 'task:PROJ-A2')
+    assert.equal(a2StillUnread?.isUnreadCompleted, true, 'filtered batch mark-read must not mark hidden unread items')
+
+    // 8. Dual-theme & responsive CSS guardrails
+    const cssText = await fs.readFile(path.resolve(process.cwd(), 'panel/styles.css'), 'utf8')
+    assert.match(cssText, /\.inbox-card\.card-completed\.is-read[\s\S]*?var\(--ny-surface-2\)/)
+    assert.match(cssText, /\[data-inbox-theme="restrained"\]\s+\.inbox-card\.card-completed\.is-unread/)
+    assert.match(cssText, /@media\s*\(max-width:\s*340px\)[\s\S]*?\.inbox-card\.card-completed/)
+
+    ctrl.dispose()
   })
 })

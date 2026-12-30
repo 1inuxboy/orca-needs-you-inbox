@@ -1013,6 +1013,7 @@ export function createPanelController(options) {
     inFlightAvatarBotIds.clear()
     for (const k of Object.keys(agentsMdContextByPipelineKey)) delete agentsMdContextByPipelineKey[k]
     for (const k of Object.keys(selectedNodeByCardKey)) delete selectedNodeByCardKey[k]
+    completedUnreadOnly = false
     registeredRepos = []
     agentsMdModal = null
     agentsMdPreviewModal = null
@@ -1116,6 +1117,7 @@ export function createPanelController(options) {
   let selectedBotFilter = null
   let searchQuery = ''
   let isBotPillsExpanded = false
+  let completedUnreadOnly = false
   /** @type {Record<string, boolean>} */
   const expandedCompletedByKey = {}
   /** @type {Record<string, string>} */
@@ -3106,6 +3108,7 @@ export function createPanelController(options) {
           data-action="open-chat"
           data-bot-id="${escapeHtml(hasRealBot ? node.botId ?? '' : '')}"
           data-chat-id="${escapeHtml(node.chatId ?? '')}"
+          ${hasChat && params.pipelineKey ? `data-pipeline-key="${escapeHtml(params.pipelineKey)}"` : ''}
           title="${hasChat ? `打开该棒具体会话${closedHint}` : disabledTitle}"
           ${hasChat ? '' : 'disabled'}
         >↗ 打开该会话</button>
@@ -5474,31 +5477,469 @@ export function createPanelController(options) {
   }
 
   /**
-   * @param {CompletedPipelineItem} pipe
+   * @param {string | null | undefined} id
+   * @returns {boolean}
+   */
+  function isRealBotId(id) {
+    return typeof id === 'string' && id.trim().length > 0 && id.trim().toLowerCase() !== 'worker'
+  }
+
+  /**
+   * Cleans raw markdown/summary text into a single readable line.
+   * @param {string} raw
    * @returns {string}
    */
-  function extractCompletedSummaryPreview(pipe) {
+  function cleanSummaryPlainText(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) {
+      return ''
+    }
+    return raw
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+)/gm, '')
+      .replace(/[`*_~]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  }
+
+  /**
+   * Normalizes text for title-vs-summary deduplication comparison (strips markdown, taskKey/item numbers, punctuation, whitespace).
+   * @param {string} text
+   * @param {string | null | undefined} taskKey
+   * @param {number | null | undefined} itemNumber
+   * @returns {string}
+   */
+  function normalizeForSummaryDedup(text, taskKey, itemNumber) {
+    let s = cleanSummaryPlainText(text)
+    if (!s) return ''
+    if (taskKey) {
+      const escapedTk = taskKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      s = s.replace(new RegExp(`\\[\\s*${escapedTk}\\s*\\]`, 'gi'), ' ')
+      s = s.replace(new RegExp(`(^|\\s)${escapedTk}(?=[\\s:：\\-—–·|/]|$)`, 'gi'), ' ')
+    }
+    if (typeof itemNumber === 'number' && Number.isFinite(itemNumber)) {
+      s = s.replace(new RegExp(`(^|\\s)#${itemNumber}(?=[\\s:：\\-—–·|/]|$)`, 'g'), ' ')
+    }
+    return s
+      .replace(/\.{3,}$|…+$/g, '')
+      .replace(/[\s:：\-—–·|/,，。；;!?！？()（）[\]【】'""“”‘’]+/g, ' ')
+      .trim()
+      .toLowerCase()
+  }
+
+  /**
+   * Strips leading taskKey / itemNumber prefixes from a cleaned summary string.
+   * @param {string} text
+   * @param {string | null | undefined} taskKey
+   * @param {number | null | undefined} itemNumber
+   * @returns {string}
+   */
+  function stripLeadingSummaryIds(text, taskKey, itemNumber) {
+    let s = text.trim()
+    let changed = true
+    while (changed && s) {
+      changed = false
+      if (taskKey) {
+        const escapedTk = taskKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const bracketRe = new RegExp(`^\\[\\s*${escapedTk}\\s*\\][\\s:：\\-—–·|/]*`, 'i')
+        const bareRe = new RegExp(`^${escapedTk}[\\s:：\\-—–·|/]+`, 'i')
+        const next1 = s.replace(bracketRe, '').trim()
+        if (next1 !== s) {
+          s = next1
+          changed = true
+          continue
+        }
+        const next2 = s.replace(bareRe, '').trim()
+        if (next2 !== s) {
+          s = next2
+          changed = true
+          continue
+        }
+      }
+      if (typeof itemNumber === 'number' && Number.isFinite(itemNumber)) {
+        const numRe = new RegExp(`^#${itemNumber}(?:[\\s:：\\-—–·|/]+|$)`)
+        const next3 = s.replace(numRe, '').trim()
+        if (next3 !== s) {
+          s = next3
+          changed = true
+          continue
+        }
+      }
+    }
+    return s
+  }
+
+  /**
+   * Strips a leading title prefix from a cleaned summary if present, preserving incremental content.
+   * @param {string} cleaned
+   * @param {readonly string[]} titleVariants
+   * @param {string | null | undefined} taskKey
+   * @param {number | null | undefined} itemNumber
+   * @returns {string}
+   */
+  function stripTitlePrefixFromSummary(cleaned, titleVariants, taskKey, itemNumber) {
+    const candidates = [cleaned, stripLeadingSummaryIds(cleaned, taskKey, itemNumber)]
+    for (const base of candidates) {
+      if (!base) continue
+      const baseLower = base.toLowerCase()
+      for (const variant of titleVariants) {
+        const v = variant.trim()
+        if (!v || base.length <= v.length) continue
+        if (baseLower.startsWith(v.toLowerCase())) {
+          const rest = base.slice(v.length)
+          if (/^[\s:：\-—–·|/,，。；;()（）]/.test(rest)) {
+            const trimmedRest = rest.replace(/^[\s:：\-—–·|/,，。；;]+/, '').trim()
+            return trimmedRest
+          }
+        }
+      }
+    }
+    return cleaned
+  }
+
+  /**
+   * Extracts genuine incremental summary text for a CompletedPipelineItem.
+   * Skips candidates equal to or truncated copies of the title; strips title prefix if present.
+   * Returns empty text if no incremental summary exists (never falls back to title or boilerplate).
+   * @param {CompletedPipelineItem} pipe
+   * @param {string} cleanTitle
+   * @returns {{ text: string; isTruncated: boolean }}
+   */
+  function extractCompletedIncrementalSummary(pipe, cleanTitle) {
+    const rawTitle = typeof pipe.title === 'string' ? pipe.title.trim() : ''
+    const titleVariants = [
+      rawTitle,
+      cleanTitle,
+      stripLeadingSummaryIds(rawTitle, pipe.taskKey, pipe.itemNumber),
+      stripLeadingSummaryIds(cleanTitle, pipe.taskKey, pipe.itemNumber)
+    ].filter((v, idx, arr) => v.length > 0 && arr.indexOf(v) === idx)
+
+    const normTitles = [
+      normalizeForSummaryDedup(rawTitle, pipe.taskKey, pipe.itemNumber),
+      normalizeForSummaryDedup(cleanTitle, pipe.taskKey, pipe.itemNumber)
+    ].filter((v, idx, arr) => v.length > 0 && arr.indexOf(v) === idx)
+
+    /** @type {string[]} */
+    const rawCandidates = []
     if (typeof pipe.closeNote === 'string' && pipe.closeNote.trim()) {
-      return pipe.closeNote.trim()
+      rawCandidates.push(pipe.closeNote.trim())
     }
     const chain = pipe.relayChain ?? []
     for (let i = chain.length - 1; i >= 0; i--) {
       const node = chain[i]
       if (typeof node.handoffSummary === 'string' && node.handoffSummary.trim()) {
-        return node.handoffSummary.trim()
+        rawCandidates.push(node.handoffSummary.trim())
       }
       if (typeof node.outputMarkdown === 'string' && node.outputMarkdown.trim()) {
-        const plain = node.outputMarkdown
-          .replace(/```[\s\S]*?```/g, ' ')
-          .replace(/[#>*_`[\]()]/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim()
-        if (plain) {
-          return plain.length > 140 ? `${plain.slice(0, 140)}…` : plain
+        rawCandidates.push(node.outputMarkdown.trim())
+      }
+    }
+
+    for (const raw of rawCandidates) {
+      const cleaned = cleanSummaryPlainText(raw)
+      if (!cleaned) continue
+
+      const normCand = normalizeForSummaryDedup(cleaned, pipe.taskKey, pipe.itemNumber)
+      if (!normCand) continue
+
+      // 1. Exact duplicate of raw title or clean title
+      if (normTitles.includes(normCand)) {
+        continue
+      }
+
+      // 2. Truncated copy of title (ends with ellipsis or is a prefix of title)
+      const hasEllipsis = /(?:\.{3}|…)\s*$/.test(cleaned)
+      const isPrefixOfTitle = normTitles.some(
+        (nt) => nt.startsWith(normCand) && (hasEllipsis || normCand.length >= 6)
+      )
+      if (isPrefixOfTitle) {
+        continue
+      }
+
+      // 3. Strip leading title prefix if candidate starts with title + separator
+      const stripped = stripTitlePrefixFromSummary(cleaned, titleVariants, pipe.taskKey, pipe.itemNumber)
+      if (!stripped) continue
+      const normStripped = normalizeForSummaryDedup(stripped, pipe.taskKey, pipe.itemNumber)
+      if (!normStripped || normTitles.includes(normStripped)) {
+        continue
+      }
+
+      const isTruncated =
+        stripped.length > 72 || /\r?\n/.test(raw) || /```/.test(raw)
+      return { text: stripped, isTruncated }
+    }
+
+    return { text: '', isTruncated: false }
+  }
+
+  /**
+   * @param {CompletedPipelineItem} pipe
+   * @returns {boolean}
+   */
+  function isStandaloneWorkerCompleted(pipe) {
+    if (pipe.itemNumber !== null && pipe.itemNumber !== undefined) {
+      return false
+    }
+    const chain = pipe.relayChain ?? []
+    const hasPods = chain.some((n) => Array.isArray(n.workerPods) && n.workerPods.length > 0)
+    return hasPods || !isRealBotId(pipe.currentBotId)
+  }
+
+  /**
+   * Resolves the precision jump target for a completed card (Bot Item vs Standalone Worker).
+   * Never guesses Home chat; never triggers agent.resume on sessionId.
+   * @param {CompletedPipelineItem} pipe
+   * @returns {
+   *   | { kind: 'open-chat'; botId: string; chatId: string; label: string; isHomeChat: boolean; title: string }
+   *   | { kind: 'focus-worker'; pod: WorkerPod; label: string; title: string }
+   *   | { kind: 'open-external'; url: string; label: string; title: string }
+   *   | { kind: 'disabled'; label: string; title: string }
+   * }
+   */
+  function resolveCompletedJumpTarget(pipe) {
+    const chain = pipe.relayChain ?? []
+    const botNodes = chain.filter((n) => n.roleKind === 'bot')
+    const allPods = chain.flatMap((n) => (Array.isArray(n.workerPods) ? n.workerPods : []))
+
+    if (!isStandaloneWorkerCompleted(pipe)) {
+      // Bot Item precision jump
+      const primaryNode =
+        (pipe.currentChatId
+          ? botNodes.find((n) => n.chatId === pipe.currentChatId)
+          : null) ??
+        [...botNodes].reverse().find((n) => isRealBotId(n.botId)) ??
+        null
+
+      const botId = isRealBotId(pipe.currentBotId)
+        ? pipe.currentBotId.trim()
+        : isRealBotId(primaryNode?.botId)
+          ? /** @type {string} */ (primaryNode?.botId).trim()
+          : ''
+      const chatId =
+        (typeof pipe.currentChatId === 'string' && pipe.currentChatId.trim()) ||
+        (typeof primaryNode?.chatId === 'string' && primaryNode.chatId.trim()) ||
+        ''
+
+      if (botId && chatId) {
+        const isHomeChat = primaryNode?.isHomeChat === true
+        const chatAvailable = primaryNode ? primaryNode.chatAvailable !== false : true
+        if (isHomeChat) {
+          return {
+            kind: 'open-chat',
+            botId,
+            chatId,
+            label: '↗ 原 Home',
+            isHomeChat: true,
+            title: '打开该事项原属 Home 会话（仅显式点击时打开原 ID）'
+          }
+        }
+        return {
+          kind: 'open-chat',
+          botId,
+          chatId,
+          label: '↗ 会话',
+          isHomeChat: false,
+          title: chatAvailable
+            ? '打开该事项会话'
+            : '打开该事项会话（历史已关闭独立会话，点击尝试唤起）'
+        }
+      }
+
+      // Missing chatId or botId: NEVER guess Home; check named related node or safe link
+      const namedNode =
+        botNodes.find(
+          (n) =>
+            isRealBotId(n.botId) &&
+            typeof n.chatId === 'string' &&
+            n.chatId.trim().length > 0 &&
+            n.isHomeChat !== true
+        ) ??
+        botNodes.find(
+          (n) =>
+            isRealBotId(n.botId) &&
+            typeof n.chatId === 'string' &&
+            n.chatId.trim().length > 0
+        ) ??
+        null
+      if (namedNode && namedNode.botId && namedNode.chatId) {
+        const nodeName = (namedNode.displayName || namedNode.botId).trim()
+        return {
+          kind: 'open-chat',
+          botId: namedNode.botId.trim(),
+          chatId: namedNode.chatId.trim(),
+          label: namedNode.isHomeChat ? `↗ ${nodeName} Home` : `↗ ${nodeName}`,
+          isHomeChat: namedNode.isHomeChat === true,
+          title: `打开关联节点 ${nodeName} 的会话`
+        }
+      }
+
+      const allLinks = [
+        ...(pipe.externalLinks ?? []),
+        ...chain.flatMap((n) => (Array.isArray(n.links) ? n.links : []))
+      ]
+      for (const link of allLinks) {
+        const safeUrl = sanitizeExternalUrl(link?.url)
+        if (safeUrl) {
+          const linkLabel = (typeof link.label === 'string' && link.label.trim()) || '关联链接'
+          return {
+            kind: 'open-external',
+            url: safeUrl,
+            label: `↗ ${linkLabel.length > 14 ? `${linkLabel.slice(0, 14)}…` : linkLabel}`,
+            title: `打开关联链接：${safeUrl}`
+          }
+        }
+      }
+
+      return {
+        kind: 'disabled',
+        label: '无会话',
+        title: '该事项暂无可跳转的会话 ID（不自动猜测 Home）'
+      }
+    }
+
+    // Standalone Worker precision jump
+    const coordNode =
+      (pipe.currentChatId
+        ? botNodes.find((n) => n.chatId === pipe.currentChatId)
+        : null) ??
+      [...botNodes].reverse().find((n) => isRealBotId(n.botId) && n.chatId) ??
+      botNodes[botNodes.length - 1] ??
+      null
+
+    const podReason =
+      allPods.find((p) => p.coordinatorUnavailableReason)?.coordinatorUnavailableReason ?? null
+    const isCoordHome = coordNode?.isHomeChat === true || podReason === 'home_chat'
+    const isCoordClosed =
+      (coordNode ? coordNode.chatAvailable === false : false) || podReason === 'chat_closed'
+
+    let coordBotId = ''
+    let coordChatId = ''
+    if (!isCoordHome && !isCoordClosed && podReason !== 'no_coordinator') {
+      const explicitPodCoord = [...allPods]
+        .reverse()
+        .find(
+          (p) =>
+            !p.coordinatorUnavailableReason &&
+            isRealBotId(p.coordinatorBotId) &&
+            typeof p.coordinatorChatId === 'string' &&
+            p.coordinatorChatId.trim().length > 0
+        )
+      if (explicitPodCoord?.coordinatorBotId && explicitPodCoord?.coordinatorChatId) {
+        coordBotId = explicitPodCoord.coordinatorBotId.trim()
+        coordChatId = explicitPodCoord.coordinatorChatId.trim()
+      } else {
+        const candidateBotId = isRealBotId(coordNode?.botId)
+          ? /** @type {string} */ (coordNode?.botId).trim()
+          : isRealBotId(pipe.currentBotId)
+            ? pipe.currentBotId.trim()
+            : ''
+        const candidateChatId =
+          (typeof coordNode?.chatId === 'string' && coordNode.chatId.trim()) ||
+          (typeof pipe.currentChatId === 'string' && pipe.currentChatId.trim()) ||
+          ''
+        if (candidateBotId && candidateChatId) {
+          coordBotId = candidateBotId
+          coordChatId = candidateChatId
         }
       }
     }
-    return pipe.status === 'canceled' ? '该任务已取消，点击展开查看历史记录。' : '任务已完成，点击展开查看完整接力链与交付详情。'
+
+    if (coordBotId && coordChatId) {
+      return {
+        kind: 'open-chat',
+        botId: coordBotId,
+        chatId: coordChatId,
+        label: '↗ 会话',
+        isHomeChat: false,
+        title: '打开该 Worker 所属协调会话'
+      }
+    }
+
+    // Fallback to uncleaned worktree (focusWorker, never agent.resume)
+    const activeWorktreePod = [...allPods]
+      .reverse()
+      .find(
+        (p) =>
+          p.worktreeCleaned !== true &&
+          typeof p.worktreeId === 'string' &&
+          p.worktreeId.trim().length > 0 &&
+          p.workspaceKind === 'worktree'
+      )
+    if (activeWorktreePod) {
+      return {
+        kind: 'focus-worker',
+        pod: activeWorktreePod,
+        label: '↗ 工作区',
+        title: `激活该 Worker 所在工作区（${activeWorktreePod.worktreeId}）`
+      }
+    }
+
+    // Gray disabled reason badge
+    const hasCleanedWorktree = allPods.some((p) => p.worktreeCleaned === true)
+    if (isCoordClosed) {
+      return {
+        kind: 'disabled',
+        label: '会话已关闭',
+        title: '所属协调会话已关闭且无可用工作区（sessionId 不可直连聚焦）'
+      }
+    }
+    if (isCoordHome) {
+      return {
+        kind: 'disabled',
+        label: '无独立会话',
+        title: '所属为主会话（Home），禁回退主会话且无可用工作区'
+      }
+    }
+    if (hasCleanedWorktree) {
+      return {
+        kind: 'disabled',
+        label: '工作区已清理',
+        title: 'Worker 工作区已清理且无可用协调会话（sessionId 不可直连聚焦）'
+      }
+    }
+    return {
+      kind: 'disabled',
+      label: '不可直连',
+      title: '无可用协调会话或工作区（sessionId 不可直连聚焦）'
+    }
+  }
+
+  /**
+   * Determines whether a completed card has extra detail worth expanding into the Node Inspector.
+   * @param {CompletedPipelineItem} pipe
+   * @param {string} cleanTitle
+   * @param {{ text: string; isTruncated: boolean }} summaryInfo
+   * @returns {boolean}
+   */
+  function canExpandCompletedDetail(pipe, cleanTitle, summaryInfo) {
+    if (summaryInfo.isTruncated) {
+      return true
+    }
+    const chain = pipe.relayChain ?? []
+    if (chain.length > 1) {
+      return true
+    }
+    if ((pipe.externalLinks?.length ?? 0) > 0) {
+      return true
+    }
+    const normRawTitle = normalizeForSummaryDedup(pipe.title || '', pipe.taskKey, pipe.itemNumber)
+    const normCleanTitle = normalizeForSummaryDedup(cleanTitle, pipe.taskKey, pipe.itemNumber)
+    for (const node of chain) {
+      if (Array.isArray(node.links) && node.links.length > 0) {
+        return true
+      }
+      if (Array.isArray(node.workerPods) && node.workerPods.length > 0) {
+        return true
+      }
+      if (typeof node.outputMarkdown === 'string' && node.outputMarkdown.trim()) {
+        const normOut = normalizeForSummaryDedup(node.outputMarkdown, pipe.taskKey, pipe.itemNumber)
+        if (normOut && normOut !== normRawTitle && normOut !== normCleanTitle) {
+          return true
+        }
+      }
+    }
+    return false
   }
 
   /**
@@ -5510,126 +5951,178 @@ export function createPanelController(options) {
     const cardKey = `completed:${pipe.pipelineKey}`
     const chain = pipe.relayChain ?? []
     const cleanTitle = cleanDisplayTitle(pipe.title, pipe.taskKey)
-    const botLabel =
-      (typeof pipe.currentBotName === 'string' && pipe.currentBotName.trim()) ||
-      (typeof pipe.currentBotId === 'string' && pipe.currentBotId.trim()) ||
-      'Bot'
+    const isWorkerCard = isStandaloneWorkerCompleted(pipe)
+    const sourceLabel = isWorkerCard
+      ? (typeof pipe.currentBotName === 'string' &&
+          pipe.currentBotName.trim() &&
+          pipe.currentBotName.trim().toLowerCase() !== 'worker'
+          ? pipe.currentBotName.trim()
+          : 'Worker')
+      : (typeof pipe.currentBotName === 'string' && pipe.currentBotName.trim()) ||
+        (typeof pipe.currentBotId === 'string' && pipe.currentBotId.trim()) ||
+        'Bot'
     const relativeTime = formatRelativeTime(pipe.completedAt, nowMs)
-    const statusText = pipe.status === 'canceled' ? '已取消' : '已完成'
-    const statusTone = pipe.status === 'canceled' ? 'tone-muted' : 'tone-green'
+    const isCanceled = pipe.status === 'canceled'
     const isUnread = pipe.isUnreadCompleted === true
+    const summaryInfo = extractCompletedIncrementalSummary(pipe, cleanTitle)
+    const canExpand = canExpandCompletedDetail(pipe, cleanTitle, summaryInfo)
     const isExpanded = Boolean(expandedCompletedByKey[pipe.pipelineKey])
 
-    // L1.5: Unread completed card defaults to concise summary state with unread dot & quick actions
-    if (!isExpanded && isUnread) {
-      const taskBadge = pipe.taskKey
-        ? `<span class="task-badge tone-green">${escapeHtml(pipe.taskKey)}</span>`
+    const envTagHtml =
+      snapshot && isRemoteEnvSnapshot(snapshot)
+        ? `<span class="completed-env-tag" title="远端环境：${escapeHtml(resolveEnvDisplayName(snapshot))}">${escapeHtml(resolveEnvDisplayName(snapshot))}</span>`
         : ''
-      const numHtml =
-        pipe.itemNumber !== null ? `<span class="item-num">#${pipe.itemNumber}</span>` : ''
-      const previewText = extractCompletedSummaryPreview(pipe)
-      return `
-        <article class="inbox-card card-completed card-completed-unread" data-card-key="${escapeHtml(cardKey)}" data-completed-level="summary">
-          <div class="completed-unread-head">
-            <div class="completed-unread-meta">
-              <span class="completed-unread-dot" aria-label="未阅"></span>
-              <span class="completed-bot-name">${escapeHtml(botLabel)}</span>
-              ${taskBadge}
-              ${numHtml}
-              <span class="card-status-meta ${statusTone}">${statusText} · ${escapeHtml(relativeTime)}</span>
-            </div>
-          </div>
-          <h3 class="card-title completed-unread-title">${escapeHtml(cleanTitle)}</h3>
-          <p class="completed-summary-preview">${escapeHtml(previewText)}</p>
-          <div class="completed-unread-actions">
-            <button
-              type="button"
-              class="completed-action-btn is-primary"
-              data-action="toggle-completed-detail"
-              data-pipeline-key="${escapeHtml(pipe.pipelineKey)}"
-              aria-expanded="false"
-            >展开详情</button>
-            <button
-              type="button"
-              class="completed-action-btn"
-              data-action="mark-completed-read"
-              data-pipeline-key="${escapeHtml(pipe.pipelineKey)}"
-            >标为已阅</button>
-          </div>
-        </article>
-      `
-    }
-
-    // L1: Read history card defaults to ultra-compact single-line row (~32px)
-    if (!isExpanded) {
-      const numPrefix = pipe.itemNumber !== null ? `#${pipe.itemNumber} ` : ''
-      const compactTitleText = `${numPrefix}${cleanTitle}`
-      return `
-        <article class="inbox-card card-completed card-completed-compact" data-card-key="${escapeHtml(cardKey)}" data-completed-level="compact">
-          <button
-            type="button"
-            class="completed-compact-row"
-            data-action="toggle-completed-detail"
-            data-pipeline-key="${escapeHtml(pipe.pipelineKey)}"
-            aria-expanded="false"
-            title="${escapeHtml(`${botLabel} · ${compactTitleText}（点击展开完整详情）`)}"
-          >
-            <span class="completed-compact-bot">${escapeHtml(botLabel)}</span>
-            <span class="completed-compact-title">${escapeHtml(compactTitleText)}</span>
-            <span class="completed-compact-time">${escapeHtml(relativeTime)}</span>
-            <svg class="completed-compact-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"></path></svg>
-          </button>
-        </article>
-      `
-    }
-
-    // L2: Full expanded detail view (relay chain, Node Inspector, child Worker collapse tree, open-chat)
-    const { selectedNode, selectedIdx } = resolveSelectedNode('completed', cardKey, chain)
-    const taskBadge = pipe.taskKey
-      ? `<span class="task-badge tone-green">${escapeHtml(pipe.taskKey)}</span>`
-      : ''
     const numHtml =
-      pipe.itemNumber !== null ? `<span class="item-num">#${pipe.itemNumber}</span>` : ''
+      pipe.itemNumber !== null && pipe.itemNumber !== undefined
+        ? `<span class="completed-item-num">#${pipe.itemNumber}</span>`
+        : ''
+    const canceledBadgeHtml = isCanceled
+      ? '<span class="completed-canceled-badge">已取消</span>'
+      : ''
+    const unreadDotHtml = isUnread
+      ? '<span class="completed-unread-dot" aria-label="未读"></span>'
+      : ''
+
+    const jumpTarget = resolveCompletedJumpTarget(pipe)
+    let jumpControlHtml = ''
+    if (jumpTarget.kind === 'open-chat') {
+      jumpControlHtml = `
+        <button
+          type="button"
+          class="completed-jump-btn${jumpTarget.isHomeChat ? ' is-home-chat' : ''}"
+          data-action="open-chat"
+          data-bot-id="${escapeHtml(jumpTarget.botId)}"
+          data-chat-id="${escapeHtml(jumpTarget.chatId)}"
+          data-pipeline-key="${escapeHtml(pipe.pipelineKey)}"
+          title="${escapeHtml(jumpTarget.title)}"
+        >${escapeHtml(jumpTarget.label)}</button>
+      `
+    } else if (jumpTarget.kind === 'focus-worker') {
+      const pod = jumpTarget.pod
+      jumpControlHtml = `
+        <button
+          type="button"
+          class="completed-jump-btn is-worktree"
+          data-action="focus-worker"
+          data-pod-id="${escapeHtml(pod.podId ?? '')}"
+          data-agent-name="${escapeHtml(pod.agentName ?? '')}"
+          data-terminal-handle=""
+          data-worktree-id="${escapeHtml(pod.worktreeId ?? '')}"
+          data-workspace-kind="${escapeHtml(pod.workspaceKind || 'worktree')}"
+          data-pipeline-key="${escapeHtml(pipe.pipelineKey)}"
+          title="${escapeHtml(jumpTarget.title)}"
+        >${escapeHtml(jumpTarget.label)}</button>
+      `
+    } else if (jumpTarget.kind === 'open-external') {
+      jumpControlHtml = `
+        <button
+          type="button"
+          class="completed-jump-btn is-external"
+          data-action="open-external"
+          data-url="${escapeHtml(jumpTarget.url)}"
+          title="${escapeHtml(jumpTarget.title)}"
+        >${escapeHtml(jumpTarget.label)}</button>
+      `
+    } else {
+      jumpControlHtml = `<span class="completed-jump-disabled" role="note" title="${escapeHtml(jumpTarget.title)}">${escapeHtml(jumpTarget.label)}</span>`
+    }
+
+    const markReadIconHtml = isUnread
+      ? `
+        <button
+          type="button"
+          class="completed-mark-read-btn"
+          data-action="mark-completed-read"
+          data-pipeline-key="${escapeHtml(pipe.pipelineKey)}"
+          title="标为已读"
+          aria-label="标为已读"
+        >✓</button>
+      `
+      : ''
+
     const tokenBadgeHtml = renderTokenHealthBadgeHtml(cardKey, pipe.pipelineKey, pipe.tokenBadge)
 
-    return `
-      <article class="inbox-card card-completed card-completed-expanded" data-card-key="${escapeHtml(cardKey)}" data-completed-level="detail">
-        <div class="card-header">
-          <div class="card-header-top">
-            <div class="card-badges">
-              ${taskBadge}
-              ${numHtml}
-              <span class="card-status-meta ${statusTone}">${statusText} · ${escapeHtml(relativeTime)}</span>
-            </div>
-            <div class="completed-detail-controls">
-              ${tokenBadgeHtml}
-              <button
-                type="button"
-                class="completed-collapse-btn"
-                data-action="toggle-completed-detail"
-                data-pipeline-key="${escapeHtml(pipe.pipelineKey)}"
-                aria-expanded="true"
-                title="收起为紧凑单行"
-              >收起</button>
-            </div>
-          </div>
-          <h3 class="card-title">${escapeHtml(cleanTitle)}</h3>
+    const detailToggleBtnHtml =
+      canExpand || isExpanded
+        ? `
+          <button
+            type="button"
+            class="completed-detail-toggle"
+            data-action="toggle-completed-detail"
+            data-pipeline-key="${escapeHtml(pipe.pipelineKey)}"
+            aria-expanded="${isExpanded ? 'true' : 'false'}"
+            title="${isExpanded ? '收起详情检视器' : '展开详情检视器'}"
+          >${isExpanded ? '收起 ▴' : '详情 ›'}</button>
+        `
+        : ''
+
+    const hasSummaryRow = summaryInfo.text.length > 0
+    const row3Html = hasSummaryRow
+      ? `
+        <div class="completed-result-row">
+          <p class="completed-result-summary">${escapeHtml(summaryInfo.text)}</p>
+          ${detailToggleBtnHtml}
         </div>
-        ${renderRelayChainHtml(cardKey, chain, selectedNode?.nodeId ?? null)}
-        ${
-          selectedNode
-            ? renderNodeInspectorHtml({
-                cardKey,
-                node: selectedNode,
-                chain,
-                hopIndex: selectedIdx,
-                totalHops: chain.length,
-                nowMs,
-                pipelineKey: pipe.pipelineKey,
-                tokenBadge: pipe.tokenBadge
-              })
-            : ''
-        }
+      `
+      : ''
+
+    const inlineToggleHtml = !hasSummaryRow ? detailToggleBtnHtml : ''
+
+    let detailBodyHtml = ''
+    if (isExpanded) {
+      const { selectedNode, selectedIdx } = resolveSelectedNode('completed', cardKey, chain)
+      detailBodyHtml = `
+        <div class="completed-expanded-body">
+          ${renderRelayChainHtml(cardKey, chain, selectedNode?.nodeId ?? null)}
+          ${
+            selectedNode
+              ? renderNodeInspectorHtml({
+                  cardKey,
+                  node: selectedNode,
+                  chain,
+                  hopIndex: selectedIdx,
+                  totalHops: chain.length,
+                  nowMs,
+                  pipelineKey: pipe.pipelineKey,
+                  tokenBadge: pipe.tokenBadge
+                })
+              : ''
+          }
+        </div>
+      `
+    }
+
+    const cardStateClasses = [
+      'inbox-card',
+      'card-completed',
+      isUnread ? 'is-unread' : 'is-read',
+      isCanceled ? 'is-canceled' : '',
+      isExpanded ? 'is-expanded' : 'is-compact'
+    ]
+      .filter(Boolean)
+      .join(' ')
+
+    return `
+      <article class="${cardStateClasses}" data-card-key="${escapeHtml(cardKey)}" data-completed-level="${isExpanded ? 'detail' : 'compact'}">
+        <div class="completed-row-head">
+          <div class="completed-row-meta">
+            ${unreadDotHtml}
+            <span class="completed-source-name">${escapeHtml(sourceLabel)}</span>
+            ${envTagHtml}
+            ${numHtml}
+            ${canceledBadgeHtml}
+            <span class="completed-time">${escapeHtml(relativeTime)}</span>
+          </div>
+          <div class="completed-row-actions">
+            ${tokenBadgeHtml}
+            ${jumpControlHtml}
+            ${inlineToggleHtml}
+            ${markReadIconHtml}
+          </div>
+        </div>
+        <h3 class="completed-card-title">${escapeHtml(cleanTitle)}</h3>
+        ${row3Html}
+        ${detailBodyHtml}
       </article>
     `
   }
@@ -5958,26 +6451,56 @@ export function createPanelController(options) {
         : ''
 
     const isCompletedCollapsed = Boolean(collapsedZones.completed)
-    const completedCountLabel = hasActiveFilter
-      ? `匹配 ${visibleCompletedPipelines.length} / 共 ${completedPipelines.length}`
-      : String(visibleCompletedPipelines.length)
+    const displayedCompletedPipelines = completedUnreadOnly
+      ? visibleCompletedPipelines.filter((p) => p.isUnreadCompleted === true)
+      : visibleCompletedPipelines
+    const completedCountLabel =
+      hasActiveFilter || completedUnreadOnly
+        ? `匹配 ${displayedCompletedPipelines.length} / 共 ${completedPipelines.length}`
+        : String(displayedCompletedPipelines.length)
+    const scopedUnreadCompletedCount = displayedCompletedPipelines.reduce(
+      (acc, pipe) => acc + (pipe.isUnreadCompleted === true ? 1 : 0),
+      0
+    )
     const visibleUnreadCompletedCount = visibleCompletedPipelines.reduce(
       (acc, pipe) => acc + (pipe.isUnreadCompleted === true ? 1 : 0),
       0
     )
+    const unreadPillCount = hasActiveFilter ? visibleUnreadCompletedCount : unreadCompletedCount
+    const isScopedBatchRead = hasActiveFilter || completedUnreadOnly
+    const batchMarkReadLabel = isScopedBatchRead
+      ? `标当前 ${scopedUnreadCompletedCount} 条已读`
+      : '全部标为已读'
+    const batchMarkReadTitle = isScopedBatchRead
+      ? `仅将当前筛选命中的 ${scopedUnreadCompletedCount} 条未读已完成任务标为已读`
+      : `将全部 ${scopedUnreadCompletedCount} 条未读已完成任务标为已读`
     const completedUnreadHeadingControls =
-      unreadCompletedCount > 0
+      unreadPillCount > 0 || completedUnreadOnly
         ? `
           <div class="zone-heading-actions">
-            <span class="zone-unread-pill">${visibleUnreadCompletedCount > 0 ? `${visibleUnreadCompletedCount} 未阅` : `${unreadCompletedCount} 未阅`}</span>
             <button
+              type="button"
+              class="zone-unread-pill${completedUnreadOnly ? ' is-active' : ''}"
+              data-action="toggle-completed-unread-only"
+              aria-pressed="${completedUnreadOnly ? 'true' : 'false'}"
+              title="${completedUnreadOnly ? '当前仅看未读，点击切换显示全部已完成' : '点击仅看未读已完成'}"
+            >${unreadPillCount} 未读${completedUnreadOnly ? ' · 仅未读' : ''}</button>
+            ${
+              scopedUnreadCompletedCount > 0
+                ? `<button
               type="button"
               class="zone-mark-all-read-btn"
               data-action="mark-all-completed-read"
-              title="将所有已完成任务标为已阅"
-            >全部标为已阅</button>
+              title="${escapeHtml(batchMarkReadTitle)}"
+            >${escapeHtml(batchMarkReadLabel)}</button>`
+                : ''
+            }
           </div>
         `
+        : ''
+    const completedEmptyUnreadHtml =
+      completedUnreadOnly && displayedCompletedPipelines.length === 0
+        ? `<div class="completed-unread-empty">当前筛选下已无未读项。<button type="button" class="completed-show-all-btn" data-action="toggle-completed-unread-only">查看全部已完成</button></div>`
         : ''
     const completedSection =
       visibleCompletedPipelines.length > 0
@@ -6004,7 +6527,11 @@ export function createPanelController(options) {
             ${
               isCompletedCollapsed
                 ? ''
-                : `<div class="zone-cards" id="zone-cards-completed">${visibleCompletedPipelines.map((p) => renderCompletedCardHtml(p, nowMs)).join('')}</div>`
+                : `<div class="zone-cards" id="zone-cards-completed">${
+                    displayedCompletedPipelines.length > 0
+                      ? displayedCompletedPipelines.map((p) => renderCompletedCardHtml(p, nowMs)).join('')
+                      : completedEmptyUnreadHtml
+                  }</div>`
             }
           </section>
         `
@@ -6416,11 +6943,24 @@ export function createPanelController(options) {
     },
 
     resetFilters() {
-      if (selectedBotFilter === null && searchQuery === '') {
+      if (selectedBotFilter === null && searchQuery === '' && !completedUnreadOnly) {
         return
       }
       selectedBotFilter = null
       searchQuery = ''
+      completedUnreadOnly = false
+      notifyRender()
+    },
+
+    /**
+     * @param {boolean} [forceValue]
+     */
+    toggleCompletedUnreadOnly(forceValue) {
+      const next = typeof forceValue === 'boolean' ? forceValue : !completedUnreadOnly
+      if (completedUnreadOnly === next) {
+        return
+      }
+      completedUnreadOnly = next
       notifyRender()
     },
 
@@ -7418,6 +7958,38 @@ export function createPanelController(options) {
       }
     },
 
+    async markVisibleCompletedRead() {
+      const allCompleted = snapshot?.completedPipelines ?? []
+      if (allCompleted.length === 0) {
+        return
+      }
+      const searchTokens = tokenizeSearchQuery(searchQuery)
+      const hasActiveFilter = selectedBotFilter !== null || searchTokens.length > 0
+      const filtered = hasActiveFilter
+        ? allCompleted.filter((p) =>
+            matchesCardFilters(p, 'completed', selectedBotFilter, searchTokens)
+          )
+        : allCompleted
+      const scoped = completedUnreadOnly
+        ? filtered.filter((p) => p.isUnreadCompleted === true)
+        : filtered
+      const unreadKeys = scoped
+        .filter((p) => p.isUnreadCompleted === true)
+        .map((p) => p.pipelineKey)
+      if (unreadKeys.length === 0) {
+        return
+      }
+      const totalUnread = allCompleted.reduce(
+        (acc, p) => acc + (p.isUnreadCompleted === true ? 1 : 0),
+        0
+      )
+      if (!hasActiveFilter && !completedUnreadOnly && unreadKeys.length === totalUnread) {
+        await this.markCompletedRead({ all: true })
+        return
+      }
+      await this.markCompletedRead({ pipelineKeys: unreadKeys })
+    },
+
     /**
      * @param {string} pipelineKey
      */
@@ -7440,9 +8012,16 @@ export function createPanelController(options) {
     /**
      * @param {string} botId
      * @param {string} chatId
+     * @param {{ pipelineKey?: string | null } | string} [options]
      */
-    async openChat(botId, chatId) {
+    async openChat(botId, chatId, options) {
       actionNotice = null
+      const targetPipelineKey =
+        typeof options === 'string'
+          ? options.trim()
+          : typeof options?.pipelineKey === 'string'
+            ? options.pipelineKey.trim()
+            : ''
       try {
         const res = await orcaApi.plugin.request('inbox.openChat', { botId, chatId })
         if (res?.focused === false) {
@@ -7450,18 +8029,13 @@ export function createPanelController(options) {
             res.notice || '已在远端环境恢复该会话，Orca 暂不支持跨机聚焦本地窗口。'
           showViewportToast('success', msg)
         }
-        if (chatId && snapshot?.completedPipelines) {
-          const matchedKeys = snapshot.completedPipelines
-            .filter(
-              (p) =>
-                p.isUnreadCompleted === true &&
-                (p.currentChatId === chatId ||
-                  (p.relayChain ?? []).some((n) => n.chatId === chatId))
-            )
-            .map((p) => p.pipelineKey)
-          if (matchedKeys.length > 0) {
-            void this.markCompletedRead({ pipelineKeys: matchedKeys })
-          }
+        if (
+          targetPipelineKey &&
+          snapshot?.completedPipelines?.some(
+            (p) => p.pipelineKey === targetPipelineKey && p.isUnreadCompleted === true
+          )
+        ) {
+          void this.markCompletedRead({ pipelineKeys: [targetPipelineKey] })
         }
       } catch (err) {
         actionNotice = { tone: 'warning', message: toPanelError(err).message }
@@ -7515,10 +8089,12 @@ export function createPanelController(options) {
     },
 
     /**
-     * @param {FocusWorkerInput} input
+     * @param {FocusWorkerInput & { pipelineKey?: string | null }} input
      */
     async focusWorker(input) {
       const focusKey = resolvePodFocusKey(input)
+      const targetPipelineKey =
+        typeof input?.pipelineKey === 'string' ? input.pipelineKey.trim() : ''
       if (focusingWorkerKeys.has(focusKey)) {
         return
       }
@@ -7551,6 +8127,14 @@ export function createPanelController(options) {
             : `✓ 已聚焦到${agentTag} 终端`
         workerFocusFeedbackByKey[focusKey] = { tone: 'success', message: successMsg }
         showViewportToast('success', successMsg)
+        if (
+          targetPipelineKey &&
+          snapshot?.completedPipelines?.some(
+            (p) => p.pipelineKey === targetPipelineKey && p.isUnreadCompleted === true
+          )
+        ) {
+          void this.markCompletedRead({ pipelineKeys: [targetPipelineKey] })
+        }
       } catch (err) {
         const rawErrMsg = toPanelError(err).message
         const failMsg = rawErrMsg.startsWith('聚焦失败') ? rawErrMsg : `聚焦失败：${rawErrMsg}`
@@ -7638,6 +8222,7 @@ export function createPanelController(options) {
         botBreakdownOpenByCardKey: { ...botBreakdownOpenByCardKey },
         expandedWorkersByNodeKey: { ...expandedWorkersByNodeKey },
         expandedCompletedByKey: { ...expandedCompletedByKey },
+        completedUnreadOnly,
         isAgentsMdModalOpen: Boolean(agentsMdModal),
         agentsMdModalPipelineKey: agentsMdModal?.pipelineKey ?? null,
         agentsMdModalScopeKey: agentsMdModal?.scopeKey ?? null,

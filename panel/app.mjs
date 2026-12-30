@@ -775,9 +775,15 @@ export function bootstrapPanel() {
       return
     }
 
+    if (action === 'toggle-completed-unread-only') {
+      ev.preventDefault()
+      ctrl.toggleCompletedUnreadOnly()
+      return
+    }
+
     if (action === 'mark-all-completed-read') {
       ev.preventDefault()
-      void ctrl.markCompletedRead({ all: true })
+      void ctrl.markVisibleCompletedRead()
       return
     }
 
@@ -846,7 +852,8 @@ export function bootstrapPanel() {
       ev.preventDefault()
       const botId = actionEl.dataset.botId ?? ''
       const chatId = actionEl.dataset.chatId ?? ''
-      void ctrl.openChat(botId, chatId)
+      const pipelineKey = actionEl.dataset.pipelineKey ?? ''
+      void ctrl.openChat(botId, chatId, pipelineKey ? { pipelineKey } : undefined)
       return
     }
 
@@ -883,7 +890,15 @@ export function bootstrapPanel() {
       const worktreeId = actionEl.dataset.worktreeId || null
       const workspaceKind =
         actionEl.dataset.workspaceKind === 'folder-workspace' ? 'folder-workspace' : 'worktree'
-      void ctrl.focusWorker({ podId, agentName, terminalHandle, worktreeId, workspaceKind })
+      const pipelineKey = actionEl.dataset.pipelineKey || null
+      void ctrl.focusWorker({
+        podId,
+        agentName,
+        terminalHandle,
+        worktreeId,
+        workspaceKind,
+        ...(pipelineKey ? { pipelineKey } : {})
+      })
       return
     }
 
