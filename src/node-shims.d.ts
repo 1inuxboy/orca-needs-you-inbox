@@ -90,10 +90,15 @@ declare var process: {
 }
 
 interface NodeBuffer extends Uint8Array {
-  toString(encoding?: 'utf8' | 'base64' | 'hex'): string
+  toString(encoding?: 'utf8' | 'base64' | 'hex', start?: number, end?: number): string
+  subarray(start?: number, end?: number): NodeBuffer
+  lastIndexOf(value: number | string | Uint8Array, byteOffset?: number): number
+  equals(other: Uint8Array): boolean
 }
 
 declare var Buffer: {
+  alloc(size: number): NodeBuffer
+  allocUnsafe(size: number): NodeBuffer
   from(input: string, encoding?: 'utf8' | 'base64' | 'hex'): NodeBuffer
   from(input: ArrayBuffer | Uint8Array | readonly number[]): NodeBuffer
   concat(list: readonly Uint8Array[], totalLength?: number): NodeBuffer
@@ -114,6 +119,19 @@ declare module 'node:fs/promises' {
     isDirectory(): boolean
     isSymbolicLink(): boolean
   }
+
+  export interface FileHandle {
+    read<TBuffer extends Uint8Array>(
+      buffer: TBuffer,
+      offset?: number | null,
+      length?: number | null,
+      position?: number | null
+    ): Promise<{ bytesRead: number; buffer: TBuffer }>
+    stat(): Promise<FileStats>
+    close(): Promise<void>
+  }
+
+  export function open(path: string, flags?: string): Promise<FileHandle>
 
   export function readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>
   export function readdir(path: string): Promise<string[]>

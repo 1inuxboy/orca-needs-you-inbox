@@ -24,6 +24,13 @@ import {
   formatGuardrailRulesMarkdown
 } from './agents-md-rules.ts'
 import {
+  createIncrementalFileCursor,
+  createSqliteFingerprintCache,
+  readFirstJsonlLine,
+  type WasmJsonlChunkScanner
+} from './incremental-file-cursor.ts'
+import { redactSensitiveText } from './rust-wasm-bridge.ts'
+import {
   COMPLETED_RETENTION_MS,
   MAX_TOKEN_CACHE_SESSIONS,
   type ModelTier,
@@ -216,6 +223,17 @@ export type TokenDiagnosticsMetrics = {
   billReads: number
   journalToolCallQueries: number
   cacheHits: number
+  jsonlCacheHits?: number
+  jsonlIncrementalReads?: number
+  jsonlFullReads?: number
+  jsonlTruncationResets?: number
+  jsonlBytesRead?: number
+  jsonlBytesSkipped?: number
+  wasmChunkScans?: number
+  sqliteCacheHits?: number
+  diagnosisMemoHits?: number
+  redactionCalls?: number
+  promptSyntheses?: number
 }
 
 type TimeWindow = {
@@ -349,6 +367,24 @@ export function classifyModelTier(
   return 'standard'
 }
 
+const REDACT_MEMO_MAX_ENTRIES = 512
+const redactMemoCache = new Map<string, string>()
+
+export type WasmSensitiveTextRedactor = (
+  rawText: string,
+  homeDir: string,
+  maxChars: number
+) => string | null
+
+let registeredWasmTextRedactor: WasmSensitiveTextRedactor | null = null
+
+export function setWasmSensitiveTextRedactor(
+  redactor: WasmSensitiveTextRedactor | null
+): void {
+  registeredWasmTextRedactor = redactor
+  redactMemoCache.clear()
+}
+
 export function sanitizeToolArgsForPrompt(rawInput: unknown, homeDirOverride?: string): string {
   let raw = ''
   if (typeof rawInput === 'string') {
@@ -364,9 +400,36 @@ export function sanitizeToolArgsForPrompt(rawInput: unknown, homeDirOverride?: s
     return ''
   }
 
-  let cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim()
   const rawHome = homeDirOverride ?? os.homedir()
   const home = rawHome ? rawHome.replace(/[\\/]+$/, '') : ''
+  const memoKey = raw.length <= 2048 ? `${home}\0${raw}` : ''
+  if (memoKey) {
+    const cached = redactMemoCache.get(memoKey)
+    if (cached !== undefined) {
+      redactMemoCache.delete(memoKey)
+      redactMemoCache.set(memoKey, cached)
+      return cached
+    }
+  }
+
+  const activeRedactor: WasmSensitiveTextRedactor =
+    registeredWasmTextRedactor ??
+    ((text, homeDir, maxChars) => redactSensitiveText(text, homeDir, maxChars))
+
+  const wasmRedacted = activeRedactor(raw, home, MAX_TOOL_ARGS_CHARS)
+  if (typeof wasmRedacted === 'string') {
+    if (memoKey) {
+      redactMemoCache.set(memoKey, wasmRedacted)
+      while (redactMemoCache.size > REDACT_MEMO_MAX_ENTRIES) {
+        const oldest = redactMemoCache.keys().next().value
+        if (oldest === undefined) break
+        redactMemoCache.delete(oldest)
+      }
+    }
+    return wasmRedacted
+  }
+
+  let cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim()
   if (home && home.length > 1) {
     const replaceHomeWithBoundary = (input: string, prefix: string): string => {
       const escapedRegex = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -411,10 +474,20 @@ export function sanitizeToolArgsForPrompt(rawInput: unknown, homeDirOverride?: s
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}\b/g, '[REDACTED]')
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED]')
 
-  if (cleaned.length <= MAX_TOOL_ARGS_CHARS) {
-    return cleaned
+  const result =
+    cleaned.length <= MAX_TOOL_ARGS_CHARS
+      ? cleaned
+      : `${cleaned.slice(0, MAX_TOOL_ARGS_CHARS - 3)}...`
+
+  if (memoKey) {
+    redactMemoCache.set(memoKey, result)
+    while (redactMemoCache.size > REDACT_MEMO_MAX_ENTRIES) {
+      const oldest = redactMemoCache.keys().next().value
+      if (oldest === undefined) break
+      redactMemoCache.delete(oldest)
+    }
   }
-  return `${cleaned.slice(0, MAX_TOOL_ARGS_CHARS - 3)}...`
+  return result
 }
 
 function readProtoVarint(
@@ -1887,6 +1960,7 @@ export function createTokenDiagnosticsEngine(deps: {
   now?: () => number
   softBudgetMs?: number
   homedir?: string
+  wasmChunkScanner?: WasmJsonlChunkScanner | null
 } = {}) {
   const now = deps.now ?? (() => Date.now())
   const softBudgetMs = deps.softBudgetMs ?? DEFAULT_TOKEN_SOFT_BUDGET_MS
@@ -1900,10 +1974,57 @@ export function createTokenDiagnosticsEngine(deps: {
   const activeMemoryCache = new Map<string, TokenSummaryCacheEntry>()
   const claudeFileIndex = new Map<string, string>()
   const codexFileIndex = new Map<string, string>()
+  const codexHeaderMetaCache = new Map<
+    string,
+    { size: number; mtimeMs: number; metaId: string | null }
+  >()
+  const fileCursor = createIncrementalFileCursor({
+    maxEntries: 256,
+    wasmChunkScanner: deps.wasmChunkScanner ?? null
+  })
+  const sqliteFpCache = createSqliteFingerprintCache({ maxEntries: 256 })
+  const diagnosisMemoCache = new Map<
+    string,
+    { sig: string; detail: PipelineTokenDiagnosisDetail }
+  >()
+  const DIAGNOSIS_MEMO_CACHE_MAX = 64
+  const sessionSpikeMemoCache = new Map<
+    string,
+    { sig: string; spikes: TokenContextSpike[] }
+  >()
+  const SESSION_SPIKE_MEMO_MAX = 128
   const metrics: TokenDiagnosticsMetrics = {
     billReads: 0,
     journalToolCallQueries: 0,
-    cacheHits: 0
+    cacheHits: 0,
+    sqliteCacheHits: 0,
+    diagnosisMemoHits: 0,
+    redactionCalls: 0,
+    promptSyntheses: 0
+  }
+
+  const getSqliteFingerprintSync = (dbPath: string): string | null =>
+    sqliteFpCache.computeFingerprintSync(dbPath)
+
+  const getCachedSqliteValue = <T>(
+    dbPath: string,
+    queryKey: string
+  ): { hit: true; value: T } | { hit: false; fp: string | null } => {
+    const res = sqliteFpCache.get<T>(dbPath, queryKey)
+    if (res.hit) {
+      metrics.sqliteCacheHits = (metrics.sqliteCacheHits ?? 0) + 1
+      return { hit: true, value: res.value }
+    }
+    return { hit: false, fp: res.fp }
+  }
+
+  const setCachedSqliteValue = <T>(
+    dbPath: string,
+    queryKey: string,
+    fp: string | null,
+    value: T
+  ): void => {
+    sqliteFpCache.set(dbPath, queryKey, fp, value)
   }
 
   const botItemsDbPath = path.join(orcaDataDir, 'bot-items.sqlite')
@@ -1981,27 +2102,54 @@ export function createTokenDiagnosticsEngine(deps: {
     if (afterWalk) {
       return afterWalk
     }
-    // Fallback: inspect session_meta line of indexed files when filename lacks UUID
+    // Fallback: inspect only the first line (session_meta) of indexed files when filename lacks UUID
     for (const [key, fullPath] of codexFileIndex.entries()) {
       if (!key.endsWith('.jsonl')) {
         continue
       }
       try {
-        const text = await fs.readFile(fullPath, 'utf8')
-        const firstLine = text.split('\n', 1)[0] ?? ''
-        if (!firstLine.startsWith('{')) {
+        const st = await fileStatOrNull(fullPath)
+        if (!st) {
           continue
         }
-        const meta = JSON.parse(firstLine) as {
-          type?: unknown
-          payload?: { id?: unknown }
-        }
+        const cachedHeader = codexHeaderMetaCache.get(fullPath)
         if (
-          meta.type === 'session_meta' &&
-          typeof meta.payload?.id === 'string' &&
-          meta.payload.id.trim().toLowerCase() === lowerId
+          cachedHeader &&
+          cachedHeader.size === st.size &&
+          cachedHeader.mtimeMs === st.mtimeMs
         ) {
-          codexFileIndex.set(lowerId, fullPath)
+          if (cachedHeader.metaId === lowerId) {
+            codexFileIndex.set(lowerId, fullPath)
+            return fullPath
+          }
+          continue
+        }
+        const firstLine = (await readFirstJsonlLine(fullPath)) ?? ''
+        let discoveredMetaId: string | null = null
+        if (firstLine.startsWith('{')) {
+          const meta = JSON.parse(firstLine) as {
+            type?: unknown
+            payload?: { id?: unknown }
+          }
+          if (
+            meta.type === 'session_meta' &&
+            typeof meta.payload?.id === 'string' &&
+            meta.payload.id.trim()
+          ) {
+            discoveredMetaId = meta.payload.id.trim().toLowerCase()
+            codexFileIndex.set(discoveredMetaId, fullPath)
+          }
+        }
+        codexHeaderMetaCache.set(fullPath, {
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          metaId: discoveredMetaId
+        })
+        if (codexHeaderMetaCache.size > 256) {
+          const oldest = codexHeaderMetaCache.keys().next().value
+          if (oldest !== undefined) codexHeaderMetaCache.delete(oldest)
+        }
+        if (discoveredMetaId === lowerId) {
           return fullPath
         }
       } catch {
@@ -3391,7 +3539,21 @@ export function createTokenDiagnosticsEngine(deps: {
     sessionIds: readonly string[]
   ): Promise<Map<string, SessionRecordMeta>> => {
     const map = new Map<string, SessionRecordMeta>()
-    if (sessionIds.length === 0 || !(await fileStatOrNull(sessDbPath))) {
+    if (sessionIds.length === 0) {
+      return map
+    }
+    const sortedUniqueIds = Array.from(new Set(sessionIds)).sort()
+    const cacheLookup = getCachedSqliteValue<Array<[string, SessionRecordMeta]>>(
+      sessDbPath,
+      `session_metas:${sortedUniqueIds.join(',')}`
+    )
+    if (cacheLookup.hit) {
+      for (const [k, v] of cacheLookup.value) {
+        map.set(k, v)
+      }
+      return map
+    }
+    if (!cacheLookup.fp) {
       return map
     }
     withReadOnlySqlite(sessDbPath, (db) => {
@@ -3501,11 +3663,22 @@ export function createTokenDiagnosticsEngine(deps: {
         })
       }
     })
+    setCachedSqliteValue(
+      sessDbPath,
+      `session_metas:${sortedUniqueIds.join(',')}`,
+      cacheLookup.fp,
+      Array.from(map.entries())
+    )
     return map
   }
 
   const readJournalTurnFallback = async (sessionId: string): Promise<TokenStep[]> => {
-    if (!(await fileStatOrNull(sessDbPath))) {
+    const cacheKey = `journal_turns:${sessionId}`
+    const cachedTurns = getCachedSqliteValue<TokenStep[]>(sessDbPath, cacheKey)
+    if (cachedTurns.hit) {
+      return cachedTurns.value.map((s) => ({ ...s }))
+    }
+    if (!cachedTurns.fp) {
       return []
     }
     const steps: TokenStep[] = []
@@ -3583,7 +3756,8 @@ export function createTokenDiagnosticsEngine(deps: {
         })
       }
     })
-    return steps
+    setCachedSqliteValue(sessDbPath, cacheKey, cachedTurns.fp, steps)
+    return steps.map((s) => ({ ...s }))
   }
 
   const parseSessionBill = async (
@@ -3606,7 +3780,17 @@ export function createTokenDiagnosticsEngine(deps: {
         selfCheckOk: boolean
         skippedOversizedSnapshot: boolean
         steps: TokenStep[]
+        fromCache: boolean
       } => {
+        const cachedDbRes = getCachedSqliteValue<{
+          readOk: boolean
+          selfCheckOk: boolean
+          skippedOversizedSnapshot: boolean
+          steps: TokenStep[]
+        }>(targetDbPath, 'agy_exact_steps')
+        if (cachedDbRes.hit) {
+          return { ...cachedDbRes.value, fromCache: true }
+        }
         let selfCheckOk = true
         let skippedOversizedSnapshot = false
         const steps: TokenStep[] = []
@@ -3670,27 +3854,33 @@ export function createTokenDiagnosticsEngine(deps: {
           return true
         })
 
-        return {
+        const result = {
           readOk: Boolean(readOk),
           selfCheckOk,
           skippedOversizedSnapshot,
           steps
         }
+        setCachedSqliteValue(targetDbPath, 'agy_exact_steps', cachedDbRes.fp, result)
+        return { ...result, fromCache: false }
       }
 
       // Priority 1: Exact reconciliation via transcript.jsonl (PLANNER_RESPONSE input_tokens + cache_read_tokens)
       if (isTranscriptWithinSizeLimit(transcriptPath)) {
         const trBillInfo = await statBillFileWithFingerprint(transcriptPath)
         if (trBillInfo && trBillInfo.stat.size <= AGY_MAX_TRANSCRIPT_BYTES) {
-          metrics.billReads++
-          let trText = ''
-          try {
-            trText = await fs.readFile(transcriptPath, 'utf8')
-          } catch {
-            trText = ''
+          const trParsed = await fileCursor.readAndParse(
+            transcriptPath,
+            'antigravity',
+            trBillInfo.stat
+          )
+          if (trParsed) {
+            if (trParsed.readMode === 'cache-hit') {
+              metrics.cacheHits++
+            } else {
+              metrics.billReads++
+            }
           }
-          const trParsed = parseAntigravityTranscriptJsonl(trText)
-          if (trParsed.steps.length > 0) {
+          if (trParsed && trParsed.steps.length > 0) {
             const mergedSteps = trParsed.steps.map((s) => ({ ...s }))
             if (dbPath) {
               const dbRes = readAgyDbExactSteps(dbPath)
@@ -3741,9 +3931,13 @@ export function createTokenDiagnosticsEngine(deps: {
       if (dbPath) {
         const billInfo = await statBillFileWithFingerprint(dbPath)
         if (billInfo) {
-          metrics.billReads++
           const fp = billInfo.fingerprint
           const dbRes = readAgyDbExactSteps(dbPath)
+          if (dbRes.fromCache) {
+            metrics.cacheHits++
+          } else {
+            metrics.billReads++
+          }
 
           if (dbRes.readOk && dbRes.selfCheckOk && dbRes.steps.length > 0) {
             return {
@@ -3846,9 +4040,23 @@ export function createTokenDiagnosticsEngine(deps: {
           logModel: null
         }
       }
-      metrics.billReads++
-      const text = await fs.readFile(jsonlPath, 'utf8')
-      const { steps, logModel } = parseClaudeJsonlContent(text)
+      const parsedClaude = await fileCursor.readAndParse(jsonlPath, 'claude', billInfo.stat)
+      if (!parsedClaude) {
+        return {
+          quality: 'unavailable',
+          billFilePath: null,
+          fingerprint: null,
+          sourceHint: 'Claude JSONL 不可读',
+          steps: [],
+          logModel: null
+        }
+      }
+      if (parsedClaude.readMode === 'cache-hit') {
+        metrics.cacheHits++
+      } else {
+        metrics.billReads++
+      }
+      const { steps, logModel } = parsedClaude
       if (steps.length === 0) {
         return {
           quality: 'unavailable',
@@ -3903,9 +4111,23 @@ export function createTokenDiagnosticsEngine(deps: {
           logModel: null
         }
       }
-      metrics.billReads++
-      const text = await fs.readFile(jsonlPath, 'utf8')
-      const { steps, logModel } = parseCodexJsonlContent(text)
+      const parsedCodex = await fileCursor.readAndParse(jsonlPath, 'codex', billInfo.stat)
+      if (!parsedCodex) {
+        return {
+          quality: 'unavailable',
+          billFilePath: null,
+          fingerprint: null,
+          sourceHint: 'Codex JSONL 不可读',
+          steps: [],
+          logModel: null
+        }
+      }
+      if (parsedCodex.readMode === 'cache-hit') {
+        metrics.cacheHits++
+      } else {
+        metrics.billReads++
+      }
+      const { steps, logModel } = parsedCodex
       if (steps.length === 0) {
         return {
           quality: 'unavailable',
@@ -4156,116 +4378,159 @@ export function createTokenDiagnosticsEngine(deps: {
   const queryJournalToolCallSpikes = async (
     evaluations: readonly SessionEvaluation[]
   ): Promise<TokenContextSpike[]> => {
-    if (evaluations.length === 0 || !(await fileStatOrNull(sessDbPath))) {
+    if (evaluations.length === 0) {
       return []
     }
-    metrics.journalToolCallQueries++
+    const sessDbFp = getSqliteFingerprintSync(sessDbPath)
+    if (!sessDbFp) {
+      return []
+    }
+
     const spikes: TokenContextSpike[] = []
+    const uncachedEvaluations: Array<{
+      ev: SessionEvaluation
+      memoKey: string
+      memoSig: string
+    }> = []
 
-    withReadOnlySqlite(sessDbPath, (db) => {
-      const cols = getTableColumns(db, 'journal_items')
-      const jsonCol = cols.has('payload_json')
-        ? 'payload_json'
-        : cols.has('body_json')
-          ? 'body_json'
-          : null
-      if (!jsonCol) {
-        return
+    for (const ev of evaluations) {
+      const winSig = ev.candidate.isHomeChat
+        ? buildHomeWindowSignature(ev.candidate.timeWindows)
+        : ''
+      const memoKey = `${ev.candidate.sessionId}\0${ev.candidate.nodeLabel}\0${winSig}`
+      const memoSig = `${sessDbFp}|${ev.summary.fingerprint}|${ev.steps.length}:${ev.summary.peakContextTokens}`
+      const cached = sessionSpikeMemoCache.get(memoKey)
+      if (cached && cached.sig === memoSig) {
+        sessionSpikeMemoCache.delete(memoKey)
+        sessionSpikeMemoCache.set(memoKey, cached)
+        spikes.push(...cached.spikes)
+      } else {
+        uncachedEvaluations.push({ ev, memoKey, memoSig })
       }
-      const hasBlob = cols.has('output_blob')
-      const hasCompletedAt = cols.has('turn_completed_at')
-      const sql = `SELECT ${jsonCol} AS jdoc${hasBlob ? ', length(output_blob) AS blob_len' : ''}${hasCompletedAt ? ', turn_completed_at' : ''} FROM journal_items WHERE (session_id = ? OR session_id = ?) AND kind = 'tool-call' ORDER BY ordinal ASC`
-      const stmt = db.prepare(sql)
+    }
 
-      for (const ev of evaluations) {
-        const rows = stmt.all(ev.candidate.sessionId, `orca_session_id:${ev.candidate.sessionId}`)
-        const { stepSpikeDeltas } = computeStepSpikesMeta(ev.steps)
+    if (uncachedEvaluations.length > 0) {
+      metrics.journalToolCallQueries++
+      withReadOnlySqlite(sessDbPath, (db) => {
+        const cols = getTableColumns(db, 'journal_items')
+        const jsonCol = cols.has('payload_json')
+          ? 'payload_json'
+          : cols.has('body_json')
+            ? 'body_json'
+            : null
+        if (!jsonCol) {
+          return
+        }
+        const hasBlob = cols.has('output_blob')
+        const hasCompletedAt = cols.has('turn_completed_at')
+        const sql = `SELECT ${jsonCol} AS jdoc${hasBlob ? ', length(output_blob) AS blob_len' : ''}${hasCompletedAt ? ', turn_completed_at' : ''} FROM journal_items WHERE (session_id = ? OR session_id = ?) AND kind = 'tool-call' ORDER BY ordinal ASC`
+        const stmt = db.prepare(sql)
 
-        for (const r of rows) {
-          if (typeof r.jdoc !== 'string') {
-            continue
-          }
-          let parsed: Record<string, unknown>
-          try {
-            parsed = JSON.parse(r.jdoc) as Record<string, unknown>
-          } catch {
-            continue
-          }
-          const body =
-            parsed.body && typeof parsed.body === 'object'
-              ? (parsed.body as Record<string, unknown>)
-              : parsed
-          const tsMs =
-            parseTimestampMs(parsed.observedAt) ??
-            parseTimestampMs(body.observedAt) ??
-            parseTimestampMs(r.turn_completed_at)
+        for (const { ev, memoKey, memoSig } of uncachedEvaluations) {
+          const evSpikes: TokenContextSpike[] = []
+          const rows = stmt.all(
+            ev.candidate.sessionId,
+            `orca_session_id:${ev.candidate.sessionId}`
+          )
+          const { stepSpikeDeltas } = computeStepSpikesMeta(ev.steps)
 
-          if (ev.candidate.isHomeChat) {
-            if (
-              tsMs === null ||
-              !ev.candidate.timeWindows.some((w) => tsMs >= w.startMs && tsMs <= w.endMs)
-            ) {
+          for (const r of rows) {
+            if (typeof r.jdoc !== 'string') {
               continue
             }
-          }
-
-          const toolName =
-            typeof body.name === 'string' && body.name.trim()
-              ? body.name.trim()
-              : typeof body.toolName === 'string' && body.toolName.trim()
-                ? body.toolName.trim()
-                : typeof body.tool === 'string' && body.tool.trim()
-                  ? body.tool.trim()
-                  : 'tool_call'
-
-          const blobBytes = typeof r.blob_len === 'number' && Number.isFinite(r.blob_len) ? r.blob_len : 0
-          let bodyOutputChars = 0
-          if (typeof body.output === 'string') {
-            bodyOutputChars = body.output.length
-          } else if (body.output && typeof body.output === 'object') {
+            let parsed: Record<string, unknown>
             try {
-              bodyOutputChars = JSON.stringify(body.output).length
+              parsed = JSON.parse(r.jdoc) as Record<string, unknown>
             } catch {
-              bodyOutputChars = 0
+              continue
             }
-          } else if (typeof body.result === 'string') {
-            bodyOutputChars = body.result.length
-          }
+            const body =
+              parsed.body && typeof parsed.body === 'object'
+                ? (parsed.body as Record<string, unknown>)
+                : parsed
+            const tsMs =
+              parseTimestampMs(parsed.observedAt) ??
+              parseTimestampMs(body.observedAt) ??
+              parseTimestampMs(r.turn_completed_at)
 
-          const explicitTokens = toPositiveInt(body.tokens ?? body.outputTokens)
-          const approxFromBytes = Math.round(Math.max(blobBytes, bodyOutputChars) / 4)
-          let estimatedTokens = Math.max(explicitTokens, approxFromBytes)
+            if (ev.candidate.isHomeChat) {
+              if (
+                tsMs === null ||
+                !ev.candidate.timeWindows.some((w) => tsMs >= w.startMs && tsMs <= w.endMs)
+              ) {
+                continue
+              }
+            }
 
-          // Correlate with nearby step spike if raw payload length is small (e.g. truncated inline)
-          if (estimatedTokens < SPIKE_THRESHOLD_TOKENS && tsMs !== null) {
-            const matchedStep = stepSpikeDeltas.find(
-              (sd) => sd.timestampMs !== null && Math.abs(sd.timestampMs - tsMs) <= 15_000
+            const toolName =
+              typeof body.name === 'string' && body.name.trim()
+                ? body.name.trim()
+                : typeof body.toolName === 'string' && body.toolName.trim()
+                  ? body.toolName.trim()
+                  : typeof body.tool === 'string' && body.tool.trim()
+                    ? body.tool.trim()
+                    : 'tool_call'
+
+            const blobBytes =
+              typeof r.blob_len === 'number' && Number.isFinite(r.blob_len) ? r.blob_len : 0
+            let bodyOutputChars = 0
+            if (typeof body.output === 'string') {
+              bodyOutputChars = body.output.length
+            } else if (body.output && typeof body.output === 'object') {
+              try {
+                bodyOutputChars = JSON.stringify(body.output).length
+              } catch {
+                bodyOutputChars = 0
+              }
+            } else if (typeof body.result === 'string') {
+              bodyOutputChars = body.result.length
+            }
+
+            const explicitTokens = toPositiveInt(body.tokens ?? body.outputTokens)
+            const approxFromBytes = Math.round(Math.max(blobBytes, bodyOutputChars) / 4)
+            let estimatedTokens = Math.max(explicitTokens, approxFromBytes)
+
+            // Correlate with nearby step spike if raw payload length is small (e.g. truncated inline)
+            if (estimatedTokens < SPIKE_THRESHOLD_TOKENS && tsMs !== null) {
+              const matchedStep = stepSpikeDeltas.find(
+                (sd) => sd.timestampMs !== null && Math.abs(sd.timestampMs - tsMs) <= 15_000
+              )
+              if (matchedStep && (blobBytes >= 2000 || bodyOutputChars >= 2000)) {
+                estimatedTokens = Math.max(estimatedTokens, matchedStep.delta)
+              }
+            }
+
+            if (estimatedTokens < SPIKE_THRESHOLD_TOKENS) {
+              continue
+            }
+
+            metrics.redactionCalls = (metrics.redactionCalls ?? 0) + 1
+            const argsSummary = sanitizeToolArgsForPrompt(
+              body.input ?? body.args ?? body.arguments ?? '',
+              homedir
             )
-            if (matchedStep && (blobBytes >= 2000 || bodyOutputChars >= 2000)) {
-              estimatedTokens = Math.max(estimatedTokens, matchedStep.delta)
-            }
+
+            evSpikes.push({
+              nodeLabel: ev.candidate.nodeLabel,
+              toolName,
+              argsSummary: argsSummary || '(无入参摘要)',
+              deltaTokens: estimatedTokens,
+              stepTokens: estimatedTokens,
+              timestampMs: tsMs
+            })
           }
 
-          if (estimatedTokens < SPIKE_THRESHOLD_TOKENS) {
-            continue
+          sessionSpikeMemoCache.delete(memoKey)
+          sessionSpikeMemoCache.set(memoKey, { sig: memoSig, spikes: evSpikes })
+          while (sessionSpikeMemoCache.size > SESSION_SPIKE_MEMO_MAX) {
+            const oldest = sessionSpikeMemoCache.keys().next().value
+            if (oldest === undefined) break
+            sessionSpikeMemoCache.delete(oldest)
           }
-
-          const argsSummary = sanitizeToolArgsForPrompt(
-            body.input ?? body.args ?? body.arguments ?? '',
-            homedir
-          )
-
-          spikes.push({
-            nodeLabel: ev.candidate.nodeLabel,
-            toolName,
-            argsSummary: argsSummary || '(无入参摘要)',
-            deltaTokens: estimatedTokens,
-            stepTokens: estimatedTokens,
-            timestampMs: tsMs
-          })
+          spikes.push(...evSpikes)
         }
-      }
-    })
+      })
+    }
 
     spikes.sort(
       (a, b) =>
@@ -4278,7 +4543,17 @@ export function createTokenDiagnosticsEngine(deps: {
 
   return {
     getMetrics(): TokenDiagnosticsMetrics {
-      return { ...metrics }
+      const cm = fileCursor.getMetrics()
+      return {
+        ...metrics,
+        jsonlCacheHits: cm.cacheHits,
+        jsonlIncrementalReads: cm.incrementalReads,
+        jsonlFullReads: cm.fullReads,
+        jsonlTruncationResets: cm.truncationResets,
+        jsonlBytesRead: cm.bytesRead,
+        jsonlBytesSkipped: cm.bytesSkipped,
+        wasmChunkScans: cm.wasmChunkScans
+      }
     },
 
     async readKnownChatItemsForChats(
@@ -5227,6 +5502,32 @@ export function createTokenDiagnosticsEngine(deps: {
       )
       const { candidates, reusedMeta } = await resolveSessionsForTarget(target, claimCtx)
       const metas = await readSessionRecordMetas(candidates.map((c) => c.sessionId))
+
+      const sessDbFp = getSqliteFingerprintSync(sessDbPath) ?? 'none'
+      const candSigParts: string[] = [
+        target.pipelineKey,
+        target.taskKey ?? '',
+        target.title,
+        target.isCompleted ? '1' : '0',
+        sessDbFp
+      ]
+      for (const candidate of candidates) {
+        const meta = metas.get(candidate.sessionId) ?? null
+        const located = await locateBillFileForFingerprint(candidate, meta)
+        const winSig = candidate.isHomeChat ? buildHomeWindowSignature(candidate.timeWindows) : ''
+        candSigParts.push(
+          `${candidate.sessionId}:${candidate.nodeLabel}:${winSig}:${located?.fingerprint ?? 'nofp'}`
+        )
+      }
+      const diagSig = candSigParts.join('|')
+      const cachedDiag = diagnosisMemoCache.get(target.pipelineKey)
+      if (cachedDiag && cachedDiag.sig === diagSig) {
+        diagnosisMemoCache.delete(target.pipelineKey)
+        diagnosisMemoCache.set(target.pipelineKey, cachedDiag)
+        metrics.diagnosisMemoHits = (metrics.diagnosisMemoHits ?? 0) + 1
+        return cachedDiag.detail
+      }
+
       const evaluations: SessionEvaluation[] = []
 
       for (const candidate of candidates) {
@@ -5712,11 +6013,24 @@ export function createTokenDiagnosticsEngine(deps: {
         relayNodeSummaries: badge.nodeSummaries ?? []
       }
 
-      return {
+      const diagnosticRules = deriveDiagnosticGuardrailRules(detailWithoutPrompt)
+      metrics.promptSyntheses = (metrics.promptSyntheses ?? 0) + 1
+      const detailWithRules = {
         ...detailWithoutPrompt,
-        diagnosticRules: deriveDiagnosticGuardrailRules(detailWithoutPrompt),
-        optimizationPrompt: buildOptimizationPrompt(detailWithoutPrompt)
+        diagnosticRules
       }
+      const resultDetail: PipelineTokenDiagnosisDetail = {
+        ...detailWithRules,
+        optimizationPrompt: buildOptimizationPrompt(detailWithRules)
+      }
+      diagnosisMemoCache.delete(target.pipelineKey)
+      diagnosisMemoCache.set(target.pipelineKey, { sig: diagSig, detail: resultDetail })
+      while (diagnosisMemoCache.size > DIAGNOSIS_MEMO_CACHE_MAX) {
+        const oldest = diagnosisMemoCache.keys().next().value
+        if (oldest === undefined) break
+        diagnosisMemoCache.delete(oldest)
+      }
+      return resultDetail
     }
   }
 }
@@ -5910,7 +6224,9 @@ export function buildOptimizationPrompt(
     '4. 在回复末尾单独附一段可一键复制进目标仓库根级 `AGENTS.md`（`## 4. Anti-Patterns & Guardrails`，保持整文件 `<=120` 行、护栏 `<=15` 条，超限归档 `docs/harness/lessons.md`）的防复发护栏草稿（可参考下方命中基线）：',
     '```markdown',
     (() => {
-      const derived = deriveDiagnosticGuardrailRules(detail)
+      const derived = Array.isArray(detail.diagnosticRules)
+        ? detail.diagnosticRules
+        : deriveDiagnosticGuardrailRules(detail)
       return derived.length > 0
         ? formatGuardrailRulesMarkdown(derived)
         : '- [健康基线] 当前执行链未检出异常归因病灶，无需新增防复发护栏。'

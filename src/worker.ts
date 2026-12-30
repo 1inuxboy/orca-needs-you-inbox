@@ -140,6 +140,13 @@ import {
   type SubmitReplyResult
 } from './protocol.ts'
 import {
+  createPollScheduler,
+  type PollExecutionContext,
+  type PollRequestOptions,
+  type PollSchedulerMetrics,
+  type PollSchedulerOptions
+} from './poll-scheduler.ts'
+import {
   buildTokenBadgeSignature,
   createTokenDiagnosticsEngine,
   type TokenDiagnosticsMetrics,
@@ -222,11 +229,13 @@ export type WorkerDeps = {
   tokenSoftBudgetMs?: number
   clipboardWriter?: (text: string) => Promise<void>
   gitExec?: GitExecFn
+  pollSchedulerOptions?: PollSchedulerOptions<InboxSnapshot>
 }
 
 const activeTeardowns = new Set<() => void>()
 let testDepsOverride: WorkerDeps | undefined
 let lastDiagnosticsMetricsGetter: (() => TokenDiagnosticsMetrics) | null = null
+let lastPollSchedulerMetricsGetter: (() => PollSchedulerMetrics) | null = null
 
 export function setWorkerTestDeps(deps?: WorkerDeps): void {
   testDepsOverride = deps
@@ -234,6 +243,10 @@ export function setWorkerTestDeps(deps?: WorkerDeps): void {
 
 export function getLastWorkerDiagnosticsMetrics(): TokenDiagnosticsMetrics | null {
   return lastDiagnosticsMetricsGetter ? lastDiagnosticsMetricsGetter() : null
+}
+
+export function getLastWorkerPollSchedulerMetrics(): PollSchedulerMetrics | null {
+  return lastPollSchedulerMetricsGetter ? lastPollSchedulerMetricsGetter() : null
 }
 
 export type ClipboardEnv = Record<string, string | undefined>
@@ -688,13 +701,14 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     softBudgetMs: deps.tokenSoftBudgetMs
   })
   lastDiagnosticsMetricsGetter = () => tokenEngine.getMetrics()
+  const pollScheduler = createPollScheduler<InboxSnapshot>(deps.pollSchedulerOptions)
+  lastPollSchedulerMetricsGetter = () => pollScheduler.getMetrics()
 
   let disposed = false
   const lifecycleController = new AbortController()
   let initPromise: Promise<void> | null = null
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let activePollController: AbortController | null = null
-  let inFlightPoll: Promise<InboxSnapshot> | null = null
   let cachedPluginKey: string | null = null
 
   let replyEpoch = 0
@@ -914,6 +928,18 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
   }
 
+  const persistCachedSnapshot = async (
+    targetEnv: string,
+    snapshot: InboxSnapshot,
+    precomputedDigest?: string
+  ): Promise<void> => {
+    await safeStorageSet(
+      storageKeyFor(STORAGE_KEY_CACHED, targetEnv),
+      truncateSnapshotForCache(snapshot) as unknown as JsonValue
+    )
+    pollScheduler.recordStoredSnapshot(targetEnv, precomputedDigest ?? snapshot)
+  }
+
   const formatSnapshotForClient = (
     snapshot: InboxSnapshot,
     supportsWaitingZone = false
@@ -922,12 +948,16 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     return supportsWaitingZone ? safe : toLegacyCompatibleSnapshot(safe)
   }
 
-  const safePostSnapshot = (snapshot: InboxSnapshot): void => {
+  const safePostSnapshot = (snapshot: InboxSnapshot, precomputedDigest?: string): void => {
     if (disposed) {
       return
     }
     try {
       orca.panels.post('inbox.updated', formatSnapshotForClient(snapshot, false))
+      pollScheduler.recordPublishedSnapshot(
+        snapshot.targetEnvironment ?? currentSettings.targetEnvironment,
+        precomputedDigest ?? snapshot
+      )
     } catch (err) {
       orca.log(`needs-you-inbox: panels.post(inbox.updated) failed (${shortErrorForLog(err)})`)
     }
@@ -959,7 +989,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         activePollController.abort()
         activePollController = null
       }
-      inFlightPoll = null
+      pollScheduler.cancelInFlight(currentSnapshot)
     }
     currentSettings = nextSettings
     showCache.clear()
@@ -971,6 +1001,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     latestWorktreePathById = new Map<string, string>()
     latestCompletedReadWatermarks = null
     prevBotUnreadByBotId = new Map<string, boolean>()
+    pollScheduler.clearSnapshotDigests(nextSettings.targetEnvironment)
 
     const cached = parseStoredSnapshot(
       await safeStorageGet(storageKeyFor(STORAGE_KEY_CACHED, nextSettings.targetEnvironment)),
@@ -1006,7 +1037,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       activePollController.abort()
       activePollController = null
     }
-    inFlightPoll = null
+    pollScheduler.cancelInFlight(currentSnapshot)
 
     return withStateLock(async () => {
       return applyEnvironmentSwitchLocked(nextSettings, { preserveInFlightPoll: false })
@@ -1053,10 +1084,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           },
           currentSettings
         )
-        await safeStorageSet(
-          storageKeyFor(STORAGE_KEY_CACHED, currentSettings.targetEnvironment),
-          truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
-        )
+        await persistCachedSnapshot(currentSettings.targetEnvironment, currentSnapshot)
         safePostSnapshot(currentSnapshot)
       }
       return { settings: currentSettings, environmentChanged: false, stale: false }
@@ -1108,11 +1136,11 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
   }
 
-  const triggerBackgroundPoll = (): void => {
+  const triggerBackgroundPoll = (options?: PollRequestOptions): void => {
     if (disposed || isCheckMode) {
       return
     }
-    void pollOnce().catch((err) => {
+    void pollOnce(options ?? { forceFull: false, reason: 'timer' }).catch((err) => {
       orca.log(`needs-you-inbox: background poll error (${shortErrorForLog(err)})`)
     })
   }
@@ -1126,7 +1154,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     pollTimer = setTimeout(() => {
       pollTimer = null
       if (!disposed) {
-        triggerBackgroundPoll()
+        triggerBackgroundPoll({ forceFull: false, reason: 'timer' })
       }
     }, delayMs)
   }
@@ -1359,7 +1387,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     return null
   }
 
-  const runPoll = async (): Promise<InboxSnapshot> => {
+  const runPoll = async (execCtx?: PollExecutionContext): Promise<InboxSnapshot> => {
     await initializeState()
     if (disposed || lifecycleController.signal.aborted || isCheckMode) {
       return currentSnapshot
@@ -1444,6 +1472,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       pollEnvEpoch = envEpoch
       pollTargetEnv = currentSettings.targetEnvironment
       isRemotePoll = isRemoteTargetEnvironment(pollTargetEnv)
+      execCtx?.updateEnvironment(pollTargetEnv, pollEnvEpoch)
 
       const phase1Timeout = getRemainingTimeout()
       if (phase1Timeout === null) {
@@ -1553,7 +1582,98 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       const botActivePairs: Array<{ bot: RawBotSummary; rawItem: RawBotItem }> = []
       const botClosedPairs: Array<{ bot: RawBotSummary; rawItem: RawBotItem }> = []
 
-      await mapWithConcurrency(bots, pollConcurrency, async (bot) => {
+      const prePollNow = now()
+      const preliminaryPods = normalizeLocalWorktrees(rawWorktrees, bots, prePollNow)
+      const preliminaryBotHomeSignals = extractBotHomeWorkingSignals(
+        rawWorktrees,
+        bots,
+        new Map(),
+        prePollNow
+      )
+      const activeWorkerBotIds = new Set<string>()
+      for (const rec of preliminaryPods) {
+        if (rec.botId) {
+          activeWorkerBotIds.add(rec.botId)
+        }
+      }
+      for (const sig of preliminaryBotHomeSignals) {
+        if (sig.botId) {
+          activeWorkerBotIds.add(sig.botId)
+        }
+      }
+
+      const externalWakeBotIds = new Set<string>()
+      if (rawWorktrees.length > 0 && bots.length > 0) {
+        const wakeById = new Map(bots.map((b) => [b.id, b]))
+        const wakeByName = new Map(bots.map((b) => [b.name.trim().toLowerCase(), b]))
+        for (const wt of rawWorktrees) {
+          if (!wt || typeof wt !== 'object' || wt.isArchived === true) {
+            continue
+          }
+          const rawBotRef =
+            typeof wt.botId === 'string' && wt.botId.trim()
+              ? wt.botId.trim()
+              : typeof wt.bot === 'string' && wt.bot.trim()
+                ? wt.bot.trim()
+                : ''
+          if (!rawBotRef) {
+            continue
+          }
+          const matchedBot =
+            wakeById.get(rawBotRef) ?? wakeByName.get(rawBotRef.toLowerCase()) ?? null
+          if (!matchedBot) {
+            continue
+          }
+          if (wt.unread === true && prevBotUnreadByBotId.get(matchedBot.id) !== true) {
+            externalWakeBotIds.add(matchedBot.id)
+            continue
+          }
+          const tierEntry = pollScheduler.getBotTierState(pollTargetEnv, matchedBot.id)
+          if (!tierEntry) {
+            continue
+          }
+          let latestWtActivityMs = toEpochMs(wt.lastActivityAt, 0)
+          if (Array.isArray(wt.agents)) {
+            for (const ag of wt.agents) {
+              if (!ag || typeof ag !== 'object') continue
+              const agTs = toEpochMs(ag.updatedAt, toEpochMs(ag.stateStartedAt, 0))
+              if (agTs > latestWtActivityMs) {
+                latestWtActivityMs = agTs
+              }
+            }
+          }
+          if (latestWtActivityMs > tierEntry.lastPolledAtMs) {
+            externalWakeBotIds.add(matchedBot.id)
+          }
+        }
+      }
+
+      const botPollPlan = pollScheduler.planBotPollCycle({
+        targetEnvironment: pollTargetEnv,
+        bots,
+        nowMs: prePollNow,
+        forceFull: execCtx?.forceFull === true,
+        activeWorkerBotIds,
+        externalWakeBotIds
+      })
+      if (botPollPlan.coldSkippedBotIds.size > 0) {
+        execCtx?.markUsedColdCache()
+      }
+
+      for (const cached of botPollPlan.cachedBots) {
+        succeededBotIds.add(cached.bot.id)
+        for (const rawItem of cached.items.needsYou) {
+          botRawPairs.push({ bot: cached.bot, rawItem })
+        }
+        for (const rawItem of cached.items.active) {
+          botActivePairs.push({ bot: cached.bot, rawItem })
+        }
+        for (const rawItem of cached.items.closed) {
+          botClosedPairs.push({ bot: cached.bot, rawItem })
+        }
+      }
+
+      await mapWithConcurrency(botPollPlan.botsToPoll, pollConcurrency, async (bot) => {
         if (disposed || lifecycleController.signal.aborted || checkBudgetExceeded()) {
           return
         }
@@ -1568,6 +1688,13 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           if (disposed || lifecycleController.signal.aborted) {
             return
           }
+          pollScheduler.recordBotPollSuccess({
+            targetEnvironment: pollTargetEnv,
+            botId: bot.id,
+            nowMs: now(),
+            items: { needsYou, active, closed },
+            hasActiveWorker: activeWorkerBotIds.has(bot.id)
+          })
           succeededBotIds.add(bot.id)
           for (const rawItem of needsYou) {
             botRawPairs.push({ bot, rawItem })
@@ -1579,6 +1706,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             botClosedPairs.push({ bot, rawItem })
           }
         } catch (err) {
+          pollScheduler.recordBotPollFailure(pollTargetEnv, bot.id)
           if (disposed || lifecycleController.signal.aborted) {
             return
           }
@@ -1677,7 +1805,6 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
       }
 
-      const preliminaryPods = normalizeLocalWorktrees(rawWorktrees, bots, pollReferenceNow)
       for (const rec of preliminaryPods) {
         if (rec.botId) {
           activeBotIds.add(rec.botId)
@@ -1696,12 +1823,6 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
       }
 
-      const preliminaryBotHomeSignals = extractBotHomeWorkingSignals(
-        rawWorktrees,
-        bots,
-        new Map(),
-        pollReferenceNow
-      )
       for (const sig of preliminaryBotHomeSignals) {
         activeBotIds.add(sig.botId)
         if (sig.chatId && !sig.isHomeChat) {
@@ -1925,11 +2046,24 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
       const chatsByBotId = new Map<string, readonly RawBotChat[]>()
       let rawTerminals: RawTerminalEntry[] = []
-      const botsNeedingChats = bots.filter((b) => botsNeedingChatsIds.has(b.id))
+      const liveBotsNeedingChats: RawBotSummary[] = []
+      for (const b of bots) {
+        if (!botsNeedingChatsIds.has(b.id)) {
+          continue
+        }
+        if (botPollPlan.coldSkippedBotIds.has(b.id)) {
+          const cachedChats = pollScheduler.getCachedBotChats(pollTargetEnv, b.id)
+          if (cachedChats !== null) {
+            chatsByBotId.set(b.id, cachedChats)
+            continue
+          }
+        }
+        liveBotsNeedingChats.push(b)
+      }
       if (!checkBudgetExceeded()) {
         await Promise.all([
-          botsNeedingChats.length > 0
-            ? mapWithConcurrency(botsNeedingChats, pollConcurrency, async (bot) => {
+          liveBotsNeedingChats.length > 0
+            ? mapWithConcurrency(liveBotsNeedingChats, pollConcurrency, async (bot) => {
                 const { chats, warning } = await fetchBotChats(
                   bot,
                   signal,
@@ -1939,6 +2073,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
                 )
                 if (chats !== null) {
                   chatsByBotId.set(bot.id, chats)
+                  pollScheduler.recordBotChats(pollTargetEnv, bot.id, chats)
                 }
                 if (warning) {
                   partialWarnings.push(warning)
@@ -2615,12 +2750,14 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
         const safeNextSnapshot = ensureSafeInboxSnapshot(nextSnapshot, currentSettings)
         currentSnapshot = safeNextSnapshot
-        await safeStorageSet(
-          storageKeyFor(STORAGE_KEY_CACHED, pollTargetEnv),
-          truncateSnapshotForCache(safeNextSnapshot) as unknown as JsonValue
-        )
-        await safeUpdateStatusBar(safeNextSnapshot)
-        safePostSnapshot(safeNextSnapshot)
+        const pubPlan = pollScheduler.evaluateSnapshotPublish(pollTargetEnv, safeNextSnapshot)
+        if (pubPlan.shouldPersistStorage) {
+          await persistCachedSnapshot(pollTargetEnv, safeNextSnapshot, pubPlan.digest)
+        }
+        if (pubPlan.shouldBroadcastPanel) {
+          await safeUpdateStatusBar(safeNextSnapshot)
+          safePostSnapshot(safeNextSnapshot, pubPlan.digest)
+        }
         return safeNextSnapshot
       })
     } catch (err) {
@@ -2663,16 +2800,18 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
         const safeErrSnapshot = ensureSafeInboxSnapshot(nextSnapshot, currentSettings)
         currentSnapshot = safeErrSnapshot
-        try {
-          await safeStorageSet(
-            storageKeyFor(STORAGE_KEY_CACHED, pollTargetEnv),
-            truncateSnapshotForCache(safeErrSnapshot) as unknown as JsonValue
-          )
-        } catch {
-          // Permission error already captured in pollError
+        const errPubPlan = pollScheduler.evaluateSnapshotPublish(pollTargetEnv, safeErrSnapshot)
+        if (errPubPlan.shouldPersistStorage) {
+          try {
+            await persistCachedSnapshot(pollTargetEnv, safeErrSnapshot, errPubPlan.digest)
+          } catch {
+            // Permission error already captured in pollError
+          }
         }
-        await safeUpdateStatusBar(safeErrSnapshot)
-        safePostSnapshot(safeErrSnapshot)
+        if (errPubPlan.shouldBroadcastPanel) {
+          await safeUpdateStatusBar(safeErrSnapshot)
+          safePostSnapshot(safeErrSnapshot, errPubPlan.digest)
+        }
         return safeErrSnapshot
       })
     } finally {
@@ -2684,22 +2823,21 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
   }
 
-  const pollOnce = (): Promise<InboxSnapshot> => {
+  const pollOnce = (options?: PollRequestOptions): Promise<InboxSnapshot> => {
     if (isCheckMode) {
       return initializeState().then(() => currentSnapshot)
     }
-    if (inFlightPoll) {
-      return inFlightPoll
-    }
-    let thisPoll!: Promise<InboxSnapshot>
-    thisPoll = runPoll().finally(() => {
-      if (inFlightPoll === thisPoll) {
-        inFlightPoll = null
-        scheduleNextPoll()
-      }
-    })
-    inFlightPoll = thisPoll
-    return thisPoll
+    return pollScheduler.runPoll(
+      {
+        targetEnvironment: currentSettings.targetEnvironment,
+        epoch: envEpoch,
+        forceFull: options?.forceFull === true,
+        stateMutated: options?.stateMutated === true,
+        reason: options?.reason,
+        onIdle: scheduleNextPoll
+      },
+      (execCtx) => runPoll(execCtx)
+    )
   }
 
   const submitReply = (input: SubmitReplyInput, signal: AbortSignal): Promise<SubmitReplyResult> => {
@@ -2793,12 +2931,15 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               truncateSnapshotForCache(updatedTargetCached) as unknown as JsonValue
             )
           }
+          pollScheduler.notifyStateMutation(targetEnv, input.botId)
+          pollScheduler.clearSnapshotDigests(targetEnv)
           return currentSnapshot
         }
 
         replyEpoch++
         repliedEpochByUid.set(uid, replyEpoch)
         latestRepliedSnapshots = nextReplied
+        pollScheduler.notifyStateMutation(targetEnv, input.botId)
 
         const updatedSnapshot = ensureSafeInboxSnapshot(
           {
@@ -2808,10 +2949,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           currentSettings
         )
         currentSnapshot = updatedSnapshot
-        await safeStorageSet(
-          storageKeyFor(STORAGE_KEY_CACHED, targetEnv),
-          truncateSnapshotForCache(updatedSnapshot) as unknown as JsonValue
-        )
+        await persistCachedSnapshot(targetEnv, updatedSnapshot)
         await safeUpdateStatusBar(updatedSnapshot)
         safePostSnapshot(updatedSnapshot)
         return updatedSnapshot
@@ -2823,8 +2961,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       const submitTargetEnv = currentSettings.targetEnvironment
       const submitEnvEpoch = envEpoch
       const triggerPollIfSameEnv = (): void => {
+        pollScheduler.markBotHot(submitTargetEnv, input.botId)
         if (submitEnvEpoch === envEpoch && currentSettings.targetEnvironment === submitTargetEnv) {
-          triggerBackgroundPoll()
+          triggerBackgroundPoll({ forceFull: true, stateMutated: true, reason: 'mutation' })
         }
       }
 
@@ -3097,7 +3236,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
             const refreshed =
               submitEnvEpoch === envEpoch && currentSettings.targetEnvironment === submitTargetEnv
-                ? await pollOnce()
+                ? await pollOnce({ forceFull: true, stateMutated: true, reason: 'mutation' })
                 : currentSnapshot
             rememberCompletedSubmission(submissionId)
             return {
@@ -3312,7 +3451,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       orca.log(`needs-you-inbox: plugin open error (${shortErrorForLog(err)})`)
     } finally {
       if (!disposed) {
-        triggerBackgroundPoll()
+        triggerBackgroundPoll({ forceFull: false, reason: 'panel_open' })
       }
     }
   }
@@ -3459,7 +3598,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   disposables.push(
     orca.panels.handle('inbox.refresh', async (input) => {
       const supportsWaitingZone = input?.supportsWaitingZone === true
-      const snap = await pollOnce()
+      const snap = await pollOnce({ forceFull: true, reason: 'manual' })
       return formatSnapshotForClient(snap, supportsWaitingZone)
     })
   )
@@ -3517,10 +3656,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         },
         currentSettings
       )
-      await safeStorageSet(
-        storageKeyFor(STORAGE_KEY_CACHED),
-        truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
-      )
+      await persistCachedSnapshot(currentSettings.targetEnvironment, currentSnapshot)
       safePostSnapshot(currentSnapshot)
     })
     scheduleNextPoll()
@@ -3556,10 +3692,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         },
         currentSettings
       )
-      await safeStorageSet(
-        storageKeyFor(STORAGE_KEY_CACHED, currentSettings.targetEnvironment),
-        truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
-      )
+      await persistCachedSnapshot(currentSettings.targetEnvironment, currentSnapshot)
       safePostSnapshot(currentSnapshot)
     })
     return sanitizeJsonValue({
@@ -3613,10 +3746,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         },
         currentSettings
       )
-      await safeStorageSet(
-        storageKeyFor(STORAGE_KEY_CACHED, targetEnv),
-        truncateSnapshotForCache(currentSnapshot) as unknown as JsonValue
-      )
+      await persistCachedSnapshot(targetEnv, currentSnapshot)
       safePostSnapshot(currentSnapshot)
     })
 
@@ -3642,7 +3772,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       targetEnvironment: nextTargetEnv
     }
     await switchActiveEnvironmentState(nextSettings)
-    const refreshed = isCheckMode ? currentSnapshot : await pollOnce()
+    const refreshed = isCheckMode
+      ? currentSnapshot
+      : await pollOnce({ forceFull: true, reason: 'env_switch' })
     return sanitizeJsonValue({
       ok: true,
       targetEnvironment: nextTargetEnv,
@@ -4706,7 +4838,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   disposables.push(
     orca.commands.register(COMMAND_REFRESH_INBOX, async () => {
-      return pollOnce()
+      return pollOnce({ forceFull: true, reason: 'manual' })
     })
   )
 
@@ -4724,7 +4856,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           }
           if (environmentChanged) {
             if (!isCheckMode && !disposed) {
-              triggerBackgroundPoll()
+              triggerBackgroundPoll({ forceFull: true, reason: 'env_switch' })
             }
             return
           }
@@ -4744,6 +4876,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       activePollController.abort()
       activePollController = null
     }
+    pollScheduler.cancelInFlight(currentSnapshot)
     while (disposables.length > 0) {
       const d = disposables.pop()
       try {
@@ -4761,7 +4894,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   if (isCheckMode) {
     void initializeState()
   } else {
-    triggerBackgroundPoll()
+    triggerBackgroundPoll({ forceFull: false, reason: 'initial' })
   }
 
   return teardown
