@@ -558,6 +558,105 @@ describe('poll-scheduler unit & 70-bot fleet benchmarks', () => {
       )
       assert.equal(s.isInFlight(), false)
     }
+
+    // 8. Codex Round-3 P2 regression:
+    // `onIdle` throwing synchronously (or returning a rejected Promise) MUST NEVER leave caller
+    // Promises pending, emit unhandled rejections, or wedge subsequent `runPoll` executions!
+    {
+      const s = createPollScheduler<string>({ digestSnapshot: (v) => v })
+      const unhandled: unknown[] = []
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason)
+      }
+      const procEmitter = process as unknown as {
+        on(event: string, listener: (reason: unknown) => void): void
+        off(event: string, listener: (reason: unknown) => void): void
+      }
+      procEmitter.on('unhandledRejection', onUnhandled)
+
+      try {
+        // Synchronous throw in `onIdle` on fulfilled run
+        const r1 = await Promise.race([
+          s.runPoll(
+            {
+              targetEnvironment: 'local',
+              epoch: 1,
+              onIdle: () => {
+                throw new Error('boom-sync-onIdle')
+              }
+            },
+            async () => 'ok-1'
+          ),
+          new Promise<'hung'>((resolve) => setTimeout(() => resolve('hung'), 50))
+        ])
+        assert.equal(r1, 'ok-1')
+        assert.equal(s.isInFlight(), false)
+
+        // Async rejection in `onIdle` + trailing chain
+        let releaseFirst!: () => void
+        const pFirst = s.runPoll(
+          {
+            targetEnvironment: 'local',
+            epoch: 1,
+            onIdle: (() => Promise.reject(new Error('boom-async-onIdle'))) as unknown as () => void
+          },
+          async () => {
+            await new Promise<void>((r) => {
+              releaseFirst = r
+            })
+            return 'ok-2a'
+          }
+        )
+        const pTrailing = s.runPoll(
+          {
+            targetEnvironment: 'local',
+            epoch: 1,
+            stateMutated: true,
+            forceFull: true,
+            onIdle: () => {
+              throw new Error('boom-trailing-onIdle')
+            }
+          },
+          async () => 'ok-2b'
+        )
+        releaseFirst()
+        assert.equal(await pFirst, 'ok-2a')
+        assert.equal(await pTrailing, 'ok-2b')
+        assert.equal(s.isInFlight(), false)
+
+        // Synchronous throw in `onIdle` when executor itself rejects
+        await assert.rejects(
+          () =>
+            s.runPoll(
+              {
+                targetEnvironment: 'local',
+                epoch: 1,
+                onIdle: () => {
+                  throw new Error('boom-on-error-onIdle')
+                }
+              },
+              async () => {
+                throw new Error('executor-failed')
+              }
+            ),
+          /executor-failed/
+        )
+        assert.equal(s.isInFlight(), false)
+
+        // Subsequent normal polls continue working cleanly
+        const rNext = await s.runPoll(
+          { targetEnvironment: 'local', epoch: 1 },
+          async () => 'recovered-clean'
+        )
+        assert.equal(rNext, 'recovered-clean')
+        assert.equal(s.isInFlight(), false)
+
+        await new Promise((r) => setTimeout(r, 20))
+        assert.equal(unhandled.length, 0, 'throwing/rejecting onIdle must cause zero unhandled rejections')
+      } finally {
+        procEmitter.off('unhandledRejection', onUnhandled)
+      }
+    }
   })
 
   test('Tiered adaptive bot scheduling: 70-bot simulation cuts background CLI spawns by >74%, enforces hot-tier 0-skip rules, honors TTL, and deterministic forceFull bypass', () => {

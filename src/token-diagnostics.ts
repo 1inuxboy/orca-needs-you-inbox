@@ -24,7 +24,7 @@ import {
   formatGuardrailRulesMarkdown
 } from './agents-md-rules.ts'
 import {
-  computeFastFileSignatureSync,
+  computeFastFileSignature,
   createIncrementalFileCursor,
   createSqliteFingerprintCache,
   readFirstJsonlLine,
@@ -229,7 +229,10 @@ export type TokenDiagnosticsMetrics = {
   jsonlFullReads?: number
   jsonlTruncationResets?: number
   jsonlBytesRead?: number
+  jsonlVerificationBytesRead?: number
+  jsonlTotalDiskBytesRead?: number
   jsonlBytesSkipped?: number
+  jsonlOversizedLinesSkipped?: number
   wasmChunkScans?: number
   sqliteCacheHits?: number
   diagnosisMemoHits?: number
@@ -369,7 +372,12 @@ export function classifyModelTier(
 }
 
 const REDACT_MEMO_MAX_ENTRIES = 512
+const REDACT_LEAF_MAX_CHARS = 65_536
 const redactMemoCache = new Map<string, string>()
+const SENSITIVE_STRUCT_KEY_RE =
+  /^(?:[A-Za-z0-9_.-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret|authorization|auth))$/i
+const CLI_SECRET_FLAG_ELEMENT_RE =
+  /^--?(?:[A-Za-z0-9_-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret))$/i
 
 export type WasmSensitiveTextRedactor = (
   rawText: string,
@@ -386,50 +394,7 @@ export function setWasmSensitiveTextRedactor(
   redactMemoCache.clear()
 }
 
-export function sanitizeToolArgsForPrompt(rawInput: unknown, homeDirOverride?: string): string {
-  let raw = ''
-  if (typeof rawInput === 'string') {
-    raw = rawInput
-  } else if (rawInput !== null && rawInput !== undefined) {
-    try {
-      raw = JSON.stringify(rawInput)
-    } catch {
-      raw = String(rawInput)
-    }
-  }
-  if (!raw) {
-    return ''
-  }
-
-  const rawHome = homeDirOverride ?? os.homedir()
-  const home = rawHome ? rawHome.replace(/[\\/]+$/, '') : ''
-  const memoKey = raw.length <= 2048 ? `${home}\0${raw}` : ''
-  if (memoKey) {
-    const cached = redactMemoCache.get(memoKey)
-    if (cached !== undefined) {
-      redactMemoCache.delete(memoKey)
-      redactMemoCache.set(memoKey, cached)
-      return cached
-    }
-  }
-
-  const activeRedactor: WasmSensitiveTextRedactor =
-    registeredWasmTextRedactor ??
-    ((text, homeDir, maxChars) => redactSensitiveText(text, homeDir, maxChars))
-
-  const wasmRedacted = activeRedactor(raw, home, MAX_TOOL_ARGS_CHARS)
-  if (typeof wasmRedacted === 'string') {
-    if (memoKey) {
-      redactMemoCache.set(memoKey, wasmRedacted)
-      while (redactMemoCache.size > REDACT_MEMO_MAX_ENTRIES) {
-        const oldest = redactMemoCache.keys().next().value
-        if (oldest === undefined) break
-        redactMemoCache.delete(oldest)
-      }
-    }
-    return wasmRedacted
-  }
-
+function redactPlainTextJsFallback(raw: string, home: string, maxChars: number): string {
   let cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim()
   if (home && home.length > 1) {
     const replaceHomeWithBoundary = (input: string, prefix: string): string => {
@@ -450,21 +415,21 @@ export function sanitizeToolArgsForPrompt(rawInput: unknown, homeDirOverride?: s
     .replace(/[A-Za-z]:\\Users\\[^\\\s"';,)}]+/g, '~')
     .replace(/\b(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@')
     .replace(
-      /\b(Authorization\s*[:=]\s*)(?:"(?:(?:Bearer|Basic|Digest|Token)\s+)?[^"]*"|'(?:(?:Bearer|Basic|Digest|Token)\s+)?[^']*'|(?:(?:Bearer|Basic|Digest|Token)\s+)?[^\s"';,&}]+)/gi,
+      /\b(Authorization\s*[:=]\s*)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|(?:(?:Bearer|Basic|Digest|Token)\s+)?(?:\\\\[\s"';,&}]|\\[^\r\n]|[^\s"';,&}])+)/gi,
       '$1[REDACTED]'
     )
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
     .replace(
-      /("(?:[A-Za-z0-9_.-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret|authorization|auth))"\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s,}\]]+)/gi,
+      /("(?:[A-Za-z0-9_.-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret|authorization|auth))"\s*:\s*)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^\s,}\]]+)/gi,
       '$1"[REDACTED]"'
     )
     .replace(
-      /(^|[\s(;])(--?(?:[A-Za-z0-9_-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret)))(?:(\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s"';,&)]+)|(\s+)(?:"[^"]*"|'[^']*'|(?!--)[^\s"';,&)]+))/gi,
+      /(^|[\s(;])(--?(?:[A-Za-z0-9_-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret)))(?:(\s*=\s*)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|(?:\\\\[\s"';,&)]|\\[^\r\n]|[^\s"';,&)])+)|(\s+)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|(?!--)(?:\\\\[\s"';,&)]|\\[^\r\n]|[^\s"';,&)])+))/gi,
       (_m, pre: string, flag: string, eqSep?: string, wsSep?: string) =>
         `${pre}${flag}${eqSep ?? wsSep ?? ' '}[REDACTED]`
     )
     .replace(
-      /\b([A-Za-z0-9_.-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret|authorization|auth))(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"';,&}]+)/gi,
+      /\b([A-Za-z0-9_.-]*?(?:password|passwd|pwd|token|api[-_]?key|apikey|secret|access[-_]?key|client[-_]?secret|authorization|auth))(\s*[:=]\s*)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|(?:\\\\[\s"';,&}]|\\[^\r\n]|[^\s"';,&}])+)/gi,
       '$1$2[REDACTED]'
     )
     .replace(/\bgh[pousr]_[A-Za-z0-9_]{16,}\b/g, '[REDACTED]')
@@ -475,10 +440,147 @@ export function sanitizeToolArgsForPrompt(rawInput: unknown, homeDirOverride?: s
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}\b/g, '[REDACTED]')
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED]')
 
-  const result =
-    cleaned.length <= MAX_TOOL_ARGS_CHARS
-      ? cleaned
-      : `${cleaned.slice(0, MAX_TOOL_ARGS_CHARS - 3)}...`
+  return cleaned.length <= maxChars
+    ? cleaned
+    : `${cleaned.slice(0, Math.max(0, maxChars - 3))}...`
+}
+
+function redactStructuredLeavesPreStringify(
+  value: unknown,
+  home: string,
+  redactFn: (text: string, homeDir: string, maxChars: number) => string,
+  seen: WeakSet<object>,
+  depth = 0
+): unknown {
+  if (typeof value === 'string') {
+    return value ? redactFn(value, home, REDACT_LEAF_MAX_CHARS) : value
+  }
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value
+  }
+  if (seen.has(value)) {
+    return '[Circular]'
+  }
+  if (depth > 32) {
+    return '[Truncated]'
+  }
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      const outArr: unknown[] = new Array(value.length)
+      for (let i = 0; i < value.length; i++) {
+        const elem = value[i]
+        outArr[i] = redactStructuredLeavesPreStringify(
+          elem,
+          home,
+          redactFn,
+          seen,
+          depth + 1
+        )
+        if (
+          typeof elem === 'string' &&
+          CLI_SECRET_FLAG_ELEMENT_RE.test(elem.trim()) &&
+          i + 1 < value.length &&
+          typeof value[i + 1] === 'string' &&
+          !(value[i + 1] as string).trim().startsWith('--')
+        ) {
+          outArr[i + 1] = '[REDACTED]'
+          i++
+        }
+      }
+      return outArr
+    }
+    if (value instanceof Map) {
+      const entriesObj: Record<string, unknown> = {}
+      for (const [k, v] of value.entries()) {
+        const keyStr = typeof k === 'string' ? k : String(k)
+        if (SENSITIVE_STRUCT_KEY_RE.test(keyStr) && v !== null && v !== undefined) {
+          entriesObj[keyStr] = '[REDACTED]'
+        } else {
+          entriesObj[keyStr] = redactStructuredLeavesPreStringify(
+            v,
+            home,
+            redactFn,
+            seen,
+            depth + 1
+          )
+        }
+      }
+      return entriesObj
+    }
+    if (value instanceof Set) {
+      return Array.from(value).map((item) =>
+        redactStructuredLeavesPreStringify(item, home, redactFn, seen, depth + 1)
+      )
+    }
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_STRUCT_KEY_RE.test(k) && v !== null && v !== undefined) {
+        out[k] = '[REDACTED]'
+      } else {
+        out[k] = redactStructuredLeavesPreStringify(v, home, redactFn, seen, depth + 1)
+      }
+    }
+    return out
+  } finally {
+    seen.delete(value)
+  }
+}
+
+export function sanitizeToolArgsForPrompt(rawInput: unknown, homeDirOverride?: string): string {
+  if (rawInput === null || rawInput === undefined || rawInput === '') {
+    return ''
+  }
+
+  const rawHome = homeDirOverride ?? os.homedir()
+  const home = rawHome ? rawHome.replace(/[\\/]+$/, '') : ''
+  const activeRedactor: WasmSensitiveTextRedactor =
+    registeredWasmTextRedactor ??
+    ((text, homeDir, maxChars) => redactSensitiveText(text, homeDir, maxChars))
+  const runTextRedactor = (text: string, homeDir: string, maxChars: number): string => {
+    const wasmOut = activeRedactor(text, homeDir, maxChars)
+    return typeof wasmOut === 'string'
+      ? wasmOut
+      : redactPlainTextJsFallback(text, homeDir, maxChars)
+  }
+
+  let raw = ''
+  let memoKey = ''
+  if (typeof rawInput === 'string') {
+    raw = rawInput
+    if (!raw) {
+      return ''
+    }
+    memoKey = raw.length <= 2048 ? `${home}\0${raw}` : ''
+    if (memoKey) {
+      const cached = redactMemoCache.get(memoKey)
+      if (cached !== undefined) {
+        redactMemoCache.delete(memoKey)
+        redactMemoCache.set(memoKey, cached)
+        return cached
+      }
+    }
+  } else {
+    // Redact every string leaf & sensitive key BEFORE JSON.stringify so backslash-escaped
+    // whitespace/delimiters (e.g. `{ cmd: "--password=abc\\ TAIL" }`) never turn `\ ` into `\\ `
+    // prior to secret token boundary scanning!
+    try {
+      const preRedacted = redactStructuredLeavesPreStringify(
+        rawInput,
+        home,
+        runTextRedactor,
+        new WeakSet<object>()
+      )
+      raw = JSON.stringify(preRedacted) ?? ''
+    } catch {
+      raw = String(rawInput)
+    }
+    if (!raw) {
+      return ''
+    }
+  }
+
+  const result = runTextRedactor(raw, home, MAX_TOOL_ARGS_CHARS)
 
   if (memoKey) {
     redactMemoCache.set(memoKey, result)
@@ -1170,11 +1272,12 @@ async function statBillFileWithFingerprint(
     return null
   }
   const lower = filePath.toLowerCase()
-  let walSt =
+  const [walSt, primaryContentSig] = await Promise.all([
     lower.endsWith('.db') || lower.endsWith('.sqlite')
-      ? await fileStatOrNull(`${filePath}-wal`)
-      : null
-  const primaryContentSig = computeFastFileSignatureSync(filePath)
+      ? fileStatOrNull(`${filePath}-wal`)
+      : Promise.resolve(null),
+    computeFastFileSignature(filePath)
+  ])
   let companionSt: {
     tag: string
     mtimeMs: number
@@ -1183,27 +1286,41 @@ async function statBillFileWithFingerprint(
   } | null = null
   const { counterpartDbPath, counterpartTranscriptPath } = resolveAgyCompanionPaths(filePath)
   if (counterpartTranscriptPath) {
-    const trSt = await fileStatOrNull(counterpartTranscriptPath)
+    const [trSt, trSig] = await Promise.all([
+      fileStatOrNull(counterpartTranscriptPath),
+      computeFastFileSignature(counterpartTranscriptPath)
+    ])
     if (trSt) {
       companionSt = {
         tag: 'tr',
         mtimeMs: trSt.mtimeMs,
         size: trSt.size,
-        sig: computeFastFileSignatureSync(counterpartTranscriptPath)
+        sig: trSig
       }
     }
   } else if (counterpartDbPath) {
-    const dbSt = await fileStatOrNull(counterpartDbPath)
+    const [dbSt, dbWalSt, dbSig] = await Promise.all([
+      fileStatOrNull(counterpartDbPath),
+      fileStatOrNull(`${counterpartDbPath}-wal`),
+      computeFastFileSignature(counterpartDbPath)
+    ])
     if (dbSt) {
-      const dbWalSt = await fileStatOrNull(`${counterpartDbPath}-wal`)
-      if (dbWalSt && !walSt) {
-        walSt = dbWalSt
-      }
+      const effectiveWalSt = walSt ?? dbWalSt
       companionSt = {
         tag: 'db',
         mtimeMs: dbSt.mtimeMs,
         size: dbSt.size,
-        sig: computeFastFileSignatureSync(counterpartDbPath)
+        sig: dbSig
+      }
+      return {
+        stat: st,
+        fingerprint: buildBillFingerprint(
+          filePath,
+          st,
+          effectiveWalSt,
+          companionSt,
+          primaryContentSig
+        )
       }
     }
   }
@@ -2033,14 +2150,14 @@ export function createTokenDiagnosticsEngine(deps: {
     promptSyntheses: 0
   }
 
-  const getSqliteFingerprintSync = (dbPath: string): string | null =>
-    sqliteFpCache.computeFingerprintSync(dbPath)
+  const getSqliteFingerprintAsync = (dbPath: string): Promise<string | null> =>
+    sqliteFpCache.computeFingerprint(dbPath)
 
-  const getCachedSqliteValue = <T>(
+  const getCachedSqliteValue = async <T>(
     dbPath: string,
     queryKey: string
-  ): { hit: true; value: T } | { hit: false; fp: string | null } => {
-    const res = sqliteFpCache.get<T>(dbPath, queryKey)
+  ): Promise<{ hit: true; value: T } | { hit: false; fp: string | null }> => {
+    const res = await sqliteFpCache.getAsync<T>(dbPath, queryKey)
     if (res.hit) {
       metrics.sqliteCacheHits = (metrics.sqliteCacheHits ?? 0) + 1
       return { hit: true, value: res.value }
@@ -3573,7 +3690,7 @@ export function createTokenDiagnosticsEngine(deps: {
       return map
     }
     const sortedUniqueIds = Array.from(new Set(sessionIds)).sort()
-    const cacheLookup = getCachedSqliteValue<Array<[string, SessionRecordMeta]>>(
+    const cacheLookup = await getCachedSqliteValue<Array<[string, SessionRecordMeta]>>(
       sessDbPath,
       `session_metas:${sortedUniqueIds.join(',')}`
     )
@@ -3704,7 +3821,7 @@ export function createTokenDiagnosticsEngine(deps: {
 
   const readJournalTurnFallback = async (sessionId: string): Promise<TokenStep[]> => {
     const cacheKey = `journal_turns:${sessionId}`
-    const cachedTurns = getCachedSqliteValue<TokenStep[]>(sessDbPath, cacheKey)
+    const cachedTurns = await getCachedSqliteValue<TokenStep[]>(sessDbPath, cacheKey)
     if (cachedTurns.hit) {
       return cachedTurns.value.map((s) => ({ ...s }))
     }
@@ -3803,16 +3920,16 @@ export function createTokenDiagnosticsEngine(deps: {
         meta?.accountHome ?? null
       )
 
-      const readAgyDbExactSteps = (
+      const readAgyDbExactSteps = async (
         targetDbPath: string
-      ): {
+      ): Promise<{
         readOk: boolean
         selfCheckOk: boolean
         skippedOversizedSnapshot: boolean
         steps: TokenStep[]
         fromCache: boolean
-      } => {
-        const cachedDbRes = getCachedSqliteValue<{
+      }> => {
+        const cachedDbRes = await getCachedSqliteValue<{
           readOk: boolean
           selfCheckOk: boolean
           skippedOversizedSnapshot: boolean
@@ -3913,7 +4030,7 @@ export function createTokenDiagnosticsEngine(deps: {
           if (trParsed && trParsed.steps.length > 0) {
             const mergedSteps = trParsed.steps.map((s) => ({ ...s }))
             if (dbPath) {
-              const dbRes = readAgyDbExactSteps(dbPath)
+              const dbRes = await readAgyDbExactSteps(dbPath)
               if (dbRes.readOk && dbRes.selfCheckOk && dbRes.steps.length > 0) {
                 // Enrich missing thinkingTokens on aligned exact steps without altering token totals or step count
                 const commonLen = Math.min(mergedSteps.length, dbRes.steps.length)
@@ -3962,7 +4079,7 @@ export function createTokenDiagnosticsEngine(deps: {
         const billInfo = await statBillFileWithFingerprint(dbPath)
         if (billInfo) {
           const fp = billInfo.fingerprint
-          const dbRes = readAgyDbExactSteps(dbPath)
+          const dbRes = await readAgyDbExactSteps(dbPath)
           if (dbRes.fromCache) {
             metrics.cacheHits++
           } else {
@@ -4411,7 +4528,7 @@ export function createTokenDiagnosticsEngine(deps: {
     if (evaluations.length === 0) {
       return []
     }
-    const sessDbFp = getSqliteFingerprintSync(sessDbPath)
+    const sessDbFp = await getSqliteFingerprintAsync(sessDbPath)
     if (!sessDbFp) {
       return []
     }
@@ -4581,7 +4698,10 @@ export function createTokenDiagnosticsEngine(deps: {
         jsonlFullReads: cm.fullReads,
         jsonlTruncationResets: cm.truncationResets,
         jsonlBytesRead: cm.bytesRead,
+        jsonlVerificationBytesRead: cm.verificationBytesRead,
+        jsonlTotalDiskBytesRead: cm.totalDiskBytesRead,
         jsonlBytesSkipped: cm.bytesSkipped,
+        jsonlOversizedLinesSkipped: cm.oversizedLinesSkipped,
         wasmChunkScans: cm.wasmChunkScans
       }
     },
@@ -5558,9 +5678,14 @@ export function createTokenDiagnosticsEngine(deps: {
       const { candidates, reusedMeta } = await resolveSessionsForTarget(target, claimCtx)
       const metas = await readSessionRecordMetas(candidates.map((c) => c.sessionId))
 
-      const sessDbFp = getSqliteFingerprintSync(sessDbPath) ?? 'none'
-      const botItemsDbFp = getSqliteFingerprintSync(botItemsDbPath) ?? 'none'
-      const orchDbFp = getSqliteFingerprintSync(orchDbPath) ?? 'none'
+      const [rawSessFp, rawBotFp, rawOrchFp] = await Promise.all([
+        getSqliteFingerprintAsync(sessDbPath),
+        getSqliteFingerprintAsync(botItemsDbPath),
+        getSqliteFingerprintAsync(orchDbPath)
+      ])
+      const sessDbFp = rawSessFp ?? 'none'
+      const botItemsDbFp = rawBotFp ?? 'none'
+      const orchDbFp = rawOrchFp ?? 'none'
       const serializeAffiliation = (
         aff: CandidateNodeAffiliation | undefined
       ): string =>

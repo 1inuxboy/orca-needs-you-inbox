@@ -2226,49 +2226,113 @@ fn is_unquoted_secret_delim(b: u8, stop_on_paren: bool, stop_on_brace: bool) -> 
         || (stop_on_brace && b == b'}')
 }
 
-/// Scans an unquoted secret value starting at `start`, treating backslash-escaped spaces and delimiters
-/// (`\ `, `\;`, `\,`, `\&`, `\)`, `\}`, `\\`, and mid-token `\"` / `\'`) as part of the secret token
-/// (unless `\ ` is at EOF or immediately precedes a `-` CLI flag).
+/// Returns `true` if byte position `pos` lies inside an open double-quoted (`"..."`) literal.
+#[inline]
+fn is_inside_double_quoted_literal(ib: &[u8], pos: usize) -> bool {
+    let prefix = &ib[..pos.min(ib.len())];
+    if find_byte_fast(prefix, b'"').is_none() {
+        return false;
+    }
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    while i < prefix.len() {
+        let c = prefix[i];
+        if c == b'\\' && in_quotes {
+            i = (i + 2).min(prefix.len());
+            continue;
+        }
+        if c == b'"' {
+            in_quotes = !in_quotes;
+        }
+        i += 1;
+    }
+    in_quotes
+}
+
+/// Scans an unquoted secret value starting at `start`, treating both POSIX single-backslash escapes
+/// (`\ `, `\;`, `\,`, `\&`, etc.) and JSON-double-escaped sequences inside `"..."` JSON string literals
+/// (`\\ `, `\\;`, `\\,`, etc. produced by `JSON.stringify`) as part of the secret token.
 #[inline]
 fn scan_unquoted_secret_end(
     ib: &[u8],
     start: usize,
     stop_on_paren: bool,
     stop_on_brace: bool,
+    in_json_str: bool,
 ) -> usize {
     let mut e = start;
     while e < ib.len() {
         let c = ib[e];
         if c == b'\\' {
-            if e + 1 >= ib.len() {
-                e += 1;
+            let mut bs = 0usize;
+            while e + bs < ib.len() && ib[e + bs] == b'\\' {
+                bs += 1;
+            }
+            if e + bs >= ib.len() {
+                e += bs;
                 break;
             }
-            let next = ib[e + 1];
-            if next == b'\\' {
-                e += 2;
+            let after = ib[e + bs];
+            if after == b'"' || after == b'\'' {
+                if in_json_str && after == b'"' {
+                    if bs % 2 == 0 {
+                        // Even backslashes in JSON (`\\"`): literal backslash(es) right before closing outer `"`
+                        e += bs;
+                        break;
+                    }
+                    if bs % 4 == 3 {
+                        // `\\\"` doubly-escaped inner quote inside JSON string
+                        e += bs + 1;
+                        continue;
+                    }
+                    // `bs % 4 == 1` (`\"`): escaped quote inside JSON string
+                    if e + bs + 1 < ib.len()
+                        && !is_unquoted_secret_delim(ib[e + bs + 1], stop_on_paren, stop_on_brace)
+                    {
+                        e += bs + 1;
+                        continue;
+                    }
+                    e += bs - 1;
+                    break;
+                }
+                if bs % 2 == 1 {
+                    if e + bs + 1 < ib.len()
+                        && !is_unquoted_secret_delim(ib[e + bs + 1], stop_on_paren, stop_on_brace)
+                    {
+                        e += bs + 1;
+                        continue;
+                    }
+                    e += bs - 1;
+                    break;
+                }
+                e += bs;
                 continue;
             }
-            if next == b' ' {
-                let starts_long_flag =
-                    e + 3 < ib.len() && ib[e + 2] == b'-' && ib[e + 3] == b'-';
-                if e + 2 < ib.len() && ib[e + 2] != b' ' && !starts_long_flag {
-                    e += 2;
-                    continue;
+
+            let escapes_next = if in_json_str {
+                bs == 1 || (bs % 4) == 2
+            } else {
+                (bs % 2) == 1
+            };
+
+            if escapes_next {
+                if after == b' ' {
+                    let starts_long_flag = e + bs + 2 < ib.len()
+                        && ib[e + bs + 1] == b'-'
+                        && ib[e + bs + 2] == b'-';
+                    if e + bs + 1 < ib.len() && ib[e + bs + 1] != b' ' && !starts_long_flag {
+                        e += bs + 1;
+                        continue;
+                    }
+                    e += bs;
+                    break;
                 }
-                e += 1;
-                break;
+                e += bs + 1;
+                continue;
             }
-            if next == b'"' || next == b'\'' {
-                if e + 2 < ib.len()
-                    && !is_unquoted_secret_delim(ib[e + 2], stop_on_paren, stop_on_brace)
-                {
-                    e += 2;
-                    continue;
-                }
-                break;
-            }
-            e += 2;
+
+            // Even literal backslashes (`\\` in raw or `\\\\` in JSON): consume backslashes and let loop inspect `after`
+            e += bs;
             continue;
         }
         if is_unquoted_secret_delim(c, stop_on_paren, stop_on_brace) {
@@ -2563,13 +2627,16 @@ fn pass_authorization_header(src: &str, dst: &mut String) -> bool {
                     let val_end = if let Some(q_end) = scan_quoted_secret_end(ib, val_start) {
                         Some(q_end)
                     } else {
+                        let in_json_str = is_inside_double_quoted_literal(ib, val_start);
                         let scheme_off = match_auth_scheme_prefix(&ib[val_start..]);
                         let after_scheme = val_start + scheme_off;
-                        let e = scan_unquoted_secret_end(ib, after_scheme, false, true);
+                        let e =
+                            scan_unquoted_secret_end(ib, after_scheme, false, true, in_json_str);
                         if e > after_scheme {
                             Some(e)
                         } else {
-                            let e2 = scan_unquoted_secret_end(ib, val_start, false, true);
+                            let e2 =
+                                scan_unquoted_secret_end(ib, val_start, false, true, in_json_str);
                             if e2 > val_start {
                                 Some(e2)
                             } else {
@@ -2778,7 +2845,8 @@ fn match_cli_flag_value(ib: &[u8], val_start: usize, allow_double_dash: bool) ->
     if !allow_double_dash && val_start + 2 <= ib.len() && &ib[val_start..val_start + 2] == b"--" {
         return None;
     }
-    let e = scan_unquoted_secret_end(ib, val_start, true, false);
+    let in_json_str = is_inside_double_quoted_literal(ib, val_start);
+    let e = scan_unquoted_secret_end(ib, val_start, true, false, in_json_str);
     if e > val_start {
         Some(e)
     } else {
@@ -2889,7 +2957,8 @@ fn pass_unquoted_secret_assignments(src: &str, dst: &mut String) -> bool {
                         let val_end = if let Some(q_end) = scan_quoted_secret_end(ib, sep_end) {
                             Some(q_end)
                         } else {
-                            let e = scan_unquoted_secret_end(ib, sep_end, false, true);
+                            let in_json_str = is_inside_double_quoted_literal(ib, sep_end);
+                            let e = scan_unquoted_secret_end(ib, sep_end, false, true, in_json_str);
                             if e > sep_end {
                                 Some(e)
                             } else {

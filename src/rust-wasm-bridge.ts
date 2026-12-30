@@ -244,9 +244,16 @@ function isSensitiveObjectKey(key: string): boolean {
   return trimmed.length >= 3 && SENSITIVE_OBJECT_KEY_RE.test(trimmed)
 }
 
-function redactStructuredValueRecursive(value: unknown, seen: WeakSet<object>): unknown {
+function redactStructuredValueRecursive(
+  value: unknown,
+  seen: WeakSet<object>,
+  redactStringLeaf: (s: string) => string
+): unknown {
   if (value === null || value === undefined) {
     return value
+  }
+  if (typeof value === 'string') {
+    return value ? redactStringLeaf(value) : value
   }
   if (typeof value === 'bigint') {
     return value.toString()
@@ -255,7 +262,7 @@ function redactStructuredValueRecursive(value: unknown, seen: WeakSet<object>): 
     return value
   }
   if (value instanceof Date || value instanceof RegExp || value instanceof Error) {
-    return String(value)
+    return redactStringLeaf(String(value))
   }
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
     return '[Binary]'
@@ -267,7 +274,7 @@ function redactStructuredValueRecursive(value: unknown, seen: WeakSet<object>): 
 
   try {
     if (Array.isArray(value)) {
-      return value.map((item) => redactStructuredValueRecursive(item, seen))
+      return value.map((item) => redactStructuredValueRecursive(item, seen, redactStringLeaf))
     }
     if (value instanceof Map) {
       const mapped: Record<string, unknown> = {}
@@ -275,17 +282,21 @@ function redactStructuredValueRecursive(value: unknown, seen: WeakSet<object>): 
         const keyStr = String(k)
         mapped[keyStr] = isSensitiveObjectKey(keyStr)
           ? '[REDACTED]'
-          : redactStructuredValueRecursive(v, seen)
+          : redactStructuredValueRecursive(v, seen, redactStringLeaf)
       }
       return mapped
     }
     if (value instanceof Set) {
-      return Array.from(value, (item) => redactStructuredValueRecursive(item, seen))
+      return Array.from(value, (item) =>
+        redactStructuredValueRecursive(item, seen, redactStringLeaf)
+      )
     }
 
     const out: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = isSensitiveObjectKey(k) ? '[REDACTED]' : redactStructuredValueRecursive(v, seen)
+      out[k] = isSensitiveObjectKey(k)
+        ? '[REDACTED]'
+        : redactStructuredValueRecursive(v, seen, redactStringLeaf)
     }
     return out
   } finally {
@@ -293,7 +304,10 @@ function redactStructuredValueRecursive(value: unknown, seen: WeakSet<object>): 
   }
 }
 
-function stringifyUnknownForRedaction(rawInput: unknown): string {
+function stringifyUnknownForRedaction(
+  rawInput: unknown,
+  redactStringLeaf: (s: string) => string
+): string {
   if (typeof rawInput === 'string') {
     return rawInput
   }
@@ -303,7 +317,7 @@ function stringifyUnknownForRedaction(rawInput: unknown): string {
   try {
     const sanitizedStruct =
       typeof rawInput === 'object'
-        ? redactStructuredValueRecursive(rawInput, new WeakSet<object>())
+        ? redactStructuredValueRecursive(rawInput, new WeakSet<object>(), redactStringLeaf)
         : rawInput
     return JSON.stringify(sanitizedStruct) ?? ''
   } catch {
@@ -502,42 +516,99 @@ function isUnquotedSecretDelimJs(
   )
 }
 
+function isInsideDoubleQuotedLiteralJs(s: string, pos: number): boolean {
+  const limit = Math.min(pos, s.length)
+  if (s.indexOf('"') < 0 || s.indexOf('"') >= limit) {
+    return false
+  }
+  let inQuotes = false
+  let i = 0
+  while (i < limit) {
+    const c = s[i]
+    if (c === '\\' && inQuotes) {
+      i = Math.min(limit, i + 2)
+      continue
+    }
+    if (c === '"') {
+      inQuotes = !inQuotes
+    }
+    i++
+  }
+  return inQuotes
+}
+
 function scanUnquotedSecretEndJs(
   s: string,
   start: number,
   stopOnParen: boolean,
-  stopOnBrace: boolean
+  stopOnBrace: boolean,
+  inJsonStr: boolean
 ): number {
   let e = start
   while (e < s.length) {
     const c = s[e]
     if (c === '\\') {
-      if (e + 1 >= s.length) {
-        e++
+      let bs = 0
+      while (e + bs < s.length && s[e + bs] === '\\') {
+        bs++
+      }
+      if (e + bs >= s.length) {
+        e += bs
         break
       }
-      const next = s[e + 1]
-      if (next === '\\') {
-        e += 2
+      const after = s[e + bs]
+      if (after === '"' || after === "'") {
+        if (inJsonStr && after === '"') {
+          if (bs % 2 === 0) {
+            e += bs
+            break
+          }
+          if (bs % 4 === 3) {
+            e += bs + 1
+            continue
+          }
+          if (
+            e + bs + 1 < s.length &&
+            !isUnquotedSecretDelimJs(s[e + bs + 1], stopOnParen, stopOnBrace)
+          ) {
+            e += bs + 1
+            continue
+          }
+          e += bs - 1
+          break
+        }
+        if (bs % 2 === 1) {
+          if (
+            e + bs + 1 < s.length &&
+            !isUnquotedSecretDelimJs(s[e + bs + 1], stopOnParen, stopOnBrace)
+          ) {
+            e += bs + 1
+            continue
+          }
+          e += bs - 1
+          break
+        }
+        e += bs
         continue
       }
-      if (next === ' ') {
-        const startsLongFlag = e + 3 < s.length && s[e + 2] === '-' && s[e + 3] === '-'
-        if (e + 2 < s.length && s[e + 2] !== ' ' && !startsLongFlag) {
-          e += 2
-          continue
+
+      const escapesNext = inJsonStr ? bs === 1 || bs % 4 === 2 : bs % 2 === 1
+      if (escapesNext) {
+        if (after === ' ') {
+          const startsLongFlag =
+            e + bs + 2 < s.length && s[e + bs + 1] === '-' && s[e + bs + 2] === '-'
+          if (e + bs + 1 < s.length && s[e + bs + 1] !== ' ' && !startsLongFlag) {
+            e += bs + 1
+            continue
+          }
+          e += bs
+          break
         }
-        e++
-        break
+        e += bs + 1
+        continue
       }
-      if (next === '"' || next === "'") {
-        if (e + 2 < s.length && !isUnquotedSecretDelimJs(s[e + 2], stopOnParen, stopOnBrace)) {
-          e += 2
-          continue
-        }
-        break
-      }
-      e += 2
+
+      e += bs
       continue
     }
     if (isUnquotedSecretDelimJs(c, stopOnParen, stopOnBrace)) {
@@ -573,13 +644,14 @@ function replaceAuthorizationJs(s: string): string {
         if (valStart < s.length) {
           let valEnd = scanQuotedSecretEndJs(s, valStart)
           if (valEnd < 0) {
+            const inJsonStr = isInsideDoubleQuotedLiteralJs(s, valStart)
             const schemeMatch = /^(?:Bearer|Basic|Digest|Token) +/i.exec(s.slice(valStart))
             const afterScheme = valStart + (schemeMatch ? schemeMatch[0].length : 0)
-            const e = scanUnquotedSecretEndJs(s, afterScheme, false, true)
+            const e = scanUnquotedSecretEndJs(s, afterScheme, false, true, inJsonStr)
             if (e > afterScheme) {
               valEnd = e
             } else {
-              const e2 = scanUnquotedSecretEndJs(s, valStart, false, true)
+              const e2 = scanUnquotedSecretEndJs(s, valStart, false, true, inJsonStr)
               if (e2 > valStart) valEnd = e2
             }
           }
@@ -645,7 +717,8 @@ function matchCliFlagValueJs(s: string, valStart: number, allowDoubleDash: boole
   const qEnd = scanQuotedSecretEndJs(s, valStart)
   if (qEnd > valStart) return qEnd
   if (!allowDoubleDash && s.startsWith('--', valStart)) return -1
-  const e = scanUnquotedSecretEndJs(s, valStart, true, false)
+  const inJsonStr = isInsideDoubleQuotedLiteralJs(s, valStart)
+  const e = scanUnquotedSecretEndJs(s, valStart, true, false, inJsonStr)
   return e > valStart ? e : -1
 }
 
@@ -713,7 +786,8 @@ function replaceUnquotedSecretAssignmentsJs(s: string): string {
           if (sepEnd < s.length) {
             let valEnd = scanQuotedSecretEndJs(s, sepEnd)
             if (valEnd < 0) {
-              const e = scanUnquotedSecretEndJs(s, sepEnd, false, true)
+              const inJsonStr = isInsideDoubleQuotedLiteralJs(s, sepEnd)
+              const e = scanUnquotedSecretEndJs(s, sepEnd, false, true, inJsonStr)
               if (e > sepEnd) valEnd = e
             }
             if (valEnd > sepEnd) {
@@ -1332,11 +1406,7 @@ export function createRustWasmEngine(
     for (let idx = 0; idx < recordCount; idx++) {
       const kindCode = view.getUint32(HEADER_BYTES + idx * RECORD_BYTES, true)
       if (kindCode === RECORD_KIND_FALLBACK_LINE) {
-        const replayed = scanJsonlChunkJsFallback(chunkBytes, format, options)
-        return {
-          ...replayed,
-          engine: 'wasm'
-        }
+        return scanJsonlChunkJsFallback(chunkBytes, format, options)
       }
     }
 
@@ -1513,7 +1583,9 @@ export function createRustWasmEngine(
     homeDirOverride?: string,
     maxChars: number = DEFAULT_REDACT_MAX_CHARS
   ): string {
-    const str = stringifyUnknownForRedaction(rawInput)
+    const str = stringifyUnknownForRedaction(rawInput, (leaf) =>
+      redactSensitiveText(leaf, homeDirOverride, 0)
+    )
     if (!str) {
       return ''
     }

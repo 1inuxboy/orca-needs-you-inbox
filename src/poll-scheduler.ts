@@ -435,6 +435,26 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     }
   }
 
+  const invokeOnIdleSafely = (cb?: () => unknown): void => {
+    if (typeof cb !== 'function') {
+      return
+    }
+    try {
+      const res = cb()
+      if (
+        res !== null &&
+        (typeof res === 'object' || typeof res === 'function') &&
+        typeof (res as { then?: unknown }).then === 'function'
+      ) {
+        void Promise.resolve(res).catch(() => {
+          // Isolate async onIdle errors from causing unhandled rejections.
+        })
+      }
+    } catch {
+      // Isolate synchronous onIdle throws so runPoll callers never hang or reject unhandled.
+    }
+  }
+
   const launchExecution = (params: {
     targetEnvironment: string
     epoch: number
@@ -542,13 +562,13 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
 
     const handlePostExecution = (
       outcome: { ok: true; value: TSnapshot } | { ok: false; error: unknown }
-    ): void => {
+    ): (() => void) | undefined => {
       metrics.activeConcurrentRuns = Math.max(0, metrics.activeConcurrentRuns - 1)
       const wasActiveOwner = isCurrentActiveInFlight()
       state.superseded = true
       drainSupersededTrailings(state.supersededTrailings, outcome)
       if (!wasActiveOwner) {
-        return
+        return undefined
       }
       inFlight = null
 
@@ -569,7 +589,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
             isTrailing: true
           })
           trailingRun.then(trailing.resolve, trailing.reject)
-          return
+          return undefined
         }
 
         // Never drop a mismatched trailing waiter without settling its Promise.
@@ -578,17 +598,19 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
         settleTrailingWaiter(mismatchedTrailing, outcome)
       }
 
-      state.onIdle?.()
+      return state.onIdle
     }
 
     execPromise.then(
       (value) => {
-        handlePostExecution({ ok: true, value })
+        const idleCb = handlePostExecution({ ok: true, value })
         resolveTracked(value)
+        invokeOnIdleSafely(idleCb)
       },
       (error) => {
-        handlePostExecution({ ok: false, error })
+        const idleCb = handlePostExecution({ ok: false, error })
         rejectTracked(error)
+        invokeOnIdleSafely(idleCb)
       }
     )
 

@@ -43,13 +43,20 @@ export type IncrementalCursorReadResult = {
   logModel: string | null
   sessionMetaId: string | null
   readMode: IncrementalReadMode
+  /** JSONL transcript payload bytes scanned for records (`0` on `cache-hit`, appended range on `incremental`). */
   bytesRead: number
+  /** Prefix/tail integrity verification bytes read from disk via rolling 64KB digest checks. */
+  verificationBytesRead: number
+  /** Total physical bytes read from the OS file handle (`bytesRead + verificationBytesRead`). */
+  totalDiskBytesRead: number
+  /** Transcript payload bytes skipped from JSONL parsing (`parsedByteOffset` on `incremental`, `size` on `cache-hit`). */
   bytesSkipped: number
   size: number
   mtimeMs: number
   parsedByteOffset: number
   trailingBytes: number
   usedWasmScanner: boolean
+  skippedOversizedLines: number
 }
 
 export type IncrementalCursorEntrySnapshot = {
@@ -70,9 +77,16 @@ export type IncrementalFileCursorMetrics = {
   fullReads: number
   truncationResets: number
   evictions: number
+  /** JSONL transcript payload bytes scanned for records. */
   bytesRead: number
+  /** Prefix/tail integrity verification bytes read from disk. */
+  verificationBytesRead: number
+  /** Total physical bytes read from disk (`bytesRead + verificationBytesRead`). */
+  totalDiskBytesRead: number
+  /** Transcript payload bytes skipped from JSONL parsing. */
   bytesSkipped: number
   wasmChunkScans: number
+  oversizedLinesSkipped: number
 }
 
 /**
@@ -129,6 +143,9 @@ const DEFAULT_MAX_CURSOR_ENTRIES = 256
 const HASH_BLOCK_BYTES = 64 * 1024
 const DEFAULT_STREAM_WINDOW_BYTES = 256 * 1024
 const MIN_STREAM_WINDOW_BYTES = 256
+const DEFAULT_MAX_SINGLE_LINE_BYTES = 16 * 1024 * 1024
+const MIN_MAX_SINGLE_LINE_BYTES = 512
+const MAX_POOLED_IO_BUFFERS = 4
 
 const FNV64_CHAIN_BASIS = 0xcbf29ce484222325n
 const FNV64_CHAIN_PRIME = 0x00000100000001b3n
@@ -1000,35 +1017,59 @@ class RollingFullDigestHasher {
         : 0n
     return `${this.totalBytes}:${this.completedBlocks}:${this.chainHash.toString(16)}:${tailHash.toString(16)}`
   }
+
+  clone(): RollingFullDigestHasher {
+    const copy = new RollingFullDigestHasher()
+    copy.chainHash = this.chainHash
+    copy.completedBlocks = this.completedBlocks
+    copy.partialFill = this.partialFill
+    copy.totalBytes = this.totalBytes
+    if (this.partialFill > 0) {
+      copy.partialBuf.set(this.partialBuf.subarray(0, this.partialFill), 0)
+    }
+    return copy
+  }
 }
 
 async function readFullRangeRollingDigest(
   fh: fs.FileHandle,
   startOffset: number,
   byteLength: number,
-  ioScratch64k: NodeBuffer
-): Promise<{ ok: boolean; digest: string; hasher: RollingFullDigestHasher }> {
+  exclusiveScratch64k: NodeBuffer
+): Promise<{
+  ok: boolean
+  digest: string
+  hasher: RollingFullDigestHasher
+  physicalBytesRead: number
+}> {
   const hasher = new RollingFullDigestHasher()
   if (byteLength <= 0) {
-    return { ok: true, digest: 'empty', hasher }
+    return { ok: true, digest: 'empty', hasher, physicalBytesRead: 0 }
   }
   let remaining = byteLength
   let pos = startOffset
+  let physicalBytesRead = 0
   while (remaining > 0) {
     const toRead = Math.min(HASH_BLOCK_BYTES, remaining)
-    const { bytesRead } = await fh.read(ioScratch64k, 0, toRead, pos)
+    const { bytesRead } = await fh.read(exclusiveScratch64k, 0, toRead, pos)
     if (bytesRead <= 0) {
-      return { ok: false, digest: `short:${byteLength - remaining}`, hasher }
+      return {
+        ok: false,
+        digest: `short:${byteLength - remaining}`,
+        hasher,
+        physicalBytesRead
+      }
     }
     hasher.update(
       bytesRead === HASH_BLOCK_BYTES
-        ? ioScratch64k
-        : ioScratch64k.subarray(0, bytesRead)
+        ? exclusiveScratch64k
+        : exclusiveScratch64k.subarray(0, bytesRead)
     )
     pos += bytesRead
     remaining -= bytesRead
+    physicalBytesRead += bytesRead
   }
-  return { ok: true, digest: hasher.digest(), hasher }
+  return { ok: true, digest: hasher.digest(), hasher, physicalBytesRead }
 }
 
 function hashInMemoryBytesRolling(bytes: Uint8Array | null): string {
@@ -1062,6 +1103,7 @@ type CursorCacheEntry = {
 export function createIncrementalFileCursor(options?: {
   maxEntries?: number
   streamChunkBytes?: number
+  maxSingleLineBytes?: number
   useRustWasm?: boolean
   wasmChunkScanner?: WasmJsonlChunkScanner | null
 }): IncrementalFileCursor {
@@ -1079,12 +1121,36 @@ export function createIncrementalFileCursor(options?: {
       ? Math.floor(options.streamChunkBytes)
       : DEFAULT_STREAM_WINDOW_BYTES
 
+  const maxSingleLineBytes =
+    typeof options?.maxSingleLineBytes === 'number' &&
+    Number.isFinite(options.maxSingleLineBytes) &&
+    options.maxSingleLineBytes >= MIN_MAX_SINGLE_LINE_BYTES
+      ? Math.floor(options.maxSingleLineBytes)
+      : DEFAULT_MAX_SINGLE_LINE_BYTES
+
   const useRustWasm = options?.useRustWasm ?? true
   let wasmScanner: WasmJsonlChunkScanner | null = options?.wasmChunkScanner ?? null
   const entries = new Map<string, CursorCacheEntry>()
   const inFlightByKey = new Map<string, Promise<IncrementalCursorReadResult | null>>()
-  const sharedHashScratch64k = Buffer.allocUnsafe(HASH_BLOCK_BYTES)
-  const sharedStreamWindow = Buffer.allocUnsafe(streamWindowBytes)
+
+  // Strict checkout/release pool: every active in-flight `executeReadAndParse` owns an EXCLUSIVE
+  // buffer pair until its `finally` block completes, eliminating cross-file concurrent buffer races!
+  type ExclusiveIoBuffers = {
+    hashScratch64k: NodeBuffer
+    streamWindow: NodeBuffer
+  }
+  const ioBufferPool: ExclusiveIoBuffers[] = []
+  const acquireIoBuffers = (): ExclusiveIoBuffers =>
+    ioBufferPool.pop() ?? {
+      hashScratch64k: Buffer.allocUnsafe(HASH_BLOCK_BYTES),
+      streamWindow: Buffer.allocUnsafe(streamWindowBytes)
+    }
+  const releaseIoBuffers = (bufs: ExclusiveIoBuffers): void => {
+    if (ioBufferPool.length < MAX_POOLED_IO_BUFFERS) {
+      ioBufferPool.push(bufs)
+    }
+  }
+
   const metrics: IncrementalFileCursorMetrics = {
     cacheHits: 0,
     incrementalReads: 0,
@@ -1092,8 +1158,11 @@ export function createIncrementalFileCursor(options?: {
     truncationResets: 0,
     evictions: 0,
     bytesRead: 0,
+    verificationBytesRead: 0,
+    totalDiskBytesRead: 0,
     bytesSkipped: 0,
-    wasmChunkScans: 0
+    wasmChunkScans: 0,
+    oversizedLinesSkipped: 0
   }
 
   const touchEntry = (key: string, entry: CursorCacheEntry): void => {
@@ -1167,6 +1236,7 @@ export function createIncrementalFileCursor(options?: {
     key: string,
     format: JsonlTranscriptFormat
   ): Promise<IncrementalCursorReadResult | null> => {
+    const ioBufs = acquireIoBuffers()
     let fh: fs.FileHandle | null = null
     try {
       fh = await fs.open(filePath, 'r')
@@ -1185,6 +1255,7 @@ export function createIncrementalFileCursor(options?: {
       let committedPrefixIntact = false
       let trailingSuffixIntact = false
       let verifiedPrefixHasher: RollingFullDigestHasher | null = null
+      let verificationBytesThisCall = 0
 
       if (existing) {
         identityMatches = isSameFileIdentity(existing.identity, liveIdentity)
@@ -1197,8 +1268,9 @@ export function createIncrementalFileCursor(options?: {
               fh,
               0,
               existing.parsedByteOffset,
-              sharedHashScratch64k
+              ioBufs.hashScratch64k
             )
+            verificationBytesThisCall += prefixCheck.physicalBytesRead
             if (prefixCheck.ok && prefixCheck.digest === existing.prefixFullDigest) {
               committedPrefixIntact = true
               verifiedPrefixHasher = prefixCheck.hasher
@@ -1213,8 +1285,9 @@ export function createIncrementalFileCursor(options?: {
                 fh,
                 existing.parsedByteOffset,
                 newSize - existing.parsedByteOffset,
-                sharedHashScratch64k
+                ioBufs.hashScratch64k
               )
+              verificationBytesThisCall += tailCheck.physicalBytesRead
               trailingSuffixIntact =
                 tailCheck.ok && tailCheck.digest === existing.tailFullDigest
             }
@@ -1222,16 +1295,20 @@ export function createIncrementalFileCursor(options?: {
         }
       }
 
-      // Verified cache hit: (size, mtimeMs), (dev, ino, birthtimeMs), AND exact full-byte rolling digest match
+      // Verified cache hit: file identity, byte size, AND exact full-byte rolling digest match
       if (
         existing &&
         existing.size === newSize &&
-        existing.mtimeMs === newMtimeMs &&
         identityMatches &&
         committedPrefixIntact &&
         trailingSuffixIntact
       ) {
+        if (existing.mtimeMs !== newMtimeMs) {
+          existing.mtimeMs = newMtimeMs
+        }
         metrics.cacheHits++
+        metrics.verificationBytesRead += verificationBytesThisCall
+        metrics.totalDiskBytesRead += verificationBytesThisCall
         metrics.bytesSkipped += newSize
         touchEntry(key, existing)
         return {
@@ -1240,12 +1317,15 @@ export function createIncrementalFileCursor(options?: {
           sessionMetaId: existing.materialized.sessionMetaId,
           readMode: 'cache-hit',
           bytesRead: 0,
+          verificationBytesRead: verificationBytesThisCall,
+          totalDiskBytesRead: verificationBytesThisCall,
           bytesSkipped: newSize,
           size: newSize,
           mtimeMs: newMtimeMs,
           parsedByteOffset: existing.parsedByteOffset,
           trailingBytes: existing.size - existing.parsedByteOffset,
-          usedWasmScanner: false
+          usedWasmScanner: false,
+          skippedOversizedLines: 0
         }
       }
 
@@ -1262,10 +1342,6 @@ export function createIncrementalFileCursor(options?: {
           !identityMatches ||
           !committedPrefixIntact ||
           (newSize === existing!.size && !trailingSuffixIntact))
-      const sameSizeRewrite =
-        Boolean(existing) &&
-        newSize === existing!.size &&
-        (newMtimeMs !== existing!.mtimeMs || !trailingSuffixIntact)
 
       if (shrankOrRotated) {
         metrics.truncationResets++
@@ -1274,7 +1350,6 @@ export function createIncrementalFileCursor(options?: {
       if (
         existing &&
         !shrankOrRotated &&
-        !sameSizeRewrite &&
         identityMatches &&
         committedPrefixIntact &&
         verifiedPrefixHasher &&
@@ -1297,13 +1372,21 @@ export function createIncrementalFileCursor(options?: {
       }
 
       // Bounded chunk streaming over `[parsedByteOffset .. newSize)`:
-      // Never allocates a contiguous Buffer of size `newSize - parsedByteOffset`.
-      // Splits strictly on `0x0A` (`\n`), carrying partial lines across window seams cleanly.
+      // - Uses exclusive `ioBufs.streamWindow` (never shared across concurrent reads).
+      // - Collects partial line chunks in `carryChunks` without repeated `Buffer.concat`.
+      // - Enforces `maxSingleLineBytes` (default 16 MB): oversized lines without `\n` switch
+      //   to streaming drop mode (`0` bytes retained in RAM) while keeping `parsedByteOffset`,
+      //   `prefixFullDigest`, and `tailFullDigest` 100% exact.
       let readCursor = parsedByteOffset
       let actualBytesRead = 0
       let usedWasmScanner = false
+      let skippedOversizedThisCall = 0
       let carryChunks: NodeBuffer[] = []
       let carryTotalBytes = 0
+      let droppingOversizedLine = false
+      let oversizedPrefixRolling = null as RollingFullDigestHasher | null
+      let oversizedTailRolling = null as RollingFullDigestHasher | null
+      let oversizedByteCount = 0
 
       const commitCompleteSlice = (slice: NodeBuffer): void => {
         if (slice.byteLength <= 0) return
@@ -1314,79 +1397,169 @@ export function createIncrementalFileCursor(options?: {
         parsedByteOffset += slice.byteLength
       }
 
+      const startOversizedDrop = (extraPart?: Uint8Array): void => {
+        droppingOversizedLine = true
+        oversizedPrefixRolling = prefixHasher.clone()
+        oversizedTailRolling = new RollingFullDigestHasher()
+        oversizedByteCount = 0
+        for (let i = 0; i < carryChunks.length; i++) {
+          oversizedPrefixRolling.update(carryChunks[i])
+          oversizedTailRolling.update(carryChunks[i])
+          oversizedByteCount += carryChunks[i].byteLength
+        }
+        carryChunks = []
+        carryTotalBytes = 0
+        if (extraPart && extraPart.byteLength > 0) {
+          oversizedPrefixRolling.update(extraPart)
+          oversizedTailRolling.update(extraPart)
+          oversizedByteCount += extraPart.byteLength
+        }
+      }
+
+      const appendPendingFragment = (fragment: Uint8Array): void => {
+        if (fragment.byteLength <= 0) return
+        if (droppingOversizedLine) {
+          oversizedPrefixRolling!.update(fragment)
+          oversizedTailRolling!.update(fragment)
+          oversizedByteCount += fragment.byteLength
+          return
+        }
+        if (carryTotalBytes + fragment.byteLength > maxSingleLineBytes) {
+          startOversizedDrop(fragment)
+          return
+        }
+        const copy = Buffer.from(fragment)
+        carryChunks.push(copy)
+        carryTotalBytes += copy.byteLength
+      }
+
+      const finishOversizedLineAtNewline = (headThroughNewline: Uint8Array): void => {
+        oversizedPrefixRolling!.update(headThroughNewline)
+        oversizedByteCount += headThroughNewline.byteLength
+        prefixHasher = oversizedPrefixRolling!
+        parsedByteOffset += oversizedByteCount
+        droppingOversizedLine = false
+        oversizedPrefixRolling = null
+        oversizedTailRolling = null
+        oversizedByteCount = 0
+        skippedOversizedThisCall++
+        metrics.oversizedLinesSkipped++
+      }
+
+      const processFreshRemainderSlice = (slice: NodeBuffer): void => {
+        let offset = 0
+        while (offset < slice.byteLength) {
+          const remSlice = slice.subarray(offset)
+          const firstNl = remSlice.indexOf(0x0a)
+          if (firstNl < 0) {
+            appendPendingFragment(remSlice)
+            break
+          }
+          // If the next line exceeds `maxSingleLineBytes`, skip just that single line cleanly
+          if (firstNl + 1 > maxSingleLineBytes) {
+            const hugeLine = remSlice.subarray(0, firstNl + 1)
+            prefixHasher.update(hugeLine)
+            parsedByteOffset += hugeLine.byteLength
+            skippedOversizedThisCall++
+            metrics.oversizedLinesSkipped++
+            offset += firstNl + 1
+            continue
+          }
+          // Batch as many consecutive normal-sized complete lines as possible in one WASM scan!
+          let batchEnd = firstNl + 1
+          while (batchEnd < remSlice.byteLength) {
+            const nextRelNl = remSlice.subarray(batchEnd).indexOf(0x0a)
+            if (nextRelNl < 0) {
+              break
+            }
+            const lineLen = nextRelNl + 1
+            if (lineLen > maxSingleLineBytes) {
+              break
+            }
+            batchEnd += lineLen
+          }
+          commitCompleteSlice(remSlice.subarray(0, batchEnd))
+          offset += batchEnd
+        }
+      }
+
       while (readCursor < newSize) {
         const toRead = Math.min(streamWindowBytes, newSize - readCursor)
-        const { bytesRead } = await fh.read(sharedStreamWindow, 0, toRead, readCursor)
+        const { bytesRead } = await fh.read(ioBufs.streamWindow, 0, toRead, readCursor)
         if (bytesRead <= 0) {
           break
         }
         readCursor += bytesRead
         actualBytesRead += bytesRead
-        const windowSlice = sharedStreamWindow.subarray(0, bytesRead)
+        const windowSlice = ioBufs.streamWindow.subarray(0, bytesRead)
 
-        if (carryTotalBytes === 0) {
-          const lastNl = windowSlice.lastIndexOf(0x0a)
-          if (lastNl >= 0) {
-            commitCompleteSlice(windowSlice.subarray(0, lastNl + 1))
-            if (lastNl + 1 < bytesRead) {
-              const rem = Buffer.from(windowSlice.subarray(lastNl + 1, bytesRead))
-              carryChunks = [rem]
-              carryTotalBytes = rem.byteLength
-            }
+        if (droppingOversizedLine) {
+          const firstNl = windowSlice.indexOf(0x0a)
+          if (firstNl < 0) {
+            appendPendingFragment(windowSlice)
           } else {
-            const copy = Buffer.from(windowSlice)
-            carryChunks = [copy]
-            carryTotalBytes = copy.byteLength
+            finishOversizedLineAtNewline(windowSlice.subarray(0, firstNl + 1))
+            if (firstNl + 1 < bytesRead) {
+              processFreshRemainderSlice(windowSlice.subarray(firstNl + 1, bytesRead))
+            }
           }
+        } else if (carryTotalBytes === 0) {
+          processFreshRemainderSlice(windowSlice)
         } else {
           const firstNl = windowSlice.indexOf(0x0a)
           if (firstNl < 0) {
-            const copy = Buffer.from(windowSlice)
-            carryChunks.push(copy)
-            carryTotalBytes += copy.byteLength
+            appendPendingFragment(windowSlice)
           } else {
             const headPart = windowSlice.subarray(0, firstNl + 1)
-            const stitchedLine = Buffer.concat(
-              [...carryChunks, headPart],
-              carryTotalBytes + headPart.byteLength
-            )
-            carryChunks = []
-            carryTotalBytes = 0
-            commitCompleteSlice(stitchedLine)
-
+            const totalStitchedLen = carryTotalBytes + headPart.byteLength
+            if (totalStitchedLen > maxSingleLineBytes) {
+              startOversizedDrop()
+              finishOversizedLineAtNewline(headPart)
+            } else {
+              const stitchedLine = Buffer.concat(
+                [...carryChunks, headPart],
+                totalStitchedLen
+              )
+              carryChunks = []
+              carryTotalBytes = 0
+              commitCompleteSlice(stitchedLine)
+            }
             if (firstNl + 1 < bytesRead) {
-              const rest = windowSlice.subarray(firstNl + 1, bytesRead)
-              const restLastNl = rest.lastIndexOf(0x0a)
-              if (restLastNl >= 0) {
-                commitCompleteSlice(rest.subarray(0, restLastNl + 1))
-                if (restLastNl + 1 < rest.byteLength) {
-                  const rem = Buffer.from(rest.subarray(restLastNl + 1))
-                  carryChunks = [rem]
-                  carryTotalBytes = rem.byteLength
-                }
-              } else {
-                const rem = Buffer.from(rest)
-                carryChunks = [rem]
-                carryTotalBytes = rem.byteLength
-              }
+              processFreshRemainderSlice(windowSlice.subarray(firstNl + 1, bytesRead))
             }
           }
         }
       }
 
-      const uncommittedTrailing: NodeBuffer | null =
-        carryTotalBytes === 0
-          ? null
-          : carryChunks.length === 1
+      let uncommittedTrailing: NodeBuffer | null = null
+      let trailingBytesCount = 0
+      let tailFullDigest = 'none'
+
+      if (droppingOversizedLine) {
+        // EOF reached inside an unterminated >maxSingleLineBytes trailing line:
+        // Zero payload bytes kept in memory, while preserving exact trailing byte count & rolling digest!
+        uncommittedTrailing = null
+        trailingBytesCount = oversizedByteCount
+        tailFullDigest = oversizedTailRolling ? oversizedTailRolling.digest() : 'none'
+        skippedOversizedThisCall++
+        metrics.oversizedLinesSkipped++
+      } else if (carryTotalBytes > 0) {
+        uncommittedTrailing =
+          carryChunks.length === 1
             ? carryChunks[0]
             : Buffer.concat(carryChunks, carryTotalBytes)
+        trailingBytesCount = uncommittedTrailing.byteLength
+        tailFullDigest = hashInMemoryBytesRolling(uncommittedTrailing)
+      }
 
       const materialized = materializeCursorState(state, uncommittedTrailing)
-      const effectiveSize = parsedByteOffset + (uncommittedTrailing?.byteLength ?? 0)
+      const effectiveSize = parsedByteOffset + trailingBytesCount
       const prefixFullDigest = prefixHasher.digest()
-      const tailFullDigest = hashInMemoryBytesRolling(uncommittedTrailing)
+      const totalDiskBytesThisCall = actualBytesRead + verificationBytesThisCall
 
       metrics.bytesRead += actualBytesRead
+      metrics.verificationBytesRead += verificationBytesThisCall
+      metrics.totalDiskBytesRead += totalDiskBytesThisCall
       metrics.bytesSkipped += bytesSkippedThisCall
 
       const nextEntry: CursorCacheEntry = {
@@ -1411,12 +1584,15 @@ export function createIncrementalFileCursor(options?: {
         sessionMetaId: materialized.sessionMetaId,
         readMode,
         bytesRead: actualBytesRead,
+        verificationBytesRead: verificationBytesThisCall,
+        totalDiskBytesRead: totalDiskBytesThisCall,
         bytesSkipped: bytesSkippedThisCall,
         size: effectiveSize,
         mtimeMs: newMtimeMs,
         parsedByteOffset,
-        trailingBytes: uncommittedTrailing?.byteLength ?? 0,
-        usedWasmScanner
+        trailingBytes: trailingBytesCount,
+        usedWasmScanner,
+        skippedOversizedLines: skippedOversizedThisCall
       }
     } catch {
       return null
@@ -1428,6 +1604,7 @@ export function createIncrementalFileCursor(options?: {
           // ignore close errors
         }
       }
+      releaseIoBuffers(ioBufs)
     }
   }
 
@@ -1517,8 +1694,11 @@ export function createIncrementalFileCursor(options?: {
       metrics.truncationResets = 0
       metrics.evictions = 0
       metrics.bytesRead = 0
+      metrics.verificationBytesRead = 0
+      metrics.totalDiskBytesRead = 0
       metrics.bytesSkipped = 0
       metrics.wasmChunkScans = 0
+      metrics.oversizedLinesSkipped = 0
     }
   }
 }
@@ -1563,7 +1743,12 @@ export type SqliteWalFingerprintMetrics = {
 }
 
 export interface SqliteFingerprintCache {
+  computeFingerprint(dbPath: string): Promise<string | null>
   computeFingerprintSync(dbPath: string): string | null
+  getAsync<T>(
+    dbPath: string,
+    queryKey: string
+  ): Promise<{ hit: true; fp: string; value: T } | { hit: false; fp: string | null }>
   get<T>(
     dbPath: string,
     queryKey: string
@@ -1576,26 +1761,47 @@ export interface SqliteFingerprintCache {
 
 const DEFAULT_MAX_SQLITE_CACHE_ENTRIES = 256
 const SQLITE_HEADER_PROBE_BYTES = 100
+const WAL_SYNC_PROBE_BYTES = 128
 const SHM_PROBE_BYTES = 96
-const syncRollingScratch64k = Buffer.allocUnsafe(HASH_BLOCK_BYTES)
 
-function readSyncProbeDigest(targetPath: string, totalSize: number, maxProbeBytes: number): string {
-  if (totalSize <= 0) {
-    return '0'
+const asyncHashPool64k: NodeBuffer[] = []
+function acquireAsyncScratch64k(): NodeBuffer {
+  return asyncHashPool64k.pop() ?? Buffer.allocUnsafe(HASH_BLOCK_BYTES)
+}
+function releaseAsyncScratch64k(buf: NodeBuffer): void {
+  if (asyncHashPool64k.length < MAX_POOLED_IO_BUFFERS) {
+    asyncHashPool64k.push(buf)
   }
-  let fd: number | null = null
+}
+
+async function readAsyncProbeDigest(
+  targetPath: string,
+  maxProbeBytes: number
+): Promise<{ stat: fs.FileStats; id: FileIdentity; digest: string } | null> {
+  let fh: fs.FileHandle | null = null
   try {
-    fd = openSync(targetPath, 'r')
-    const headLen = Math.min(maxProbeBytes, totalSize)
+    fh = await fs.open(targetPath, 'r')
+    const st = await fh.stat()
+    if (!st.isFile()) {
+      return null
+    }
+    const id = extractFileIdentity(st as unknown as RuntimeExtendedStats)
+    if (st.size <= 0) {
+      return { stat: st, id, digest: '0' }
+    }
+    const headLen = Math.min(maxProbeBytes, st.size)
     const buf = Buffer.allocUnsafe(headLen)
-    const n = readSync(fd, buf, 0, headLen, 0)
-    return hashSnapshotFnv1a64(n === headLen ? buf : buf.subarray(0, Math.max(0, n)))
+    const { bytesRead } = await fh.read(buf, 0, headLen, 0)
+    const digest = hashSnapshotFnv1a64(
+      bytesRead === headLen ? buf : buf.subarray(0, Math.max(0, bytesRead))
+    )
+    return { stat: st, id, digest }
   } catch {
-    return 'unreadable'
+    return null
   } finally {
-    if (fd !== null) {
+    if (fh) {
       try {
-        closeSync(fd)
+        await fh.close()
       } catch {
         // ignore close errors
       }
@@ -1603,110 +1809,156 @@ function readSyncProbeDigest(targetPath: string, totalSize: number, maxProbeByte
   }
 }
 
-function readSyncFullRollingDigest(targetPath: string, totalSize: number): string {
-  if (totalSize <= 0) {
-    return '0'
-  }
-  let fd: number | null = null
+async function readAsyncFullRollingFileSignature(
+  targetPath: string
+): Promise<{ stat: fs.FileStats; id: FileIdentity; digest: string } | null> {
+  const scratch = acquireAsyncScratch64k()
+  let fh: fs.FileHandle | null = null
   try {
-    fd = openSync(targetPath, 'r')
-    const hasher = new RollingFullDigestHasher()
-    let remaining = totalSize
-    let pos = 0
-    while (remaining > 0) {
-      const toRead = Math.min(HASH_BLOCK_BYTES, remaining)
-      const n = readSync(fd, syncRollingScratch64k, 0, toRead, pos)
-      if (n <= 0) {
-        return `short:${totalSize - remaining}`
-      }
-      hasher.update(
-        n === HASH_BLOCK_BYTES
-          ? syncRollingScratch64k
-          : syncRollingScratch64k.subarray(0, n)
-      )
-      pos += n
-      remaining -= n
+    fh = await fs.open(targetPath, 'r')
+    const st = await fh.stat()
+    if (!st.isFile()) {
+      return null
     }
-    return hasher.digest()
+    const id = extractFileIdentity(st as unknown as RuntimeExtendedStats)
+    if (st.size <= 0) {
+      return { stat: st, id, digest: '0' }
+    }
+    const check = await readFullRangeRollingDigest(fh, 0, st.size, scratch)
+    return {
+      stat: st,
+      id,
+      digest: check.ok ? check.digest : 'unreadable'
+    }
   } catch {
-    return 'unreadable'
+    return null
   } finally {
-    if (fd !== null) {
+    if (fh) {
       try {
-        closeSync(fd)
+        await fh.close()
       } catch {
         // ignore close errors
       }
     }
+    releaseAsyncScratch64k(scratch)
   }
 }
 
 /**
- * Computes a fast synchronous content + identity signature for `.jsonl`, `.db`, or `.sqlite` files:
- * - For `.jsonl` / transcript files: streams a full-file 64 KB block-chained WASM FNV-1a digest
- *   (zero whole-file allocation, zero middle-of-file sampling blind spots) + `(size, mtimeMs, dev, ino, birthtimeMs)`.
- * - For `.db` / `.sqlite` files: includes 100B SQLite header change-counter + full `-wal` rolling digest + `-shm` `WalIndexHdr`.
+ * Non-blocking async content + identity signature for `.jsonl`, `.db`, or `.sqlite` files:
+ * - Uses async `fs.open` + `await fh.read` with an exclusive pooled 64 KB buffer so multi-MB
+ *   transcripts or `-wal` files NEVER block Node's event loop synchronously!
  */
-export function computeFastFileSignatureSync(filePath: string): string | null {
-  try {
-    const rawSt = statSync(filePath)
-    if (!rawSt.isFile()) {
-      return null
-    }
-    const id = extractFileIdentity(rawSt as unknown as RuntimeExtendedStats)
-    const lower = filePath.toLowerCase()
-    const isSqlite = lower.endsWith('.db') || lower.endsWith('.sqlite')
-    if (isSqlite) {
-      return computeSqliteCompositeFingerprintSync(filePath, rawSt, id)
-    }
-    const fullRollingSig = readSyncFullRollingDigest(filePath, rawSt.size)
-    return `${rawSt.size}:${rawSt.mtimeMs}:${id.dev ?? 0}:${id.ino ?? 0}:${Math.floor(id.birthtimeMs ?? 0)}:${fullRollingSig}`
-  } catch {
+export async function computeFastFileSignature(filePath: string): Promise<string | null> {
+  const lower = filePath.toLowerCase()
+  if (lower.endsWith('.db') || lower.endsWith('.sqlite')) {
+    return computeSqliteCompositeFingerprintAsync(filePath)
+  }
+  const info = await readAsyncFullRollingFileSignature(filePath)
+  if (!info) {
     return null
+  }
+  return `${info.stat.size}:${info.stat.mtimeMs}:${info.id.dev ?? 0}:${info.id.ino ?? 0}:${Math.floor(info.id.birthtimeMs ?? 0)}:${info.digest}`
+}
+
+async function computeSqliteCompositeFingerprintAsync(
+  dbPath: string
+): Promise<string | null> {
+  const dbProbe = await readAsyncProbeDigest(dbPath, SQLITE_HEADER_PROBE_BYTES)
+  if (!dbProbe) {
+    return null
+  }
+  const [walInfo, shmProbe] = await Promise.all([
+    readAsyncFullRollingFileSignature(`${dbPath}-wal`),
+    readAsyncProbeDigest(`${dbPath}-shm`, SHM_PROBE_BYTES)
+  ])
+  const walSig = walInfo
+    ? `${walInfo.stat.size}:${walInfo.stat.mtimeMs}:${walInfo.id.ino ?? 0}:${walInfo.digest}`
+    : 'nowal'
+  const shmSig = shmProbe
+    ? `${shmProbe.stat.size}:${shmProbe.stat.mtimeMs}:${shmProbe.id.ino ?? 0}:${shmProbe.digest}`
+    : 'noshm'
+  return `${dbProbe.stat.size}:${dbProbe.stat.mtimeMs}:${dbProbe.id.ino ?? 0}:${dbProbe.digest}|${walSig}|${shmSig}`
+}
+
+function readSyncBoundedProbeDigest(
+  targetPath: string,
+  totalSize: number,
+  headMax: number,
+  tailMax: number
+): string {
+  if (totalSize <= 0) {
+    return '0'
+  }
+  let fd: number | null = null
+  try {
+    fd = openSync(targetPath, 'r')
+    const headLen = Math.min(headMax, totalSize)
+    if (tailMax <= 0 || totalSize <= headLen) {
+      const buf = Buffer.allocUnsafe(headLen)
+      const n = readSync(fd, buf, 0, headLen, 0)
+      return hashSnapshotFnv1a64(n === headLen ? buf : buf.subarray(0, Math.max(0, n)))
+    }
+    const tailLen = Math.min(tailMax, totalSize - headLen)
+    const buf = Buffer.allocUnsafe(headLen + tailLen)
+    const nHead = readSync(fd, buf, 0, headLen, 0)
+    const nTail = readSync(fd, buf, nHead, tailLen, Math.max(0, totalSize - tailLen))
+    return hashSnapshotFnv1a64(buf.subarray(0, Math.max(0, nHead + nTail)))
+  } catch {
+    return 'unreadable'
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // ignore close errors
+      }
+    }
   }
 }
 
-function computeSqliteCompositeFingerprintSync(
-  dbPath: string,
-  preStat?: { size: number; mtimeMs: number; isFile(): boolean },
-  preId?: FileIdentity
-): string | null {
+function computeSqliteCompositeFingerprintSyncBounded(dbPath: string): string | null {
   try {
-    const st = preStat ?? statSync(dbPath)
+    const st = statSync(dbPath)
     if (!st.isFile()) {
       return null
     }
-    const id = preId ?? extractFileIdentity(st as unknown as RuntimeExtendedStats)
-    // Bytes 24..27 of the 100-byte SQLite header hold the File Change Counter (incremented on every non-WAL write)
-    const dbHdr = readSyncProbeDigest(dbPath, st.size, SQLITE_HEADER_PROBE_BYTES)
-
+    const id = extractFileIdentity(st as unknown as RuntimeExtendedStats)
+    const dbHdr = readSyncBoundedProbeDigest(dbPath, st.size, SQLITE_HEADER_PROBE_BYTES, 0)
     let walSig = 'nowal'
     try {
       const walPath = `${dbPath}-wal`
       const walSt = statSync(walPath)
       if (walSt.isFile()) {
         const walId = extractFileIdentity(walSt as unknown as RuntimeExtendedStats)
-        const walDigest = readSyncFullRollingDigest(walPath, walSt.size)
+        const walDigest = readSyncBoundedProbeDigest(
+          walPath,
+          walSt.size,
+          WAL_SYNC_PROBE_BYTES,
+          WAL_SYNC_PROBE_BYTES
+        )
         walSig = `${walSt.size}:${walSt.mtimeMs}:${walId.ino ?? 0}:${walDigest}`
       }
     } catch {
-      // WAL file is optional
+      // WAL optional
     }
-
     let shmSig = 'noshm'
     try {
       const shmPath = `${dbPath}-shm`
       const shmSt = statSync(shmPath)
       if (shmSt.isFile()) {
         const shmId = extractFileIdentity(shmSt as unknown as RuntimeExtendedStats)
-        // First 96 bytes of -shm hold both 48-byte WalIndexHdr copies (iChange, mxFrame, nBackfill)
-        const shmDigest = readSyncProbeDigest(shmPath, shmSt.size, SHM_PROBE_BYTES)
+        const shmDigest = readSyncBoundedProbeDigest(
+          shmPath,
+          shmSt.size,
+          SHM_PROBE_BYTES,
+          0
+        )
         shmSig = `${shmSt.size}:${shmSt.mtimeMs}:${shmId.ino ?? 0}:${shmDigest}`
       }
     } catch {
-      // SHM file is optional
+      // SHM optional
     }
-
     return `${st.size}:${st.mtimeMs}:${id.ino ?? 0}:${dbHdr}|${walSig}|${shmSig}`
   } catch {
     return null
@@ -1715,7 +1967,7 @@ function computeSqliteCompositeFingerprintSync(
 
 /**
  * Bounded LRU cache for SQLite bill & session queries keyed by `dbPath` + `${dbPath}-wal` + `${dbPath}-shm`
- * `(size, mtimeMs, ino)` + SQLite 100-byte header change-counter & WAL/SHM header digests.
+ * `(size, mtimeMs, ino)` + SQLite 100-byte header change-counter & WAL/SHM digests.
  */
 export function createSqliteFingerprintCache(options?: {
   maxEntries?: number
@@ -1737,29 +1989,46 @@ export function createSqliteFingerprintCache(options?: {
     evictions: 0
   }
 
+  const lookupWithFp = <T>(
+    dbPath: string,
+    fp: string | null,
+    queryKey: string
+  ): { hit: true; fp: string; value: T } | { hit: false; fp: string | null } => {
+    if (!fp) {
+      metrics.misses++
+      return { hit: false, fp: null }
+    }
+    const normalizedDbPath = normalizeCursorPath(dbPath)
+    const key = `${normalizedDbPath}\0${queryKey}`
+    const existing = store.get(key)
+    if (existing && existing.fp === fp) {
+      store.delete(key)
+      store.set(key, existing)
+      metrics.hits++
+      return { hit: true, fp, value: existing.value as T }
+    }
+    metrics.misses++
+    return { hit: false, fp }
+  }
+
+  const computeFingerprint = (dbPath: string): Promise<string | null> =>
+    computeSqliteCompositeFingerprintAsync(dbPath)
+
   const computeFingerprintSync = (dbPath: string): string | null =>
-    computeSqliteCompositeFingerprintSync(dbPath)
+    computeSqliteCompositeFingerprintSyncBounded(dbPath)
 
   return {
+    computeFingerprint,
     computeFingerprintSync,
+
+    async getAsync<T>(dbPath: string, queryKey: string) {
+      const fp = await computeFingerprint(dbPath)
+      return lookupWithFp<T>(dbPath, fp, queryKey)
+    },
 
     get<T>(dbPath: string, queryKey: string) {
       const fp = computeFingerprintSync(dbPath)
-      if (!fp) {
-        metrics.misses++
-        return { hit: false, fp: null }
-      }
-      const normalizedDbPath = normalizeCursorPath(dbPath)
-      const key = `${normalizedDbPath}\0${queryKey}`
-      const existing = store.get(key)
-      if (existing && existing.fp === fp) {
-        store.delete(key)
-        store.set(key, existing)
-        metrics.hits++
-        return { hit: true, fp, value: existing.value as T }
-      }
-      metrics.misses++
-      return { hit: false, fp }
+      return lookupWithFp<T>(dbPath, fp, queryKey)
     },
 
     set<T>(dbPath: string, queryKey: string, fp: string | null, value: T) {

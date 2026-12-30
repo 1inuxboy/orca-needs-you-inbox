@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { assert, describe, test } from 'orca/testing'
 
 import {
+  computeFastFileSignature,
   createIncrementalFileCursor,
   createSqliteFingerprintCache,
   readFirstJsonlLine
@@ -759,7 +760,11 @@ describe('Incremental File Cursor & Lazy Token Diagnostics', () => {
       assert.equal(incRes.readMode, 'incremental')
       assert.equal(incRes.usedWasmScanner, true, 'incremental append must scan via Rust WASM')
       assert.equal(incRes.bytesRead, appendedByteSize)
+      assert.equal(incRes.verificationBytesRead, initialByteSize)
+      assert.equal(incRes.totalDiskBytesRead, initialByteSize + appendedByteSize)
       assert.equal(incRes.bytesSkipped, initialByteSize)
+      assert.equal(hitRes.verificationBytesRead, initialByteSize)
+      assert.equal(hitRes.totalDiskBytesRead, initialByteSize)
       assert.equal(incRes.steps.length, lineCount + 1)
       assert.ok(
         incElapsedMs < fullElapsedMs,
@@ -768,7 +773,7 @@ describe('Incremental File Cursor & Lazy Token Diagnostics', () => {
       assert.ok(hitElapsedMs < fullElapsedMs)
 
       console.info(
-        `[BENCH:incremental-cursor] file=${(initialByteSize / (1024 * 1024)).toFixed(2)}MB (${lineCount} lines) | fullRead+JS=${fullElapsedMs.toFixed(2)}ms (${initialByteSize}B) | incrementalAppend+WASM=${incElapsedMs.toFixed(2)}ms (${appendedByteSize}B, ${(fullElapsedMs / Math.max(incElapsedMs, 0.01)).toFixed(1)}x faster) | cacheHit=${hitElapsedMs.toFixed(3)}ms (0B) | wasmBytes=${getRustWasmByteLength()}B`
+        `[BENCH:incremental-cursor] file=${(initialByteSize / (1024 * 1024)).toFixed(2)}MB (${lineCount} lines) | fullRead+JS=${fullElapsedMs.toFixed(2)}ms (${initialByteSize}B) | incrementalAppend+WASM=${incElapsedMs.toFixed(2)}ms (scan=${appendedByteSize}B, verify=${incRes.verificationBytesRead}B, totalDisk=${incRes.totalDiskBytesRead}B) | cacheHit=${hitElapsedMs.toFixed(3)}ms (scan=0B, verify=${hitRes.verificationBytesRead}B) | wasmBytes=${getRustWasmByteLength()}B`
       )
 
       // Verify real Rust WASM bridge integration end-to-end (scanJsonlChunk + redactSensitiveText)
@@ -1506,6 +1511,218 @@ describe('Incremental File Cursor & Lazy Token Diagnostics', () => {
       const d4 = await homeEngine.diagnosePipeline(openHomeTarget)
       assert.equal(d4.badge.llmCalls, 3)
       assert.equal(homeEngine.getMetrics().promptSyntheses, 2)
+    })
+  })
+
+  test('Codex R3 Repro P0, P1 & P2: 16-file x 1,000-line concurrent diagnosePipeline isolation + repeat memo hits, pre-stringify { cmd: "--password=abc\\\\ TAIL" } redaction, maxSingleLineBytes streaming cap, and async file signature', async () => {
+    await withTempDir(async (dir) => {
+      // 1. P1: `{ cmd: "--password=abc\\ TAIL" }` pre-stringify string leaf redaction
+      const structuredInput = {
+        cmd: '--password=abc\\ TAIL',
+        nested: {
+          args: ['curl', '--api-key', 'tok123\\ LEAKED_SUFFIX', '--verbose'],
+          clientSecret: 'raw_secret_val\"quote'
+        }
+      }
+      const sanitizedStructured = sanitizeToolArgsForPrompt(structuredInput, 'C:\\Users\\Demo')
+      assert.equal(
+        sanitizedStructured.includes('TAIL'),
+        false,
+        'escaped space tail inside structured object leaf must be redacted BEFORE JSON.stringify'
+      )
+      assert.equal(sanitizedStructured.includes('abc'), false)
+      assert.equal(sanitizedStructured.includes('LEAKED_SUFFIX'), false)
+      assert.equal(sanitizedStructured.includes('raw_secret_val'), false)
+      assert.ok(sanitizedStructured.includes('[REDACTED]'))
+
+      // Also verify already-stringified JSON containing `--password=abc\\ TAIL`
+      const preStringified = JSON.stringify({ cmd: '--password=abc\\ TAIL' })
+      const sanitizedPreStringified = sanitizeToolArgsForPrompt(preStringified, 'C:\\Users\\Demo')
+      assert.equal(sanitizedPreStringified.includes('TAIL'), false)
+      assert.equal(sanitizedPreStringified.includes('abc'), false)
+
+      // 2. P0: Exact Codex E2E 16-file x 1,000-line concurrent diagnosePipeline across distinct files
+      const orcaDataDir = path.join(dir, 'orca-16')
+      const claudeDir = path.join(dir, 'claude-16')
+      const codexDir = path.join(dir, 'codex-16')
+      const projDir = path.join(claudeDir, 'proj-16')
+      await fs.mkdir(orcaDataDir, { recursive: true })
+      await fs.mkdir(projDir, { recursive: true })
+      await fs.mkdir(codexDir, { recursive: true })
+
+      const sessDbPath = path.join(orcaDataDir, 'agent-session-domain.db')
+      const sessDb = new DatabaseSync(sessDbPath)
+      sessDb.exec(`
+        CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT);
+        CREATE TABLE journal_items (
+          ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT,
+          kind TEXT,
+          payload_json TEXT,
+          turn_completed_at TEXT
+        );
+      `)
+
+      const fileCount = 16
+      const linesPerFile = 1_000
+      const targets: TokenPipelineTarget[] = []
+
+      for (let i = 0; i < fileCount; i++) {
+        const hexSuffix = i.toString(16).padStart(12, '0')
+        const nativeId = `16161616-0000-4000-8000-${hexSuffix}`
+        const sessionId = `sess-concurrent-${i}`
+        const filePath = path.join(projDir, `${nativeId}.jsonl`)
+        const perLineInput = 100 + i
+        const fileLines: string[] = new Array(linesPerFile)
+        for (let lineIdx = 0; lineIdx < linesPerFile; lineIdx++) {
+          fileLines[lineIdx] = makeClaudeJsonlLine({
+            id: `f${i}-m${lineIdx}`,
+            ts: 1_700_000_000_000 + lineIdx * 100,
+            input: perLineInput,
+            output: 10,
+            note: `payload-file-${i}-${'z'.repeat(160)}`
+          })
+        }
+        await fs.writeFile(filePath, fileLines.join('\n') + '\n', 'utf8')
+
+        sessDb
+          .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+          .run(
+            sessionId,
+            JSON.stringify({
+              provider: 'claude',
+              providerHandleChain: [{ handle: { provider: 'claude', sessionId: nativeId } }],
+              lastTurn: { state: 'settled' }
+            })
+          )
+        if (i === 0) {
+          sessDb
+            .prepare(
+              'INSERT INTO journal_items (session_id, kind, payload_json, turn_completed_at) VALUES (?, ?, ?, ?)'
+            )
+            .run(
+              sessionId,
+              'tool-call',
+              JSON.stringify({
+                name: 'exec_cmd',
+                observedAt: 1_700_000_000_500,
+                input: { cmd: '--password=abc\\ TAIL' },
+                tokens: 25_000
+              }),
+              '2026-12-30T04:00:00Z'
+            )
+        }
+
+        targets.push({
+          pipelineKey: `task:CONCURRENT-${i}`,
+          taskKey: `CONCURRENT-${i}`,
+          title: `Concurrent Pipeline ${i}`,
+          isCompleted: true,
+          relayChain: [
+            {
+              nodeId: `worker:${i}`,
+              roleKind: 'bot',
+              botId: `bot-${i}`,
+              displayName: `Bot-${i}`,
+              visualState: 'completed',
+              round: 1,
+              chatId: sessionId,
+              chatAvailable: true,
+              handedOffAt: 1_700_000_000_000,
+              handoffSummary: null,
+              links: []
+            }
+          ],
+          workerPods: [],
+          updatedAt: 1_700_000_500_000
+        })
+      }
+      sessDb.close()
+
+      const engine = createTokenDiagnosticsEngine({
+        sources: { orcaDataDir, claudeProjectsDir: claudeDir, codexSessionsDir: codexDir }
+      })
+
+      // Fire all 16 pipelines concurrently!
+      const wave1 = await Promise.all(targets.map((t) => engine.diagnosePipeline(t)))
+      for (let i = 0; i < fileCount; i++) {
+        const expectedTotalInput = (100 + i) * linesPerFile
+        assert.equal(
+          wave1[i].badge.llmCalls,
+          linesPerFile,
+          `file_${i} concurrent diagnosePipeline must parse all ${linesPerFile} calls`
+        )
+        assert.equal(
+          wave1[i].badge.totalInputTokens,
+          expectedTotalInput,
+          `file_${i} expected ${expectedTotalInput} totalInputTokens without cross-file buffer corruption`
+        )
+      }
+      // Verify file_0 tool-call spike redacted `{ cmd: "--password=abc\\ TAIL" }` end-to-end
+      assert.equal(wave1[0].spikes.length, 1)
+      assert.equal(wave1[0].spikes[0].argsSummary.includes('TAIL'), false)
+      assert.equal(wave1[0].optimizationPrompt.includes('TAIL'), false)
+
+      // Repeat concurrent wave -> all 16 must hit uncorrupted memo cache cleanly!
+      const memoHitsBeforeWave2 = engine.getMetrics().diagnosisMemoHits ?? 0
+      const wave2 = await Promise.all(targets.map((t) => engine.diagnosePipeline(t)))
+      assert.equal(
+        (engine.getMetrics().diagnosisMemoHits ?? 0) - memoHitsBeforeWave2,
+        fileCount,
+        'second concurrent wave must achieve 16/16 memo hits'
+      )
+      for (let i = 0; i < fileCount; i++) {
+        assert.equal(wave2[i].badge.totalInputTokens, (100 + i) * linesPerFile)
+      }
+
+      // 3. P2-a & P2-b & P2-c: maxSingleLineBytes bounded streaming cap + async computeFastFileSignature + truthful metrics
+      const boundedLineCursor = createIncrementalFileCursor({
+        streamChunkBytes: 256,
+        maxSingleLineBytes: 1024
+      })
+      const oversizedPath = path.join(dir, 'oversized-single-line.jsonl')
+      const validBefore = makeClaudeJsonlLine({ id: 'ok-1', ts: 1000, input: 1500, output: 50 })
+      const giantNonUsageBlob = JSON.stringify({ type: 'giant_blob', dump: 'G'.repeat(5000) })
+      const validAfter = makeClaudeJsonlLine({ id: 'ok-2', ts: 2000, input: 2500, output: 70 })
+      await fs.writeFile(
+        oversizedPath,
+        [validBefore, giantNonUsageBlob, validAfter].join('\n') + '\n',
+        'utf8'
+      )
+
+      const ov1 = await boundedLineCursor.readAndParse(oversizedPath, 'claude')
+      assert.ok(ov1)
+      assert.equal(ov1.skippedOversizedLines, 1)
+      assert.deepEqual(
+        ov1.steps.map((s) => s.uncachedInputTokens),
+        [1500, 2500],
+        'oversized single line must be skipped in O(1) memory while preserving surrounding valid lines'
+      )
+      assert.equal(boundedLineCursor.getMetrics().oversizedLinesSkipped, 1)
+
+      // Subsequent cache hit & incremental append after oversized line must preserve exact rolling prefix digest!
+      const ovHit = await boundedLineCursor.readAndParse(oversizedPath, 'claude')
+      assert.ok(ovHit)
+      assert.equal(ovHit.readMode, 'cache-hit')
+      assert.equal(ovHit.bytesRead, 0)
+      assert.ok(ovHit.verificationBytesRead > 5000)
+      assert.equal(ovHit.totalDiskBytesRead, ovHit.verificationBytesRead)
+
+      await fs.appendFile(
+        oversizedPath,
+        makeClaudeJsonlLine({ id: 'ok-3', ts: 3000, input: 3500, output: 90 }) + '\n',
+        'utf8'
+      )
+      const ovAppended = await boundedLineCursor.readAndParse(oversizedPath, 'claude')
+      assert.ok(ovAppended)
+      assert.equal(ovAppended.readMode, 'incremental')
+      assert.deepEqual(
+        ovAppended.steps.map((s) => s.uncachedInputTokens),
+        [1500, 2500, 3500]
+      )
+
+      const asyncSig1 = await computeFastFileSignature(oversizedPath)
+      assert.ok(typeof asyncSig1 === 'string' && asyncSig1.length > 10)
     })
   })
 })

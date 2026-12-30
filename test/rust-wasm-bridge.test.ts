@@ -274,15 +274,24 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
     const deep150 = buildDeeplyNestedArrayJson(150, '{"note":"deep"}')
     const ultraDeep2500 = buildDeeplyNestedArrayJson(2500, '42')
 
-    // 1. Claude JSONL with 150-level & 2500-level nested fields before and after `usage`
+    // 1. Claude JSONL with 150-level (native WASM) & 2500-level (honest js-fallback replay) nested fields
+    const claude150Only = `{"timestamp":"2026-12-22T10:00:01.000Z","extra":${deep150},"message":{"id":"msg_deep_150","nested":${deep150},"model":"claude-sonnet-4-6","usage":{"input_tokens":1200,"cache_read_input_tokens":3000,"output_tokens":200}}}\n`
+    const claude150Scan = scanJsonlChunk(claude150Only, 'claude')
+    assert.equal(claude150Scan.engine, 'wasm', '150-level nesting must execute natively in Rust WASM')
+    assert.equal(claude150Scan.records.length, 1)
+
     const claudeDeepJsonl = [
-      `{"timestamp":"2026-12-22T10:00:01.000Z","extra":${deep150},"message":{"id":"msg_deep_150","nested":${deep150},"model":"claude-sonnet-4-6","usage":{"input_tokens":1200,"cache_read_input_tokens":3000,"output_tokens":200}}}`,
+      claude150Only.trimEnd(),
       `{"timestamp":"2026-12-22T10:00:02.000Z","ultra":${ultraDeep2500},"message":{"id":"msg_deep_2500","model":"claude-sonnet-4-6","usage":{"input_tokens":800,"cache_read_input_tokens":4000,"output_tokens":150}}}`
     ].join('\n')
 
     const claudeExpected = parseClaudeJsonlContent(claudeDeepJsonl)
     const claudeWasmScan = scanJsonlChunk(claudeDeepJsonl, 'claude', { flushTrailingLine: true })
-    assert.equal(claudeWasmScan.engine, 'wasm')
+    assert.equal(
+      claudeWasmScan.engine,
+      'js-fallback',
+      'chunk triggering >2048-depth fallback replay must truthfully report engine=js-fallback'
+    )
     assert.equal(claudeWasmScan.records.length, 2, 'neither 150-level nor 2500-level valid JSONL line may be dropped')
     const claudeFast = parseJsonlTranscriptFast(claudeDeepJsonl, 'claude')
     assert.deepEqual(claudeFast.steps, claudeExpected.steps)
@@ -395,7 +404,7 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
     const codexWasmScan = scanJsonlChunk(codexInterleavedJsonl, 'codex', {
       flushTrailingLine: true
     })
-    assert.equal(codexWasmScan.engine, 'wasm')
+    assert.equal(codexWasmScan.engine, 'js-fallback', 'fallback replay chunk must report engine=js-fallback truthfully')
     assert.equal(codexWasmScan.nextCodexLastTotalTokens, 90)
     const codexFast = accumulateScannedJsonlRecords(
       codexWasmScan.records,
@@ -412,6 +421,7 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
     const codexPureWasmJsonl = codexInterleavedJsonl.replaceAll(`"ultra":${ultraDeep2500},`, '')
     const codexPureExpected = parseCodexJsonlContent(codexPureWasmJsonl)
     const codexPureFast = parseJsonlTranscriptFast(codexPureWasmJsonl, 'codex')
+    assert.equal(codexPureFast.engine, 'wasm')
     assert.deepEqual(codexPureFast.steps, codexPureExpected.steps)
     assert.equal(codexPureFast.logModel, 'model-B')
 
@@ -474,6 +484,50 @@ describe('Rust -> WebAssembly Core Engine & Bridge (rust-wasm-bridge)', () => {
       redactSensitiveTextJsFallback(unquotedAuthEsc, home, 200),
       'Authorization: [REDACTED]; status=200'
     )
+  })
+
+  test('regression (R3 P1 & P2): pre-stringify leaf redaction, JSON-double-escaped \\\\  unquoted secrets, and truthful fallback engine metric', () => {
+    const home = '/Users/dev'
+    const fallbackEngine = createRustWasmEngine(null)
+
+    // 1. Exact Codex repro: `{ cmd: "--password=abc\\ TAIL" }` via redactSensitiveValue (leaf redaction before JSON.stringify)
+    const objRepro = {
+      cmd: '--password=abc\\ TAIL',
+      nested: ['run --api-key sec\\ TAIL2 --verbose'],
+      extraMap: new Map([['shellArg', 'password=my\\ TAIL3 next=ok']])
+    }
+    const rValWasm = redactSensitiveValue(objRepro, home, 240)
+    const rValJs = fallbackEngine.redactSensitiveValue(objRepro, home, 240)
+    assert.equal(rValWasm.includes('TAIL'), false, `Leaked TAIL in WASM redactSensitiveValue: ${rValWasm}`)
+    assert.equal(rValWasm.includes('abc'), false)
+    assert.equal(rValJs, rValWasm)
+    assert.ok(rValWasm.includes('{"cmd":"--password=[REDACTED]"'))
+    assert.ok(rValWasm.includes('--verbose'))
+    assert.ok(rValWasm.includes('next=ok'))
+
+    // 2. Defense-in-depth: already-JSON.stringify'd string `{"cmd":"--password=abc\\\\ TAIL"}` passed directly to redactSensitiveText
+    const preStringified = JSON.stringify({
+      cmd: '--password=abc\\ TAIL --flag ok',
+      assign: 'secret=xyz\\;TAIL_B; keep=1',
+      auth: 'Authorization: Bearer tok\\ TAIL_C',
+      literalBsEnd: 'password=ends_in_bs\\\\ keep_after=1'
+    })
+    const rPreWasm = redactSensitiveText(preStringified, home, 300)
+    const rPreJs = redactSensitiveTextJsFallback(preStringified, home, 300)
+    assert.equal(rPreWasm.includes('TAIL'), false, `Leaked TAIL in pre-stringified JSON: ${rPreWasm}`)
+    assert.equal(rPreWasm.includes('ends_in_bs'), false)
+    assert.ok(rPreWasm.includes('--flag ok'))
+    assert.ok(rPreWasm.includes('keep=1'))
+    assert.ok(rPreWasm.includes('keep_after=1'))
+    assert.equal(rPreJs, rPreWasm)
+
+    // 3. Honest `engine` metric: normal/150-deep line reports 'wasm', lone-surrogate or >2048-deep fallback replay reports 'js-fallback'
+    const normalChunk =
+      '{"timestamp":"2026-12-22T10:00:01.000Z","message":{"id":"msg_ok","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":5}}}\n'
+    const fallbackChunk =
+      '{"timestamp":"2026-12-22T10:00:01.000Z","message":{"id":"msg_\\uD800_lone","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":5}}}\n'
+    assert.equal(scanJsonlChunk(normalChunk, 'claude').engine, 'wasm')
+    assert.equal(scanJsonlChunk(fallbackChunk, 'claude').engine, 'js-fallback')
   })
 
   test('scanJsonlChunk & parseJsonlTranscriptFast match existing Antigravity, Claude Code, and Codex parsers 100%', () => {
