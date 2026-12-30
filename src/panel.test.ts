@@ -2630,16 +2630,16 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     // llmCalls is healthy on PROJ-25-UI-RICH (experiential 35 <= 40), so expand healthy fold to inspect Module 2 details
     ctrl.toggleHealthyMetrics('active:task:PROJ-25-UI-RICH')
     assert.ok(html.includes('整链共 67 次 · 单节点峰值 35 次（体验官）'), 'Module 2 must format total calls and single-node peak with node label')
-    assert.ok(html.includes('跨站拆棒重在控制单会话步数而非限制整链总步数'), 'Module 2 sub/tooltip must explain per-session baseline rationale')
+    assert.ok(html.includes('按任务类型参考水位'), 'Module 2 sub/tooltip must explain task-type reference watermark rationale')
 
     ctrl.toggleMetricExplainer('active:task:PROJ-25-UI-RICH', 'llmCalls')
-    assert.ok(html.includes('40 次'), 'llmCalls explainer must mention experiential <=40 relaxed baseline')
-    assert.ok(html.includes('25 次'), 'llmCalls explainer must mention regular <=25 baseline')
+    assert.ok(html.includes('40 次'), 'llmCalls explainer must mention experiential ~40 reference watermark')
+    assert.ok(html.includes('25 次'), 'llmCalls explainer must mention regular ~25 reference watermark')
 
     assert.ok(html.includes('84.5%'), 'Module 3 must show warm-turn cache hit rate')
     assert.ok(html.includes('61.2%'), 'Module 3 sub must preserve overall raw cache hit rate including cold start')
-    assert.ok(html.includes('TTL 自然过期 2 次'), 'Module 3 must show TTL natural expiry count')
-    assert.ok(html.includes('热执行前缀击穿 1 次'), 'Module 3 must show hot prefix break count')
+    assert.ok(html.includes('长停顿自然冷却 2 次'), 'Module 3 must show long-pause cooldown count')
+    assert.ok(html.includes('短间隔异常掉率 1 次'), 'Module 3 must show short-interval drop count')
 
     // 2. Open all-single-call cold-start drawer: healthy summary bar shows 首轮冷启动, expanding shows "首轮冷启动（无热轮次）"
     await ctrl.toggleTokenDrawer('active:task:PROJ-25-UI-COLD', 'task:PROJ-25-UI-COLD')
@@ -3998,7 +3998,7 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.equal(html.includes('导入最佳实践'), false, 'Token drawer header/body must never show 导入最佳实践')
     assert.match(html, /data-action="open-agents-md-modal"[^>]*data-pipeline-key="task:PROJ-801"/)
 
-    // 2) Open pipeline-bound Modal for PROJ-801 -> shows PROJ-801 header, TTL cooldown + +38.4k spike + 34 呼 > 25 呼 rules, and NO static preset supplement section
+    // 2) Open pipeline-bound Modal for PROJ-801 -> shows PROJ-801 header, +38.4k spike + 34 呼 rules (no >5m TTL cross-wait rule), and NO static preset supplement section
     await ctrl.openAgentsMdModal('task:PROJ-801')
     assert.equal(html.includes('is-top-panel'), false, 'Inline top push-down panel must be completely removed')
     assert.ok(html.includes('agents-crystallize-backdrop'))
@@ -4006,12 +4006,12 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.ok(html.includes('基于本链 Token 全景归因自动生成'))
     assert.equal(html.includes('其他通用最佳实践补充'), false, 'Static preset supplement section must be removed')
     assert.ok(html.includes('+38.4k'))
-    assert.ok(html.includes('34 呼 &gt; 25 呼') || html.includes('34 呼 > 25 呼'))
-    assert.ok(html.includes('64.2k'))
+    assert.ok(html.includes('34 呼'))
+    assert.equal(html.includes('跨 >5m 外部等待期'), false, 'must not generate cross-wait split rule for TTL cooldown')
 
-    // Copying default selections for PROJ-801 copies ONLY the 3 attributed rules (not unchecked optional supplements)
+    // Copying default selections for PROJ-801 copies ONLY the 2 real attributed rules (spike + high_calls; TTL cooldown exempted)
     await ctrl.copyAgentsMdRules('diag:task:PROJ-801', { pipelineKey: 'task:PROJ-801' })
-    assert.equal((hostCopiedRules.at(-1) as unknown[]).length, 3)
+    assert.equal((hostCopiedRules.at(-1) as unknown[]).length, 2)
 
     // 3) Open pipeline-bound Modal for PROJ-802 -> auto-selects repo-b and renders completely different rules (arch-bot 242.0k + 32% hot cache prefix lock)
     await ctrl.openAgentsMdModal('task:PROJ-802')
@@ -6566,9 +6566,9 @@ describe('sandboxed HTML panel: XSS safety, three-zone UI, avatars & Node Inspec
     assert.equal(mixedHtml.includes('断层诱因'), false, 'redundant 断层诱因： prefix must be removed')
     assert.ok(mixedHtml.includes('is-compact-line'))
     assert.ok(mixedHtml.includes('Step #33'))
-    assert.ok(mixedHtml.includes('🔴热执行前缀击穿'))
+    assert.ok(mixedHtml.includes('🔴短间隔异常掉率'))
     assert.ok(mixedHtml.includes('间隔 65s'))
-    assert.ok(mixedHtml.includes('96.8%→0% (+69.5k 冷输入)'))
+    assert.ok(mixedHtml.includes('96.8%→0% (当轮未命中冷输入 +69.5k)'))
 
     // AC-04: Bot breakdown defaults to collapsed with node & call summary; expanding reveals PR #26 distinct-botId isolation & single-model inline deduplication
     assert.ok(mixedHtml.includes('按 Bot 节点消耗明细（2 节点 · 38 次调用）'))

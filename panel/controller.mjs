@@ -162,47 +162,47 @@ const METRIC_EXPLAINERS = {
     ]
   },
   over200k: {
-    title: '指标 ①：>200k tokens 超长上下文调用',
-    what: '单次请求发给模型的总输入（含历史对话与缓存读取）跨过 200,000 tokens 水位线的调用次数与最高峰值。',
-    threshold: '理想为 0 次（常规研发单棒上下文建议控制在 60k~150k 以内）。',
+    title: '指标 ①：>200k tokens 超长上下文调用（底座 vs 本窗净增）',
+    what: '单次请求发给模型的总输入（含历史对话与缓存读取）跨过 200,000 tokens 水位线的调用次数与最高峰值，同时拆分展示「入窗首呼底座 / 本窗净增膨胀 / 净未缓存输入（uncached + cacheWrite）」。',
+    threshold: '参考为 0 次；排查时须区分“老会话历史底座”与“本任务自身净增膨胀”，若同时间窗检出多事项混切也会显式标注。',
     whyAmplify:
       '主流大模型一旦跨过 200k 线，单次计费/配额权重会直接跳档翻倍，且后续每一次工具调用都会携带这团庞大历史重复计入！',
-    causes: '长会话一直不拆分、一次性读入完整大文件/长日志、多轮返修全部堆在同一个会话里。',
+    causes: '常驻会话携带存量历史底座、一次性读入完整大文件/长日志、多轮返修全部堆在同一个会话里。',
     howToFix:
-      '将纯检索/扫描拆给轻量独立子代理（只回传摘要）；长对话适时执行 /compact 或按阶段拆棒交接。'
+      '优先用脚本/CLI 参数收窄单次注入（如行切片、字段投影）；若为本任务自身大幅净增，在阶段边界主动收口交接或拆给轻量独立子代理。'
   },
   llmCalls: {
-    title: '指标 ②：LLM 呼叫次数（单节点动态峰值基线）',
-    what: '整条任务链总呼叫数与单节点（单会话）最高呼叫峰值。跨站拆棒重在控制单会话步数而非限制整链总步数。',
+    title: '指标 ②：LLM 呼叫次数（按任务类型参考水位 · 结合净冷输入）',
+    what: '整条任务链总呼叫数与单节点（单会话）最高呼叫峰值，结合净冷输入（uncached + cacheWrite）综合评估，不设一刀切 25 呼硬红线。',
     threshold:
-      '常规研发/协调节点单会话 <= 25 次为健康（26~40 次关注，> 40 次告警）；UI/真机体验实测类节点（体验官/实测）放宽单会话健康基线至 <= 40 次（41~60 次关注，> 60 次告警）。',
+      '常规研发/协调节点参考水位 ~25 次（净冷输入低且高缓存复用时不误报）；UI/真机体验实测类节点（体验官/实测）参考水位 ~40 次。',
     whyAmplify:
-      'Agent 在同一会话每调一次工具就会重传该会话此前全部上下文，单会话总消耗近似按「单会话步数的平方」膨胀；而跨站交接给新会话则会重置上下文基数。',
-    causes: '单个会话内一次只读一个文件/跑一条小命令（未并行批处理），或遇到报错在同一会话盲目死循环重试。',
+      'Agent 在同一会话每调一次工具就会重传该会话此前全部上下文，若伴随高净冷输入会放大消耗；跨站交接给新会话则会重置上下文基数。',
+    causes: '单个会话内一次只读一个文件/跑一条小命令（未并行批处理），或遇到报错在同一会话重复试错。',
     howToFix:
-      '在 SKILL.md / AGENTS.md 约束同轮并行调用独立搜索与文件读取；Shell 用 && 合并校验链；单会话步数逼近阈值前及时按阶段拆棒交接。'
+      '优先通过 1-Call 聚合脚本合并只读探查与校验门禁，并在同轮并行调用独立搜索与文件读取。'
   },
   cacheHit: {
-    title: '指标 ③：Prompt Cache 热轮次缓存命中率 & 断层二分类',
-    what: '剔除各独立会话首呼冷启动后的「热轮次缓存复用比例」（副标保留含首呼全量命中率对照），并按 5 分钟 TTL 阈值自动区分自然过期与异常前缀击穿。',
-    threshold: '存在热轮次的会话理想热轮次命中率 > 70%，且热执行前缀击穿（Δt <= 5 分钟）为 0 次。',
+    title: '指标 ③：Prompt Cache 热轮次缓存命中率 & 断层三分桶',
+    what: '剔除各独立会话首呼冷启动后的「热轮次缓存复用比例」（副标保留含首呼全量命中率对照），并将断层拆分为「长停顿自然冷却 / 短间隔异常掉率 / 时间戳缺失」三分桶，准确标注当轮未命中冷输入。',
+    threshold: '存在热轮次的会话参考热轮次命中率 > 70%，且短间隔异常掉率（Δt <= 5 分钟）为 0 次。',
     whyAmplify:
-      '命中缓存的输入开销仅为冷输入的约 1/10；若在 5 分钟热执行期内发生前缀击穿，几十上百 k 历史上下文会瞬间退化为昂贵的冷输入重算。',
+      '命中缓存的输入开销仅为冷输入的约 1/10；若在 5 分钟短间隔热执行期内发生异常掉率，几十上百 k 历史上下文会退化为昂贵的冷输入重算。',
     causes:
-      'Δt > 5 分钟停顿属缓存存活窗口（TTL）自然过期（不计异常告警）；Δt <= 5 分钟骤降则源于每轮动态注入变化、中途切换模型或动态增删工具定义导致前缀失配。',
+      'Δt > 5 分钟属长停顿自然冷却（跨 Needs you 审批或子任务等待属 Orca 正常会话绑定机制，予以免责提示）；Δt <= 5 分钟骤降则疑似前缀变化或后端缓存路由漂移；缺少时间戳则单独归入时间戳缺失分桶。',
     howToFix:
-      '移除系统提示词中的每轮动态时间戳/随机串以锁定前缀缓存；长等待（如隔夜人工审批）后若上下文已重，优先拆棒启动干净新会话。'
+      '优先排查短间隔异常掉率：移除系统提示词中的每轮动态时间戳/随机串以锁定前缀，或确认是否存在后端缓存路由漂移。'
   },
   spikes: {
-    title: '指标 ④：单步上下文“突刺”（>=10k 注入）',
-    what: '某一步工具调用或命令输出瞬间往对话历史里塞入 >=10,000 tokens 巨量数据的异常步骤。',
-    threshold: '单次工具返回理想 < 10k tokens。',
+    title: '指标 ④：单步上下文“突刺”（>=10k 按轮次归因）',
+    what: '相邻调用净增 >=10,000 tokens 的上下文激增轮次。单轮多工具并行时展示为“同轮并行候选工具集（N 个工具合计 +Xk）”并分别标注各工具自身实测体积，不把整轮差值假归因给小工具。',
+    threshold: '单次工具返回参考 < 10k tokens。',
     whyAmplify:
-      '第 3 步塞进一段 60k 的未过滤日志，后面如果还有 20 轮工具调用，这段脏数据就会在历史里被反复重传 20 遍（累计多烧 120 万 tokens）。',
+      '某轮塞进一段 60k 的未过滤日志，后面如果还有 20 轮工具调用，这段脏数据就会在历史里被反复重传 20 遍（累计多烧 120 万 tokens）。',
     causes:
       '全量 cat/read 大体积 JSON 或构建产物、git diff 无路径限制、抓取完整网页 DOM、查询数据库未加 LIMIT 分页。',
     howToFix:
-      '改用 grep / head / StartLine-EndLine 按需切片读取；CLI 输出加 --limit 或交由子脚本过滤摘要后再返回主会话。'
+      '优先用脚本/CLI 参数过滤（rg -n / jq / --limit / 行切片），大输出落盘临时文件后仅回传精简摘要。'
   },
   modelThinking: {
     title: '指标 ⑤：模型档位 & 输出/思考 Token 占比',
@@ -229,16 +229,27 @@ function isExperientialNodeLabel(nodeLabel) {
 /**
  * @param {string} nodeLabel
  * @param {number} llmCalls
+ * @param {number | null} [netUncachedInputTokens]
  * @returns {{ isExperiential: boolean; healthyMax: number; warningMax: number; tone: 'healthy' | 'warning' | 'danger'; severity: 0 | 1 | 2 }}
  */
-function evaluateNodeCallSeverity(nodeLabel, llmCalls) {
+function evaluateNodeCallSeverity(nodeLabel, llmCalls, netUncachedInputTokens) {
   const isExperiential = isExperientialNodeLabel(nodeLabel)
   const healthyMax = isExperiential ? 40 : 25
   const warningMax = isExperiential ? 60 : 40
+  const hasNetCold =
+    typeof netUncachedInputTokens === 'number' &&
+    Number.isFinite(netUncachedInputTokens) &&
+    netUncachedInputTokens >= 0
   if (llmCalls > warningMax) {
+    if (hasNetCold && netUncachedInputTokens < 40_000) {
+      return { isExperiential, healthyMax, warningMax, tone: 'warning', severity: 1 }
+    }
     return { isExperiential, healthyMax, warningMax, tone: 'danger', severity: 2 }
   }
   if (llmCalls > healthyMax) {
+    if (hasNetCold && netUncachedInputTokens < 40_000) {
+      return { isExperiential, healthyMax, warningMax, tone: 'healthy', severity: 0 }
+    }
     return { isExperiential, healthyMax, warningMax, tone: 'warning', severity: 1 }
   }
   return { isExperiential, healthyMax, warningMax, tone: 'healthy', severity: 0 }
@@ -1500,14 +1511,24 @@ export function createPanelController(options) {
       const targetStr = overLabel
         ? `${overLabel}${overNodes.length > 1 ? ` 等 ${overNodes.length} 个` : ' 等'}节点`
         : '执行节点'
+      const baseTok = topOver?.firstCallBaseTokens ?? b.firstCallBaseTokens
+      const growthTok = topOver?.windowNetGrowthTokens ?? b.windowNetGrowthTokens
+      const baseGrowthPart =
+        typeof baseTok === 'number' &&
+        Number.isFinite(baseTok) &&
+        typeof growthTok === 'number' &&
+        Number.isFinite(growthTok) &&
+        (baseTok > 0 || growthTok > 0)
+          ? ` · 底座 ${formatCompactTokens(baseTok)} / 本窗净增 +${formatCompactTokens(growthTok)}`
+          : ''
       const evidenceTag = overLabel
-        ? `实测证据：${overLabel} 峰值 ${peakStr}（>200k 共 ${overCalls} 次）`
-        : `实测证据：峰值 ${peakStr}（>200k 共 ${overCalls} 次）`
+        ? `实测证据：${overLabel} 峰值 ${peakStr}（>200k 共 ${overCalls} 次${baseGrowthPart}）`
+        : `实测证据：峰值 ${peakStr}（>200k 共 ${overCalls} 次${baseGrowthPart}）`
       out.push({
         id: 'diag_over_200k_split',
-        title: `硬水位拆棒熔断：${overLabel ? `${overLabel} 峰值 ${peakStr}` : `峰值 ${peakStr}`}（>200k ${overCalls} 次）`,
-        line: `- [防复发] 禁止 ${targetStr} 单会话突破 25 步或 100k tokens 硬水位继续跨阶段长跑导致跨入 >200k 区间（本链实测峰值 ${peakStr} · 越界 ${overCalls} 次） → 触达水位或阶段边界必须立即写 <1.5k 交接卡收口拆棒，子任务最终仅回传 <=15 行结构化结论卡。`,
-        reason: `${evidenceTag}，需通过 25 步 / 100k 硬水位拆棒熔断阻断超长上下文重放。`,
+        title: `控制上下文膨胀：${overLabel ? `${overLabel} 峰值 ${peakStr}` : `峰值 ${peakStr}`}（>200k ${overCalls} 次）`,
+        line: `- [防复发] 避免 ${targetStr} 持续累积大体积上下文跨入 >200k 区间（本链实测峰值 ${peakStr} · 越界 ${overCalls} 次${baseGrowthPart}） → 优先通过脚本/CLI 参数截断与按需切片控制单次注入，阶段边界主动收口交接并仅回传 <=15 行结构化结论卡。`,
+        reason: `${evidenceTag}，需优先通过脚本/切片控量与阶段收口阻断上下文越界膨胀（不设一刀切 25 步硬红线）。`,
         source: 'diagnostic_alert',
         alertCode: 'over_200k',
         evidenceTag
@@ -1567,14 +1588,14 @@ export function createPanelController(options) {
         ? sanitizeClientRuleLabel(topCall.nodeLabel, '高频节点')
         : sanitizeClientRuleLabel(b.peakNodeLabel, '执行节点')
       const compareStr = topCall
-        ? `${topCall.peak} 呼 > ${topCall.limit} 呼基线`
-        : `${b.peakNodeCalls ?? b.llmCalls ?? 26} 呼超出基线`
+        ? `${topCall.peak} 呼（参考水位 ~${topCall.limit} 呼）`
+        : `${b.peakNodeCalls ?? b.llmCalls ?? 26} 呼高于参考水位`
       const evidenceTag = `实测证据：${callNode} 单会话 ${compareStr}`
       out.push({
         id: 'diag_high_calls_batch',
-        title: `收敛 ${callNode} 高频呼叫（${compareStr}）：探查与硬门禁 1-Call 聚合落盘`,
-        line: `- [防复发] 禁止 ${callNode} 等角色将无依赖只读探查与多项机械硬门禁拆成多轮串行调用或向上下文倾倒完整日志（本链实测单会话 ${compareStr}） → 首轮探查与提交前硬门禁必须分别合并为 1-Call 聚合命令并将完整日志落盘 /tmp，stdout 仅输出 <=15 行汇总表。`,
-        reason: `${evidenceTag}，需通过 1-Call 聚合探查与聚合门禁落盘压缩呼叫轮次。`,
+        title: `收敛 ${callNode} 高频往返（${compareStr}）：探查与硬门禁 1-Call 聚合落盘`,
+        line: `- [防复发] 避免 ${callNode} 等角色将无依赖只读探查与多项机械硬门禁拆成多轮串行调用或向上下文倾倒完整日志（本链实测单会话 ${compareStr}） → 优先用 1-Call 聚合脚本/并行工具调用合并探查与门禁并将完整日志落盘 /tmp，stdout 仅输出 <=15 行汇总表。`,
+        reason: `${evidenceTag}，优先通过脚本聚合与并行批处理压缩无效串行往返。`,
         source: 'diagnostic_alert',
         alertCode: 'high_calls',
         evidenceTag
@@ -1586,12 +1607,23 @@ export function createPanelController(options) {
       /** @param {any} bp */ (bp) =>
         bp &&
         (bp.category === 'ttl_expired' ||
-          (bp.pauseSeconds !== null && bp.pauseSeconds >= 300) ||
-          (typeof bp.deltaMs === 'number' && bp.deltaMs >= 300_000))
+          (bp.pauseSeconds !== null && bp.pauseSeconds > 300) ||
+          (typeof bp.deltaMs === 'number' && bp.deltaMs > 300_000))
+    )
+    const missingTsBps = allBps.filter(
+      /** @param {any} bp */ (bp) =>
+        bp &&
+        (bp.category === 'missing_timestamp' ||
+          (bp.category === undefined && bp.pauseSeconds === null && bp.deltaMs == null))
     )
     const hotBps = allBps.filter(
       /** @param {any} bp */ (bp) =>
-        bp && (bp.category === 'hot_prefix_break' || (!ttlBps.includes(bp) && bp.category !== 'ttl_expired'))
+        bp &&
+        (bp.category === 'hot_prefix_break' ||
+          (!ttlBps.includes(bp) &&
+            !missingTsBps.includes(bp) &&
+            bp.category !== 'ttl_expired' &&
+            bp.category !== 'missing_timestamp'))
     )
     const rawTtl = b.ttlBreakCount ?? b.ttlCacheDropCount
     const ttlCount = typeof rawTtl === 'number' ? Math.max(rawTtl, ttlBps.length) : ttlBps.length
@@ -1602,37 +1634,21 @@ export function createPanelController(options) {
     const rawRate = b.hotCacheHitRate ?? b.cacheHitRate
     const hotRate = typeof rawRate === 'number' && Number.isFinite(rawRate) ? Math.round(rawRate) : null
 
-    if (ttlCount > 0) {
-      const coldSum = ttlBps.reduce(/** @param {number} acc @param {any} bp */ (acc, bp) => acc + ((bp.coldInputTokens ?? 0) > 0 ? bp.coldInputTokens : 0), 0)
-      const ttlNode = ttlBps[0]?.nodeLabel ? sanitizeClientRuleLabel(ttlBps[0].nodeLabel, '') : ''
-      const coldStr = coldSum > 0 ? ` · 冷重放 +${formatCompactTokens(coldSum)}` : ''
-      const evidenceTag = `实测证据：>5m 冷却断层 ${ttlCount} 次${coldSum > 0 ? `（冷重放 +${formatCompactTokens(coldSum)}${ttlNode ? ` · ${ttlNode}` : ''}）` : ''}`
-      out.push({
-        id: 'diag_cache_ttl_cooldown',
-        title: `防 >5m 冷却断层冷重放（实测 ${ttlCount} 次${coldStr}）：主会话瘦身与跨等待期拆棒`,
-        line: `- [防复发] 禁止${ttlNode ? ` ${ttlNode} 等` : ''}长上下文会话携带臃肿历史跨 >5m 外部等待期（审批/CI/子任务）原会话续跑引发 Prompt Cache TTL 冷却断层冷重放（本链实测断层 ${ttlCount} 次${coldStr}） → 跨等待期前必须先沉淀精简交接摘要瘦身主会话或拆棒启新会话承接。`,
-        reason: `${evidenceTag}，需在跨 >5m 等待期前瘦身主会话或拆棒阻断历史前缀全量冷重放。`,
-        source: 'diagnostic_alert',
-        alertCode: 'low_cache',
-        evidenceTag
-      })
-    }
-
     const isHotLow =
       hotCount > 0 ||
       (hotRate !== null && hotRate < 70 && (alerts.has('low_cache') || hotRate < 50)) ||
-      (alerts.has('low_cache') && ttlCount === 0)
+      (alerts.has('low_cache') && ttlCount === 0 && missingTsBps.length === 0)
     if (isHotLow) {
       const hotBp = hotBps[0]
       const hotNode = hotBp?.nodeLabel ? sanitizeClientRuleLabel(hotBp.nodeLabel, '') : ''
-      const ratePhrase = hotRate !== null ? `热命中率 ${hotRate}%` : '热轮次前缀击穿'
-      const breakPhrase = hotCount > 0 ? ` · 热前缀击穿 ${hotCount} 次` : ''
+      const ratePhrase = hotRate !== null ? `热命中率 ${hotRate}%` : '短间隔异常掉率'
+      const breakPhrase = hotCount > 0 ? ` · 短间隔掉率 ${hotCount} 次` : ''
       const evidenceTag = `实测证据：${ratePhrase}${breakPhrase}${hotNode ? `（${hotNode}${hotBp?.stepLabel ? ` ${hotBp.stepLabel}` : ''}）` : ''}`
       out.push({
         id: 'diag_cache_hot_prefix',
-        title: `锁定热轮次缓存前缀（实测 ${ratePhrase}）：禁止中途动态切工具或改系统前缀`,
-        line: `- [防复发] 禁止在${hotNode ? ` ${hotNode} 等` : ''}热执行轮次中途动态切换工具集/MCP 或注入浮动时间戳改写系统前缀击穿 Prompt Cache（本链实测${ratePhrase}${breakPhrase}） → 必须全程锁定静态系统提示词与工具前缀，保持连续热轮次高缓存复用。`,
-        reason: `${evidenceTag}，需锁定静态前缀并杜绝热轮次中途动态增删工具或改写系统提示词。`,
+        title: `排查短间隔缓存掉率（实测 ${ratePhrase}）：锁定静态前缀并核查路由漂移`,
+        line: `- [防复发] 避免在${hotNode ? ` ${hotNode} 等` : ''}短间隔热执行期中途动态切换工具集/MCP 或注入浮动时间戳改写系统前缀（本链实测${ratePhrase}${breakPhrase}，需排除后端缓存路由漂移） → 优先通过脚本/静态配置锁定系统提示词与工具前缀，保持连续热轮次高缓存复用。`,
+        reason: `${evidenceTag}，需先区分静态前缀变动与后端缓存路由漂移，再通过静态配置锁定前缀。`,
         source: 'diagnostic_alert',
         alertCode: 'low_cache',
         evidenceTag
@@ -4253,7 +4269,24 @@ export function createPanelController(options) {
               )
               const cls = isOver ? 'node-over200k-chip is-over200k' : 'node-over200k-chip'
               const mark = isOver ? ' 🔴' : ''
-              const text = `${n.nodeLabel} (${n.over200kCalls ?? 0} 次${mark} · 峰值 ${nApprox}${formatCompactTokens(n.peakContextTokens ?? 0)})`
+              const basePart =
+                typeof n.firstCallBaseTokens === 'number' && Number.isFinite(n.firstCallBaseTokens)
+                  ? ` · 底座 ${nApprox}${formatCompactTokens(n.firstCallBaseTokens)}`
+                  : ''
+              const growthPart =
+                typeof n.windowNetGrowthTokens === 'number' &&
+                Number.isFinite(n.windowNetGrowthTokens)
+                  ? ` · 本窗净增 +${nApprox}${formatCompactTokens(n.windowNetGrowthTokens)}`
+                  : ''
+              const coldPart =
+                typeof n.netUncachedInputTokens === 'number' &&
+                Number.isFinite(n.netUncachedInputTokens)
+                  ? ` · 净未缓存 ${nApprox}${formatCompactTokens(n.netUncachedInputTokens)}`
+                  : ''
+              const overlapPart = n.hasMultiItemWindowOverlap
+                ? ` · ⚠️多事项混切${Array.isArray(n.overlappingItemLabels) && n.overlappingItemLabels.length > 0 ? `(${n.overlappingItemLabels.join(',')})` : ''}`
+                : ''
+              const text = `${n.nodeLabel} (${n.over200kCalls ?? 0} 次${mark} · 峰值 ${nApprox}${formatCompactTokens(n.peakContextTokens ?? 0)}${basePart}${growthPart}${coldPart}${overlapPart})`
               return `<span class="${cls}">${escapeHtml(text)}</span>`
             })
             .join('')}</div>`
@@ -4403,38 +4436,51 @@ export function createPanelController(options) {
     const hasSplitCounts =
       typeof b?.ttlCacheDropCount === 'number' ||
       typeof b?.hotCacheBreakCount === 'number' ||
+      typeof b?.missingTimestampCacheBreakCount === 'number' ||
       (detail.cacheBreakpoints && detail.cacheBreakpoints.some((bp) => Boolean(bp.category)))
     const ttlDropCount =
       typeof b?.ttlCacheDropCount === 'number'
         ? b.ttlCacheDropCount
         : (detail.cacheBreakpoints ?? []).filter((bp) => bp.category === 'ttl_expired').length
+    const expectedWaitCount =
+      typeof b?.expectedWaitCacheDropCount === 'number'
+        ? b.expectedWaitCacheDropCount
+        : (detail.cacheBreakpoints ?? []).filter(
+            (bp) => bp.category === 'ttl_expired' && bp.isExpectedWaitExempt
+          ).length
     const hotBreakCount =
       typeof b?.hotCacheBreakCount === 'number'
         ? b.hotCacheBreakCount
         : (detail.cacheBreakpoints ?? []).filter((bp) => bp.category === 'hot_prefix_break').length
+    const missingTsCount =
+      typeof b?.missingTimestampCacheBreakCount === 'number'
+        ? b.missingTimestampCacheBreakCount
+        : (detail.cacheBreakpoints ?? []).filter((bp) => bp.category === 'missing_timestamp').length
 
     const overallComparePrefix =
       overallCacheRate !== null ? `含首呼全量命中率 ${approx}${overallCacheRate}% · ` : ''
+    const waitExemptNote =
+      expectedWaitCount > 0 ? `（含 ${expectedWaitCount} 次审批/子任务等待豁免）` : ''
     const splitSummarySuffix = hasSplitCounts
-      ? ` · TTL 自然过期 ${ttlDropCount} 次 / 热执行前缀击穿 ${hotBreakCount} 次`
+      ? ` · 长停顿自然冷却 ${ttlDropCount} 次${waitExemptNote} / 短间隔异常掉率 ${hotBreakCount} 次 / 时间戳缺失 ${missingTsCount} 次`
       : ''
 
     let cacheSubText = ''
     if (isAllSingleColdStart) {
       cacheSubText = `${overallComparePrefix}各节点均仅 1 次冷启动调用，无热轮次复用${splitSummarySuffix}`
     } else if (detail.cacheBreakpoints && detail.cacheBreakpoints.length > 0) {
-      cacheSubText = `${overallComparePrefix}定位到 ${detail.cacheBreakpoints.length} 处缓存断层（TTL 自然过期 ${ttlDropCount} 次 · 热执行前缀击穿 ${hotBreakCount} 次）：`
+      cacheSubText = `${overallComparePrefix}定位到 ${detail.cacheBreakpoints.length} 处缓存断层（长停顿自然冷却 ${ttlDropCount} 次${waitExemptNote} · 短间隔异常掉率 ${hotBreakCount} 次 · 时间戳缺失 ${missingTsCount} 次）：`
     } else if (cacheRate === null) {
       cacheSubText = '单轮调用或估算账单暂无缓存命中数据'
     } else if (hasLowCache) {
       cacheSubText =
         cacheRate === 0
-          ? `${overallComparePrefix}多轮调用未命中 Prompt Cache（0%），建议排查动态系统提示词或前缀变动${splitSummarySuffix}`
-          : `${overallComparePrefix}热轮次缓存命中率偏低或存在热执行前缀击穿，建议锁定静态前缀或合并工具调用${splitSummarySuffix}`
+          ? `${overallComparePrefix}多轮调用未命中 Prompt Cache（0%），建议排查前缀变化或后端缓存路由漂移${splitSummarySuffix}`
+          : `${overallComparePrefix}热轮次缓存命中率偏低或存在短间隔异常掉率，建议排查静态前缀变化或后端缓存路由漂移${splitSummarySuffix}`
     } else if (cacheRate >= 70) {
       cacheSubText = `${overallComparePrefix}热轮次缓存连续命中良好${splitSummarySuffix}`
     } else {
-      cacheSubText = `${overallComparePrefix}热轮次命中率 ${cacheRate}%（其余差值属 >5m TTL 自然过期，未见热执行击穿）${splitSummarySuffix}`
+      cacheSubText = `${overallComparePrefix}热轮次命中率 ${cacheRate}%（其余差值属长停顿自然冷却或等待豁免，未见短间隔异常掉率）${splitSummarySuffix}`
     }
 
     const bpListHtml =
@@ -4443,19 +4489,25 @@ export function createPanelController(options) {
             .slice(0, 5)
             .map((bp) => {
               const bpCatText =
-                bp.category === 'hot_prefix_break'
-                  ? '🔴热执行前缀击穿'
-                  : bp.category === 'ttl_expired'
-                    ? 'TTL 自然过期'
-                    : typeof bp.pauseSeconds === 'number' && Number.isFinite(bp.pauseSeconds)
-                      ? bp.pauseSeconds > 300
-                        ? 'TTL 自然过期'
-                        : '🔴热执行前缀击穿'
-                      : /TTL|存活窗口|自然过期/i.test(String(bp.reason || ''))
-                        ? 'TTL 自然过期'
-                        : /前缀|击穿/i.test(String(bp.reason || ''))
-                          ? '🔴热执行前缀击穿'
-                          : ''
+                bp.category === 'missing_timestamp'
+                  ? '时间戳缺失'
+                  : bp.category === 'hot_prefix_break'
+                    ? '🔴短间隔异常掉率（疑似前缀变化/路由漂移）'
+                    : bp.category === 'ttl_expired'
+                      ? bp.isExpectedWaitExempt
+                        ? '长停顿自然冷却（审批/子任务等待豁免）'
+                        : '长停顿自然冷却'
+                      : typeof bp.pauseSeconds === 'number' && Number.isFinite(bp.pauseSeconds)
+                        ? bp.pauseSeconds > 300
+                          ? '长停顿自然冷却'
+                          : '🔴短间隔异常掉率'
+                        : /时间戳缺失/i.test(String(bp.reason || ''))
+                          ? '时间戳缺失'
+                          : /TTL|存活窗口|自然过期|自然冷却/i.test(String(bp.reason || ''))
+                            ? '长停顿自然冷却'
+                            : /前缀|击穿|掉率/i.test(String(bp.reason || ''))
+                              ? '🔴短间隔异常掉率'
+                              : ''
               const rawSec =
                 typeof bp.pauseSeconds === 'number' &&
                 Number.isFinite(bp.pauseSeconds) &&
@@ -4473,13 +4525,19 @@ export function createPanelController(options) {
               return `
               <div class="detail-chip-row is-compact-line">
                 <span class="compact-bp-left"><span class="mono-tag">${escapeHtml(bp.nodeLabel)}</span> · <strong>${escapeHtml(bp.stepLabel)}</strong>${bpCatText ? ` · <span class="bp-cat-text">${escapeHtml(bpCatText)}</span>` : ''}${bpGapText ? ` · <span class="bp-gap-text">${escapeHtml(bpGapText)}</span>` : ''}</span>
-                <span class="spike-delta">${bp.prevHitRatePct}%→${bp.currHitRatePct}% (+${escapeHtml(formatCompactTokens(bp.coldInputTokens))} 冷输入)</span>
+                <span class="spike-delta">${bp.prevHitRatePct}%→${bp.currHitRatePct}% (当轮未命中冷输入 +${escapeHtml(formatCompactTokens(bp.coldInputTokens))})</span>
               </div>
             `
             })
             .join('')}</div>`
         : ''
 
+    const formatSpikeBytes = (/** @type {number} */ bytes) => {
+      const safe = Number.isFinite(bytes) ? Math.max(0, bytes) : 0
+      if (safe >= 1024 * 1024) return `${(safe / (1024 * 1024)).toFixed(2)}MB`
+      if (safe >= 1024) return `${(safe / 1024).toFixed(1)}KB`
+      return `${Math.round(safe)}B`
+    }
     const spikeCount = b?.spikeCount ?? 0
     const spikesValTone =
       (b?.alerts ?? []).includes('context_spike') && b?.tone === 'danger'
@@ -4496,14 +4554,29 @@ export function createPanelController(options) {
     const spikesListHtml =
       detail.spikes && detail.spikes.length > 0
         ? `<div class="detail-list">${detail.spikes
-            .map(
-              (sp) => `
-              <div class="detail-chip-row is-compact-line">
-                <span class="compact-spike-left"><span class="mono-tag">${escapeHtml(sp.nodeLabel)}</span> → <span class="mono-tag">${escapeHtml(sp.toolName)}</span><span class="spike-delta">+${escapeHtml(formatCompactTokens(sp.deltaTokens))} tokens</span></span>
-                <span class="arg-snippet">${escapeHtml(sp.argsSummary)}</span>
-              </div>
-            `
-            )
+            .map((sp) => {
+              const turnPrefix = sp.turnStepIndex ? `Step #${sp.turnStepIndex} · ` : ''
+              if (sp.isParallelGroup && Array.isArray(sp.candidateTools) && sp.candidateTools.length > 0) {
+                const detailLine = sp.candidateTools
+                  .map(
+                    (ct) =>
+                      `${ct.toolName} (${formatSpikeBytes(ct.selfOutputBytes)} / ≈${formatCompactTokens(ct.selfEstimatedTokens)} tok)`
+                  )
+                  .join(' · ')
+                return `
+                  <div class="detail-chip-row is-compact-line">
+                    <span class="compact-spike-left"><span class="mono-tag">${escapeHtml(sp.nodeLabel)}</span> · <span>${escapeHtml(turnPrefix)}${escapeHtml(sp.toolName)}</span></span>
+                    <span class="arg-snippet">${escapeHtml(detailLine)}</span>
+                  </div>
+                `
+              }
+              return `
+                <div class="detail-chip-row is-compact-line">
+                  <span class="compact-spike-left"><span class="mono-tag">${escapeHtml(sp.nodeLabel)}</span> → <span class="mono-tag">${escapeHtml(turnPrefix + sp.toolName)}</span><span class="spike-delta">+${escapeHtml(formatCompactTokens(sp.deltaTokens))} tokens</span></span>
+                  <span class="arg-snippet">${escapeHtml(sp.argsSummary)}</span>
+                </div>
+              `
+            })
             .join('')}</div>`
         : ''
 
@@ -4842,6 +4915,17 @@ export function createPanelController(options) {
           ? `${approx}${overallCacheRate}%`
           : 'N/A'
 
+    const resolvedNetUncachedVal =
+      typeof b?.netUncachedInputTokens === 'number' && Number.isFinite(b.netUncachedInputTokens)
+        ? b.netUncachedInputTokens
+        : resolvedChainCacheRead !== null
+          ? Math.max(0, totalInputVal - resolvedChainCacheRead)
+          : null
+    const inputValDisplay =
+      resolvedNetUncachedVal !== null
+        ? `${approx}${formatCompactTokens(totalInputVal)} (净未缓存 ${approx}${formatCompactTokens(resolvedNetUncachedVal)})`
+        : approx + formatCompactTokens(totalInputVal)
+
     const topKpiCells = [
       {
         key: 'kpiTotal',
@@ -4853,9 +4937,9 @@ export function createPanelController(options) {
       {
         key: 'kpiInput',
         isPrimary: false,
-        label: '整链总输入',
-        val: approx + formatCompactTokens(totalInputVal),
-        title: `点击查看口径说明（共 ${String(totalInputVal)} tokens）`
+        label: '整链总输入 / 净未缓存',
+        val: inputValDisplay,
+        title: `点击查看口径说明（Gross ${String(totalInputVal)} tokens${resolvedNetUncachedVal !== null ? ` · 净未缓存 ${String(resolvedNetUncachedVal)} tokens` : ''}）`
       },
       {
         key: 'kpiCacheRead',
@@ -5114,6 +5198,28 @@ export function createPanelController(options) {
       return `输出 ${approx}${formatCompactTokens(b?.totalOutputTokens ?? 0)}`
     })()
 
+    const over200kBaseGrowthHint = (() => {
+      const firstBase =
+        typeof b?.firstCallBaseTokens === 'number' && Number.isFinite(b.firstCallBaseTokens)
+          ? b.firstCallBaseTokens
+          : null
+      const netGrowth =
+        typeof b?.windowNetGrowthTokens === 'number' && Number.isFinite(b.windowNetGrowthTokens)
+          ? b.windowNetGrowthTokens
+          : null
+      const parts = []
+      if (firstBase !== null) parts.push(`入窗首呼底座 ${approx}${formatCompactTokens(firstBase)}`)
+      if (netGrowth !== null) parts.push(`本窗净增膨胀 +${approx}${formatCompactTokens(netGrowth)}`)
+      if (resolvedNetUncachedVal !== null) {
+        parts.push(`净未缓存输入 ${approx}${formatCompactTokens(resolvedNetUncachedVal)}`)
+      }
+      if (b?.hasMultiItemWindowOverlap) {
+        const labels = Array.isArray(b.overlappingItemLabels) ? b.overlappingItemLabels.join(', ') : ''
+        parts.push(`⚠️ 同时间窗检出多事项混切${labels ? `（${labels}）` : ''}`)
+      }
+      return parts.length > 0 ? `（${parts.join(' · ')}）` : ''
+    })()
+
     const metricRows = [
       {
         key: 'over200k',
@@ -5126,8 +5232,8 @@ export function createPanelController(options) {
         val: `${b?.over200kCalls ?? 0} 次 · 峰值 ${approx}${formatCompactTokens(b?.peakContextTokens ?? 0)}`,
         sub:
           (b?.over200kCalls ?? 0) > 0
-            ? '单次请求跨过 200k 输入水位线，建议拆棒或使用 /compact 隔离上下文（按节点归因明细如下）：'
-            : '全程控制在 200k 水位线以下（安全裕度充足）：',
+            ? `单次请求跨过 200k 输入水位线${over200kBaseGrowthHint}，请区分老会话历史底座与本窗净增膨胀（按节点归因明细如下）：`
+            : `全程控制在 200k 水位线以下${over200kBaseGrowthHint}：`,
         extra: over200kNodesHtml
       },
       {
@@ -5140,7 +5246,7 @@ export function createPanelController(options) {
         boxTone: callsBoxTone,
         valTone: callsValTone,
         val: callsValText,
-        sub: `节点分布：${callsBreakdownText} · 跨站拆棒重在控制单会话步数而非限制整链总步数（基线：常规 ≤25 次 / 实测类 ≤40 次）`,
+        sub: `节点分布：${callsBreakdownText} · 按任务类型参考水位（常规 ~25 次 / 实测类 ~40 次，结合净冷输入综合评估，不设硬红线）`,
         extra: ''
       },
       {

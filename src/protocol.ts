@@ -147,6 +147,11 @@ export type PipelineTokenBadgeSummary = {
   totalInputTokens: number
   totalOutputTokens: number
   totalCacheReadTokens?: number | null
+  netUncachedInputTokens?: number
+  firstCallBaseTokens?: number
+  windowNetGrowthTokens?: number
+  hasMultiItemWindowOverlap?: boolean
+  overlappingItemLabels?: string[]
   peakContextTokens: number
   over200kCalls: number
   cacheHitRate: number | null
@@ -159,14 +164,16 @@ export type PipelineTokenBadgeSummary = {
   warmLlmCalls?: number
   overallCacheHitRate?: number | null
   ttlCacheDropCount?: number
+  expectedWaitCacheDropCount?: number
   hotCacheBreakCount?: number
+  missingTimestampCacheBreakCount?: number
   nodeSummaries?: TokenRelayNodeSummary[]
   reusedSessionCount?: number
   reusedPrimaryTaskKeys?: string[]
   remoteUnsupported?: boolean
 }
 
-export type TokenCacheBreakCategory = 'ttl_expired' | 'hot_prefix_break'
+export type TokenCacheBreakCategory = 'ttl_expired' | 'hot_prefix_break' | 'missing_timestamp'
 
 export type TokenCacheBreakpoint = {
   nodeLabel: string
@@ -178,14 +185,28 @@ export type TokenCacheBreakpoint = {
   reason: string
   category?: TokenCacheBreakCategory
   deltaMs?: number | null
+  isExpectedWaitExempt?: boolean
 }
 
 export type TokenNodeOver200kSummary = {
   nodeLabel: string
   over200kCalls: number
   peakContextTokens: number
+  firstCallBaseTokens?: number
+  windowNetGrowthTokens?: number
+  netUncachedInputTokens?: number
+  isHomeChatSliced?: boolean
+  hasMultiItemWindowOverlap?: boolean
+  overlappingItemLabels?: string[]
   isOver200k: boolean
   isEstimated: boolean
+}
+
+export type TokenContextSpikeCandidateTool = {
+  toolName: string
+  argsSummary: string
+  selfOutputBytes: number
+  selfEstimatedTokens: number
 }
 
 export type TokenContextSpike = {
@@ -195,6 +216,11 @@ export type TokenContextSpike = {
   deltaTokens: number
   stepTokens: number
   timestampMs: number | null
+  turnStepIndex?: number
+  isParallelGroup?: boolean
+  candidateTools?: TokenContextSpikeCandidateTool[]
+  selfOutputBytes?: number
+  selfEstimatedTokens?: number
 }
 
 export type TokenNodeModelSummary = {
@@ -284,6 +310,7 @@ export type PipelineTokenDiagnosisDetail = {
     peakSessionCalls?: number
     baselineLimit?: number
     isExperiential?: boolean
+    netUncachedInputTokens?: number
     tone?: 'healthy' | 'warning' | 'danger'
   }>
   cacheBreakpoints: TokenCacheBreakpoint[]
