@@ -585,23 +585,69 @@ export function bootstrapPanel() {
     }
   })
 
+  const panelInstanceId = `panel-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  let lastActivityReportAt = 0
+  /**
+   * @param {boolean} visible
+   * @param {boolean} [force]
+   */
+  const reportPanelActivity = (visible, force = false) => {
+    const req = window.orca?.plugin?.request
+    if (typeof req !== 'function') {
+      return
+    }
+    const nowTs = Date.now()
+    if (!force && visible && nowTs - lastActivityReportAt < 30_000) {
+      return
+    }
+    lastActivityReportAt = nowTs
+    try {
+      const p = req.call(window.orca.plugin, 'inbox.reportPanelActivity', {
+        panelId: panelInstanceId,
+        visible: Boolean(visible),
+        ...(visible ? { lastInteractionAt: nowTs } : {})
+      })
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {})
+      }
+    } catch {
+      // Non-fatal: older workers or check mode may not handle activity reports.
+    }
+  }
+
+  const onUserActivity = () => {
+    if (document.visibilityState === 'visible') {
+      reportPanelActivity(true, false)
+    }
+  }
+  document.addEventListener('pointerdown', onUserActivity, { passive: true })
+  document.addEventListener('keydown', onUserActivity, { passive: true })
+
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
+      reportPanelActivity(true, true)
       void ctrl.resume()
+    } else {
+      reportPanelActivity(false, true)
     }
   })
 
   window.addEventListener('pageshow', (ev) => {
+    reportPanelActivity(true, true)
     if (ev.persisted) {
       void ctrl.resume()
     }
   })
 
   window.addEventListener('pagehide', () => {
+    reportPanelActivity(false, true)
     document.removeEventListener('keydown', onDocumentKeyDown)
+    document.removeEventListener('keydown', onUserActivity)
+    document.removeEventListener('pointerdown', onUserActivity)
     ctrl.dispose()
   })
 
+  reportPanelActivity(document.visibilityState !== 'hidden', true)
   void ctrl.init()
 }
 

@@ -9780,7 +9780,8 @@ if (args[0] === 'bot' && args[1] === 'list') {
 
     workerModule.setWorkerTestDeps({
       cliRunner: fleetRunner,
-      now: () => virtualNow
+      now: () => virtualNow,
+      platform: 'linux'
     })
     const host = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: false } })
     const worker = await mountWorker(workerModule, { host })
