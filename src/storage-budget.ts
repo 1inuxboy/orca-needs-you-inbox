@@ -1,0 +1,604 @@
+import type { JsonValue } from 'orca/worker'
+import { truncateMarkdownSafe, truncateSnapshotForCache } from './domain.ts'
+import type {
+  ActivePipelineItem,
+  CompletedPipelineItem,
+  InboxSnapshot,
+  RelayNode
+} from './protocol.ts'
+import type { TokenSummaryCacheEntry } from './token-diagnostics.ts'
+
+/** Orca host `storage.set` hard UTF-8 serialized byte limit per key (256 KiB). */
+export const STORAGE_KEY_HARD_LIMIT_BYTES = 262_144
+
+/**
+ * Plugin-side UTF-8 byte budget per storage key (200 KiB).
+ * Leaves >= 56 KiB safety margin below the host 256 KiB hard ceiling.
+ */
+export const STORAGE_KEY_BUDGET_BYTES = 200 * 1024
+
+/** Target payload ceiling for individual token-cache shards (185 KiB). */
+export const STORAGE_SHARD_TARGET_BYTES = 185 * 1024
+
+/** Maximum number of shards for a single logical cache key (4 * 185 KiB <= 740 KiB). */
+export const MAX_TOKEN_CACHE_SHARDS = 4
+
+export const STORAGE_WRITE_BACKOFF_BASE_MS = 30_000
+export const STORAGE_WRITE_BACKOFF_MAX_MS = 10 * 60_000
+
+const SHARD_KEY_INFIX = '::shard:'
+
+export type ShardedTokenCacheManifest = {
+  __orcaStorageSharded: 1
+  version: 1
+  shardKeys: string[]
+  updatedAt: number
+}
+
+export type TokenCacheBudgetWritePlan = {
+  writes: Array<{ key: string; value: JsonValue }>
+  obsoleteShardKeys: string[]
+  stats: {
+    totalEntries: number
+    keptEntries: number
+    droppedEntries: number
+    sharded: boolean
+    shardCount: number
+    maxKeyBytes: number
+  }
+}
+
+export function utf8JsonByteLength(value: unknown): number {
+  const serialized = JSON.stringify(value)
+  if (typeof serialized !== 'string') {
+    return 4
+  }
+  return Buffer.from(serialized, 'utf8').length
+}
+
+export function buildTokenCacheShardKey(baseKey: string, shardIndex: number): string {
+  return `${baseKey}${SHARD_KEY_INFIX}${shardIndex}`
+}
+
+export function isShardedTokenCacheManifest(value: unknown): value is ShardedTokenCacheManifest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false
+  }
+  const obj = value as Record<string, unknown>
+  return (
+    obj.__orcaStorageSharded === 1 &&
+    Array.isArray(obj.shardKeys) &&
+    obj.shardKeys.every((k) => typeof k === 'string' && k.length > 0)
+  )
+}
+
+function isTokenCacheEntryLike(value: unknown): value is TokenSummaryCacheEntry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false
+  }
+  const obj = value as Record<string, unknown>
+  return typeof obj.cacheKey === 'string' && typeof obj.fingerprint === 'string'
+}
+
+export function extractLegacyTokenCacheEntries(
+  raw: unknown
+): Record<string, TokenSummaryCacheEntry> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {}
+  }
+  const out: Record<string, TokenSummaryCacheEntry> = {}
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (key.startsWith('__orcaStorage')) {
+      continue
+    }
+    if (isTokenCacheEntryLike(val)) {
+      out[key] = val
+    }
+  }
+  return out
+}
+
+/**
+ * Reads a token summary cache stored either in the legacy single-key flat format
+ * or in the sharded manifest + shard-key format.
+ */
+export async function readShardedTokenCache(
+  baseKey: string,
+  storageGet: (key: string) => Promise<JsonValue | null>
+): Promise<{ cache: Record<string, TokenSummaryCacheEntry>; shardKeys: string[] }> {
+  const root = await storageGet(baseKey)
+  if (!root || typeof root !== 'object' || Array.isArray(root)) {
+    return { cache: {}, shardKeys: [] }
+  }
+  if (!isShardedTokenCacheManifest(root)) {
+    return {
+      cache: extractLegacyTokenCacheEntries(root),
+      shardKeys: []
+    }
+  }
+
+  const merged: Record<string, TokenSummaryCacheEntry> = {}
+  const validShardKeys = root.shardKeys.slice(0, MAX_TOKEN_CACHE_SHARDS * 2)
+  for (const shardKey of validShardKeys) {
+    const shardRaw = await storageGet(shardKey)
+    if (!shardRaw || typeof shardRaw !== 'object' || Array.isArray(shardRaw)) {
+      continue
+    }
+    for (const [entryKey, entryVal] of Object.entries(shardRaw as Record<string, unknown>)) {
+      if (isTokenCacheEntryLike(entryVal)) {
+        merged[entryKey] = entryVal
+      }
+    }
+  }
+  return {
+    cache: merged,
+    shardKeys: validShardKeys
+  }
+}
+
+/**
+ * Plans writes for `inbox.tokenSummaryCache.v1` (and env-scoped variants) so every
+ * persisted key stays strictly within `maxKeyBytes` (default 200 KiB UTF-8):
+ * - If the flat record fits within `maxKeyBytes`, writes a single legacy-compatible key.
+ * - Otherwise sorts entries by LRU (`lastAccessedAt` descending), packs them into
+ *   <= `maxShards` shards each <= `shardTargetBytes`, and stores a tiny manifest in `baseKey`.
+ */
+export function buildTokenCacheWritePlan(
+  baseKey: string,
+  cache: Record<string, TokenSummaryCacheEntry>,
+  options: {
+    maxKeyBytes?: number
+    shardTargetBytes?: number
+    maxShards?: number
+    previousShardKeys?: readonly string[]
+    nowMs?: number
+  } = {}
+): TokenCacheBudgetWritePlan {
+  const maxKeyBytes =
+    typeof options.maxKeyBytes === 'number' &&
+    Number.isFinite(options.maxKeyBytes) &&
+    options.maxKeyBytes >= 1024
+      ? Math.min(STORAGE_KEY_BUDGET_BYTES, Math.floor(options.maxKeyBytes))
+      : STORAGE_KEY_BUDGET_BYTES
+  const shardTargetBytes =
+    typeof options.shardTargetBytes === 'number' &&
+    Number.isFinite(options.shardTargetBytes) &&
+    options.shardTargetBytes >= 1024
+      ? Math.min(maxKeyBytes, Math.floor(options.shardTargetBytes))
+      : Math.min(maxKeyBytes, STORAGE_SHARD_TARGET_BYTES)
+  const maxShards =
+    typeof options.maxShards === 'number' && Number.isFinite(options.maxShards)
+      ? Math.max(1, Math.min(MAX_TOKEN_CACHE_SHARDS, Math.floor(options.maxShards)))
+      : MAX_TOKEN_CACHE_SHARDS
+  const prevShards = new Set(options.previousShardKeys ?? [])
+
+  const entries = Object.entries(cache).filter(([, v]) => isTokenCacheEntryLike(v))
+  const totalEntries = entries.length
+
+  // Fast path: flat legacy-compatible record fits within budget.
+  const flatObj: Record<string, TokenSummaryCacheEntry> = {}
+  for (const [k, v] of entries) {
+    flatObj[k] = v
+  }
+  const flatBytes = utf8JsonByteLength(flatObj)
+  if (flatBytes <= maxKeyBytes) {
+    return {
+      writes: [{ key: baseKey, value: flatObj as unknown as JsonValue }],
+      obsoleteShardKeys: Array.from(prevShards),
+      stats: {
+        totalEntries,
+        keptEntries: totalEntries,
+        droppedEntries: 0,
+        sharded: false,
+        shardCount: 0,
+        maxKeyBytes: flatBytes
+      }
+    }
+  }
+
+  // Sort most recently accessed first (LRU priority).
+  entries.sort((a, b) => {
+    const tsDiff = (b[1]?.lastAccessedAt ?? 0) - (a[1]?.lastAccessedAt ?? 0)
+    if (tsDiff !== 0) {
+      return tsDiff
+    }
+    return a[0].localeCompare(b[0])
+  })
+
+  const shards: Array<Record<string, TokenSummaryCacheEntry>> = []
+  let currentShard: Record<string, TokenSummaryCacheEntry> = {}
+  let currentBytes = 2 // "{}"
+  let keptEntries = 0
+
+  for (const [k, v] of entries) {
+    const entryPairBytes =
+      utf8JsonByteLength(k) + 1 + utf8JsonByteLength(v) + (Object.keys(currentShard).length > 0 ? 1 : 0)
+    if (entryPairBytes + 2 > shardTargetBytes) {
+      // Single pathological entry exceeds shard ceiling; drop to guarantee budget invariant.
+      continue
+    }
+
+    if (Object.keys(currentShard).length > 0 && currentBytes + entryPairBytes > shardTargetBytes) {
+      shards.push(currentShard)
+      if (shards.length >= maxShards) {
+        currentShard = {}
+        break
+      }
+      currentShard = {}
+      currentBytes = 2
+    }
+
+    // Re-check exact byte cost for a fresh shard (no leading comma).
+    const exactAddBytes =
+      utf8JsonByteLength(k) + 1 + utf8JsonByteLength(v) + (Object.keys(currentShard).length > 0 ? 1 : 0)
+    if (currentBytes + exactAddBytes > maxKeyBytes) {
+      continue
+    }
+    currentShard[k] = v
+    currentBytes += exactAddBytes
+    keptEntries += 1
+  }
+
+  if (Object.keys(currentShard).length > 0 && shards.length < maxShards) {
+    shards.push(currentShard)
+  }
+
+  // If sharding collapsed down to 0 or 1 shard that fits in baseKey, write directly as flat record.
+  if (shards.length <= 1) {
+    const single = shards[0] ?? {}
+    const singleBytes = utf8JsonByteLength(single)
+    return {
+      writes: [{ key: baseKey, value: single as unknown as JsonValue }],
+      obsoleteShardKeys: Array.from(prevShards),
+      stats: {
+        totalEntries,
+        keptEntries,
+        droppedEntries: Math.max(0, totalEntries - keptEntries),
+        sharded: false,
+        shardCount: 0,
+        maxKeyBytes: singleBytes
+      }
+    }
+  }
+
+  const shardKeys: string[] = []
+  const writes: Array<{ key: string; value: JsonValue }> = []
+  let peakBytes = 0
+
+  for (let i = 0; i < shards.length; i++) {
+    const shardKey = buildTokenCacheShardKey(baseKey, i)
+    const shardVal = shards[i]
+    const bytes = utf8JsonByteLength(shardVal)
+    if (bytes > peakBytes) {
+      peakBytes = bytes
+    }
+    shardKeys.push(shardKey)
+    writes.push({ key: shardKey, value: shardVal as unknown as JsonValue })
+  }
+
+  const manifest: ShardedTokenCacheManifest = {
+    __orcaStorageSharded: 1,
+    version: 1,
+    shardKeys,
+    updatedAt: typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
+  }
+  const manifestBytes = utf8JsonByteLength(manifest)
+  if (manifestBytes > peakBytes) {
+    peakBytes = manifestBytes
+  }
+  writes.push({ key: baseKey, value: manifest as unknown as JsonValue })
+
+  const activeShardSet = new Set(shardKeys)
+  const obsoleteShardKeys = Array.from(prevShards).filter((k) => !activeShardSet.has(k))
+
+  return {
+    writes,
+    obsoleteShardKeys,
+    stats: {
+      totalEntries,
+      keptEntries,
+      droppedEntries: Math.max(0, totalEntries - keptEntries),
+      sharded: true,
+      shardCount: shards.length,
+      maxKeyBytes: peakBytes
+    }
+  }
+}
+
+function stripNodeHeavyFields(
+  chain: readonly RelayNode[] | undefined,
+  opts: { stripOutputMarkdown?: boolean; stripSummaries?: boolean }
+): RelayNode[] | undefined {
+  if (!chain) {
+    return undefined
+  }
+  return chain.map((node) => {
+    const next: RelayNode = { ...node }
+    if (opts.stripOutputMarkdown && next.outputMarkdown) {
+      next.outputMarkdown = null
+    }
+    if (opts.stripSummaries) {
+      if (next.assignmentSummary) {
+        next.assignmentSummary = null
+      }
+      if (next.handoffSummary) {
+        next.handoffSummary = null
+      }
+      if (next.waitingNote) {
+        next.waitingNote = null
+      }
+    }
+    return next
+  })
+}
+
+function stripPipelineHeavyFields<T extends ActivePipelineItem | CompletedPipelineItem>(
+  pipelines: readonly T[],
+  opts: {
+    stripOutputMarkdown?: boolean
+    stripCloseNote?: boolean
+    stripSummaries?: boolean
+    stripRelayChain?: boolean
+  }
+): T[] {
+  return pipelines.map((pipe) => ({
+    ...pipe,
+    ...(opts.stripCloseNote && 'closeNote' in pipe ? { closeNote: null } : {}),
+    relayChain: opts.stripRelayChain
+      ? []
+      : (stripNodeHeavyFields(pipe.relayChain, opts) ?? [])
+  }))
+}
+
+/**
+ * Guarantees `inbox.cachedSnapshot.v1` (and env-scoped variants) fits strictly
+ * within `maxBytes` (default 200 KiB UTF-8) via priority-preserving progressive trimming:
+ * `items` (Needs You) > `activePipelines` > `waitingPipelines` > `completedPipelines`.
+ */
+export function enforceSnapshotStorageBudget(
+  snapshot: InboxSnapshot,
+  maxBytes: number = STORAGE_KEY_BUDGET_BYTES
+): InboxSnapshot {
+  const safeBudget =
+    Number.isFinite(maxBytes) && maxBytes >= 2048
+      ? Math.min(STORAGE_KEY_BUDGET_BYTES, Math.floor(maxBytes))
+      : STORAGE_KEY_BUDGET_BYTES
+
+  let candidate = truncateSnapshotForCache(snapshot)
+  if (utf8JsonByteLength(candidate) <= safeBudget) {
+    return candidate
+  }
+
+  // Stage 1: Strip markdown/notes from completed pipelines (lowest priority).
+  candidate = {
+    ...candidate,
+    completedPipelines: stripPipelineHeavyFields(candidate.completedPipelines ?? [], {
+      stripOutputMarkdown: true,
+      stripCloseNote: true,
+      stripSummaries: true
+    })
+  }
+  if (utf8JsonByteLength(candidate) <= safeBudget) {
+    return candidate
+  }
+
+  // Stage 2: Trim completed pipelines count down to 0 if needed.
+  for (const limit of [10, 5, 2, 0]) {
+    if ((candidate.completedPipelines?.length ?? 0) > limit) {
+      candidate = {
+        ...candidate,
+        completedPipelines: (candidate.completedPipelines ?? []).slice(0, limit)
+      }
+      if (utf8JsonByteLength(candidate) <= safeBudget) {
+        return candidate
+      }
+    }
+  }
+
+  // Stage 3: Strip heavy outputMarkdown from waiting & active pipelines.
+  candidate = {
+    ...candidate,
+    waitingPipelines: stripPipelineHeavyFields(candidate.waitingPipelines ?? [], {
+      stripOutputMarkdown: true
+    }),
+    activePipelines: stripPipelineHeavyFields(candidate.activePipelines ?? [], {
+      stripOutputMarkdown: true
+    })
+  }
+  if (utf8JsonByteLength(candidate) <= safeBudget) {
+    return candidate
+  }
+
+  // Stage 4: Strip heavy markdown from Needs You items' relay chains & shrink context.
+  for (const maxCtx of [1024, 256, 0]) {
+    candidate = {
+      ...candidate,
+      items: candidate.items.map((item) => ({
+        ...item,
+        context:
+          maxCtx === 0
+            ? ''
+            : item.context.length > maxCtx
+              ? (truncateMarkdownSafe(item.context, maxCtx) ?? item.context.slice(0, maxCtx))
+              : item.context,
+        ...(item.relayChain
+          ? {
+              relayChain: stripNodeHeavyFields(item.relayChain, {
+                stripOutputMarkdown: true,
+                stripSummaries: maxCtx === 0
+              })
+            }
+          : {})
+      }))
+    }
+    if (utf8JsonByteLength(candidate) <= safeBudget) {
+      return candidate
+    }
+  }
+
+  // Stage 5: Strip summaries & trim waitingPipelines, then activePipelines.
+  candidate = {
+    ...candidate,
+    waitingPipelines: stripPipelineHeavyFields(candidate.waitingPipelines ?? [], {
+      stripOutputMarkdown: true,
+      stripSummaries: true
+    }),
+    activePipelines: stripPipelineHeavyFields(candidate.activePipelines ?? [], {
+      stripOutputMarkdown: true,
+      stripSummaries: true
+    })
+  }
+  if (utf8JsonByteLength(candidate) <= safeBudget) {
+    return candidate
+  }
+
+  while ((candidate.waitingPipelines?.length ?? 0) > 0 && utf8JsonByteLength(candidate) > safeBudget) {
+    const nextLen = Math.floor((candidate.waitingPipelines?.length ?? 0) / 2)
+    candidate = {
+      ...candidate,
+      waitingPipelines: (candidate.waitingPipelines ?? []).slice(0, nextLen)
+    }
+  }
+  if (utf8JsonByteLength(candidate) <= safeBudget) {
+    return candidate
+  }
+
+  while ((candidate.activePipelines?.length ?? 0) > 0 && utf8JsonByteLength(candidate) > safeBudget) {
+    const nextLen = Math.floor((candidate.activePipelines?.length ?? 0) / 2)
+    candidate = {
+      ...candidate,
+      activePipelines: (candidate.activePipelines ?? []).slice(0, nextLen)
+    }
+  }
+  if (utf8JsonByteLength(candidate) <= safeBudget) {
+    return candidate
+  }
+
+  // Stage 6: Last-resort safety net — drop relayChains on items and trim items if still oversized.
+  candidate = {
+    ...candidate,
+    items: candidate.items.map((item) => {
+      const next = { ...item, context: '' }
+      delete next.relayChain
+      return next
+    }),
+    partialWarnings: (candidate.partialWarnings ?? []).slice(0, 5)
+  }
+  while (candidate.items.length > 0 && utf8JsonByteLength(candidate) > safeBudget) {
+    const nextLen = Math.floor(candidate.items.length / 2)
+    candidate = {
+      ...candidate,
+      items: candidate.items.slice(0, nextLen)
+    }
+  }
+
+  return candidate
+}
+
+/**
+ * Trims a timestamped map (`notifiedKeys`, `repliedSnapshots`, `completedReadWatermarks`, etc.)
+ * by keeping the most recent entries so the serialized UTF-8 payload stays <= `maxBytes`.
+ */
+export function enforceRecordStorageBudget<T>(
+  record: Record<string, T>,
+  getTimestamp: (value: T) => number,
+  maxBytes: number = STORAGE_KEY_BUDGET_BYTES
+): Record<string, T> {
+  const safeBudget =
+    Number.isFinite(maxBytes) && maxBytes >= 256
+      ? Math.min(STORAGE_KEY_BUDGET_BYTES, Math.floor(maxBytes))
+      : STORAGE_KEY_BUDGET_BYTES
+
+  if (utf8JsonByteLength(record) <= safeBudget) {
+    return record
+  }
+
+  const entries = Object.entries(record).sort((a, b) => {
+    const diff = getTimestamp(b[1]) - getTimestamp(a[1])
+    return diff !== 0 ? diff : a[0].localeCompare(b[0])
+  })
+
+  const kept: Record<string, T> = {}
+  let currentBytes = 2 // "{}"
+  for (const [k, v] of entries) {
+    const pairBytes =
+      utf8JsonByteLength(k) + 1 + utf8JsonByteLength(v) + (Object.keys(kept).length > 0 ? 1 : 0)
+    if (currentBytes + pairBytes > safeBudget) {
+      break
+    }
+    kept[k] = v
+    currentBytes += pairBytes
+  }
+  return kept
+}
+
+export type StorageWriteBackoffState = {
+  failures: number
+  nextRetryAtMs: number
+  lastBackoffMs: number
+}
+
+export type StorageWriteBackoffController = {
+  canWrite(key: string): boolean
+  recordSuccess(key: string): void
+  recordFailure(key: string): { failures: number; backoffMs: number; nextRetryAtMs: number }
+  getState(key: string): StorageWriteBackoffState | null
+  clear(): void
+}
+
+export function createStorageWriteBackoffController(
+  now: () => number = () => Date.now(),
+  options: { baseBackoffMs?: number; maxBackoffMs?: number } = {}
+): StorageWriteBackoffController {
+  const baseBackoffMs =
+    typeof options.baseBackoffMs === 'number' &&
+    Number.isFinite(options.baseBackoffMs) &&
+    options.baseBackoffMs > 0
+      ? Math.floor(options.baseBackoffMs)
+      : STORAGE_WRITE_BACKOFF_BASE_MS
+  const maxBackoffMs =
+    typeof options.maxBackoffMs === 'number' &&
+    Number.isFinite(options.maxBackoffMs) &&
+    options.maxBackoffMs >= baseBackoffMs
+      ? Math.floor(options.maxBackoffMs)
+      : STORAGE_WRITE_BACKOFF_MAX_MS
+
+  const states = new Map<string, StorageWriteBackoffState>()
+
+  return {
+    canWrite(key: string): boolean {
+      const st = states.get(key)
+      if (!st) {
+        return true
+      }
+      return now() >= st.nextRetryAtMs
+    },
+
+    recordSuccess(key: string): void {
+      states.delete(key)
+    },
+
+    recordFailure(key: string): { failures: number; backoffMs: number; nextRetryAtMs: number } {
+      const prev = states.get(key)
+      const failures = (prev?.failures ?? 0) + 1
+      const exp = Math.min(failures - 1, 6)
+      const backoffMs = Math.min(maxBackoffMs, baseBackoffMs * 2 ** exp)
+      const nextRetryAtMs = now() + backoffMs
+      states.set(key, {
+        failures,
+        nextRetryAtMs,
+        lastBackoffMs: backoffMs
+      })
+      return { failures, backoffMs, nextRetryAtMs }
+    },
+
+    getState(key: string): StorageWriteBackoffState | null {
+      const st = states.get(key)
+      return st ? { ...st } : null
+    },
+
+    clear(): void {
+      states.clear()
+    }
+  }
+}

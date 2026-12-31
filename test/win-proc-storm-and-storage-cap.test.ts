@@ -1,0 +1,756 @@
+import * as assert from 'node:assert/strict'
+import { afterEach, describe, test } from 'node:test'
+import { mockHost, mountWorker } from 'orca/testing'
+import type { JsonValue } from 'orca/worker'
+import type { CliRunner } from '../src/cli.ts'
+import { createPollScheduler } from '../src/poll-scheduler.ts'
+import {
+  InboxRpcError,
+  STORAGE_KEY_CACHED,
+  STORAGE_KEY_TOKEN_CACHE,
+  type ActivePipelineItem,
+  type CompletedPipelineItem,
+  type InboxItem,
+  type InboxSnapshot,
+  type RelayNode
+} from '../src/protocol.ts'
+import {
+  STORAGE_KEY_BUDGET_BYTES,
+  buildTokenCacheWritePlan,
+  createStorageWriteBackoffController,
+  enforceRecordStorageBudget,
+  enforceSnapshotStorageBudget,
+  isShardedTokenCacheManifest,
+  readShardedTokenCache,
+  utf8JsonByteLength
+} from '../src/storage-budget.ts'
+import type { TokenSummaryCacheEntry } from '../src/token-diagnostics.ts'
+import * as workerModule from '../src/worker.ts'
+
+function okJson(result: unknown): string {
+  return JSON.stringify({ ok: true, result })
+}
+
+function makeFakeTokenEntry(idx: number, lastAccessedAt: number, padLen = 950): TokenSummaryCacheEntry {
+  return {
+    cacheKey: `sess-${String(idx).padStart(4, '0')}::fp-${'x'.repeat(32)}`,
+    fingerprint: `fp-${idx}-${'a'.repeat(40)}`,
+    lastAccessedAt,
+    provider: 'claude',
+    inputTokens: 1000 + idx,
+    outputTokens: 500 + idx,
+    cacheReadTokens: 8000,
+    cacheCreationTokens: 200,
+    llmCalls: 5,
+    totalTokens: 9700 + idx * 2,
+    isEstimated: false,
+    cacheHitRate: 0.85,
+    nonFirstLlmCalls: 4,
+    nonFirstInputTokens: 800,
+    nonFirstCacheReadTokens: 7500,
+    nonFirstCacheCreationTokens: 100,
+    ttlCacheBreakCount: 0,
+    hotCacheBreakCount: 0,
+    missingTimestampCacheBreakCount: 0,
+    spikeCount: 0,
+    // Extra realistic metadata payload to simulate ~1KB serialized entry size
+    sessionPath: `/tmp/sessions/project-${idx}/${'segment-'.repeat(Math.max(1, Math.floor(padLen / 8)))}session.jsonl`
+  } as unknown as TokenSummaryCacheEntry
+}
+
+function makeHeavyRelayNode(idx: number, mdSize = 2500): RelayNode {
+  return {
+    nodeId: `node-${idx}`,
+    roleKind: 'bot',
+    botId: `bot-${idx}`,
+    displayName: `dev-bot-${idx}`,
+    visualState: 'working',
+    round: 1,
+    chatId: `chat-${idx}`,
+    chatAvailable: true,
+    handedOffAt: 1_700_000_000_000 + idx,
+    handoffSummary: `Handoff summary for PROJ-${idx} `.repeat(4),
+    links: [{ label: `PR #${idx}`, url: `https://example.com/pr/${idx}`, kind: 'pr' }],
+    assignmentSummary: `Assignment details for item #${idx} `.repeat(4),
+    outputMarkdown: `## Output ${idx}\n` + 'Detailed markdown log line. '.repeat(Math.ceil(mdSize / 28))
+  }
+}
+
+function makeHeavyPipeline(idx: number, zone: 'active' | 'waiting'): ActivePipelineItem
+function makeHeavyPipeline(idx: number, zone: 'completed'): CompletedPipelineItem
+function makeHeavyPipeline(
+  idx: number,
+  zone: 'active' | 'waiting' | 'completed'
+): ActivePipelineItem | CompletedPipelineItem {
+  if (zone === 'completed') {
+    return {
+      pipelineKey: `PROJ-${idx}`,
+      taskKey: `PROJ-${idx}`,
+      title: `[PROJ-${idx}] Pipeline ${idx}`,
+      status: 'done',
+      currentBotId: `bot-${idx}`,
+      currentBotName: `dev-bot-${idx}`,
+      currentChatId: `chat-${idx}`,
+      itemNumber: idx,
+      relayChain: [makeHeavyRelayNode(idx * 2), makeHeavyRelayNode(idx * 2 + 1)],
+      closeNote: 'Completed summary '.repeat(120),
+      externalLinks: [],
+      completedAt: 1_700_000_000_000 + idx * 1000,
+      updatedAt: 1_700_000_000_000 + idx * 1000,
+      isUnreadCompleted: false
+    }
+  }
+  return {
+    pipelineKey: `PROJ-${idx}`,
+    taskKey: `PROJ-${idx}`,
+    title: `[PROJ-${idx}] Pipeline ${idx}`,
+    currentBotId: `bot-${idx}`,
+    currentBotName: `dev-bot-${idx}`,
+    currentChatId: `chat-${idx}`,
+    itemNumber: idx,
+    relayChain: [makeHeavyRelayNode(idx * 2), makeHeavyRelayNode(idx * 2 + 1)],
+    workerPods: [],
+    externalLinks: [],
+    updatedAt: 1_700_000_000_000 + idx * 1000
+  } as ActivePipelineItem
+}
+
+function makeHeavyNeedsYouItem(idx: number): InboxItem {
+  return {
+    uid: `uid-ny-${idx}`,
+    number: 100 + idx,
+    version: 1,
+    botId: `bot-${idx}`,
+    botName: `dev-bot-${idx}`,
+    chatId: `chat-ny-${idx}`,
+    chatAvailable: true,
+    title: `[PROJ-NY-${idx}] Needs approval #${idx}`,
+    context: 'Context markdown block. '.repeat(180),
+    questions: [
+      {
+        prompt: 'Approve release?',
+        options: [{ label: 'Approve' }, { label: 'Hold' }],
+        recommended: 0
+      }
+    ],
+    askEventId: `ev-${idx}`,
+    createdAt: 1_700_000_000_000 + idx,
+    updatedAt: 1_700_000_000_000 + idx,
+    links: [],
+    pipelineKey: `PROJ-NY-${idx}`,
+    taskKey: `PROJ-NY-${idx}`,
+    relayChain: [makeHeavyRelayNode(1000 + idx)]
+  } as unknown as InboxItem
+}
+
+afterEach(() => {
+  workerModule.setWorkerTestDeps(undefined)
+})
+
+describe('Windows process storm throttling & concurrency convergence', () => {
+  test('resolveEffectivePollConcurrency converges Windows local to 3, Windows remote to 2, non-Windows remote to 3, and honors explicit override', () => {
+    assert.equal(
+      workerModule.resolveEffectivePollConcurrency({ platform: 'win32', isRemote: false }),
+      workerModule.WINDOWS_POLL_CONCURRENCY
+    )
+    assert.equal(workerModule.WINDOWS_POLL_CONCURRENCY, 3)
+    assert.equal(
+      workerModule.resolveEffectivePollConcurrency({ platform: 'win32', isRemote: true }),
+      workerModule.WINDOWS_REMOTE_POLL_CONCURRENCY
+    )
+    assert.equal(workerModule.WINDOWS_REMOTE_POLL_CONCURRENCY, 2)
+    assert.equal(
+      workerModule.resolveEffectivePollConcurrency({ platform: 'darwin', isRemote: false }),
+      workerModule.POLL_CONCURRENCY
+    )
+    assert.equal(
+      workerModule.resolveEffectivePollConcurrency({ platform: 'darwin', isRemote: true }),
+      workerModule.REMOTE_POLL_CONCURRENCY
+    )
+    assert.equal(
+      workerModule.resolveEffectivePollConcurrency({ platform: 'win32', isRemote: true, override: 5 }),
+      5
+    )
+  })
+
+  test('Windows poll semaphore caps instantaneous CLI concurrency across all phases (<=3 local, <=2 remote)', async () => {
+    const bots = Array.from({ length: 12 }, (_, i) => ({
+      id: `bot-${i + 1}`,
+      name: `dev-bot-${i + 1}`,
+      paused: false
+    }))
+
+    for (const scenario of [
+      { targetEnvironment: 'local', expectedCap: 3 },
+      { targetEnvironment: 'desktop', expectedCap: 2 }
+    ]) {
+      let activeCli = 0
+      let peakCli = 0
+      const runner: CliRunner = {
+        async exec(args) {
+          activeCli += 1
+          if (activeCli > peakCli) {
+            peakCli = activeCli
+          }
+          try {
+            await new Promise((r) => setTimeout(r, 8))
+            const cleanArgs = args[0] === '--environment' ? args.slice(2) : [...args]
+            if (cleanArgs[0] === 'bot' && cleanArgs[1] === 'list') {
+              return { stdout: okJson({ bots }), stderr: '' }
+            }
+            if (cleanArgs[0] === 'environment' && cleanArgs[1] === 'list') {
+              return {
+                stdout: okJson({
+                  environments: [
+                    { id: 'local', name: 'Local' },
+                    { id: 'desktop', name: 'Desktop' }
+                  ]
+                }),
+                stderr: ''
+              }
+            }
+            if (cleanArgs[0] === 'bot' && cleanArgs[1] === 'item' && cleanArgs[2] === 'list') {
+              return { stdout: okJson({ items: [], nextCursor: null }), stderr: '' }
+            }
+            return { stdout: okJson({ messages: [], worktrees: [], chats: [], terminals: [] }), stderr: '' }
+          } finally {
+            activeCli -= 1
+          }
+        }
+      }
+
+      workerModule.setWorkerTestDeps({
+        cliRunner: runner,
+        platform: 'win32'
+      })
+      const host = mockHost({
+        settings: {
+          pollIntervalSeconds: 60,
+          notificationsEnabled: false,
+          targetEnvironment: scenario.targetEnvironment
+        }
+      })
+      const worker = await mountWorker(workerModule, { host })
+      try {
+        await worker.request('inbox.refresh')
+        assert.ok(
+          peakCli <= scenario.expectedCap,
+          `env=${scenario.targetEnvironment}: expected peak CLI <= ${scenario.expectedCap}, got ${peakCli}`
+        )
+        assert.ok(peakCli >= 1, 'at least one CLI call must have executed')
+      } finally {
+        await worker.deactivate()
+      }
+    }
+  })
+
+  test('paused bots with no pending items are skipped immediately after 1st poll; paused bots with pending items remain hot; unpausing wakes immediately', () => {
+    const scheduler = createPollScheduler()
+    const pausedIdleBot = { id: 'b-paused-idle', name: 'paused-idle', paused: true }
+    const pausedPendingBot = { id: 'b-paused-pending', name: 'paused-pending', paused: true }
+    let t = 1_700_000_000_000
+
+    // Poll 1: both must be polled initially
+    const plan1 = scheduler.planBotPollCycle({
+      targetEnvironment: 'local',
+      bots: [pausedIdleBot, pausedPendingBot],
+      nowMs: t,
+      forceFull: false
+    })
+    assert.equal(plan1.botsToPoll.length, 2)
+
+    scheduler.recordBotPollSuccess({
+      targetEnvironment: 'local',
+      botId: 'b-paused-idle',
+      nowMs: t,
+      items: { needsYou: [], active: [], closed: [] },
+      paused: true
+    })
+    scheduler.recordBotPollSuccess({
+      targetEnvironment: 'local',
+      botId: 'b-paused-pending',
+      nowMs: t,
+      items: {
+        needsYou: [{ uid: 'u-1', number: 1, status: 'needs_you', title: 'Need input' }],
+        active: [],
+        closed: []
+      },
+      paused: true
+    })
+
+    // Poll 2 (15s later): pausedIdleBot is skipped immediately; pausedPendingBot is still polled live
+    t += 15_000
+    const plan2 = scheduler.planBotPollCycle({
+      targetEnvironment: 'local',
+      bots: [pausedIdleBot, pausedPendingBot],
+      nowMs: t,
+      forceFull: false
+    })
+    assert.deepEqual(
+      plan2.botsToPoll.map((b) => b.id),
+      ['b-paused-pending']
+    )
+    assert.equal(plan2.coldSkippedBotIds.has('b-paused-idle'), true)
+    assert.equal(scheduler.getMetrics().pausedBotSkips, 1)
+
+    // Poll 3: unpause b-paused-idle -> must wake immediately without waiting for TTL
+    t += 15_000
+    const plan3 = scheduler.planBotPollCycle({
+      targetEnvironment: 'local',
+      bots: [{ ...pausedIdleBot, paused: false }, pausedPendingBot],
+      nowMs: t,
+      forceFull: false
+    })
+    assert.deepEqual(
+      plan3.botsToPoll.map((b) => b.id),
+      ['b-paused-idle', 'b-paused-pending']
+    )
+  })
+
+  test('slow endpoint caching: environment list, bot chats --all, and done/canceled items are downsampled on warm polls and refreshed when open item closes', async () => {
+    let virtualNow = 1_700_000_000_000
+    let item1Open = true
+    const callLog: string[] = []
+
+    const runner: CliRunner = {
+      async exec(args) {
+        const cleanArgs = args[0] === '--environment' ? args.slice(2) : [...args]
+        callLog.push(cleanArgs.join(' '))
+        if (cleanArgs[0] === 'bot' && cleanArgs[1] === 'list') {
+          return {
+            stdout: okJson({
+              bots: [{ id: 'bot-a', name: 'dev-bot', paused: false }]
+            }),
+            stderr: ''
+          }
+        }
+        if (cleanArgs[0] === 'environment' && cleanArgs[1] === 'list') {
+          return {
+            stdout: okJson({ environments: [{ id: 'local', name: 'Local' }] }),
+            stderr: ''
+          }
+        }
+        if (cleanArgs[0] === 'bot' && cleanArgs[1] === 'item' && cleanArgs[2] === 'list') {
+          const statusIdx = cleanArgs.indexOf('--status')
+          const statusVal = statusIdx >= 0 ? cleanArgs[statusIdx + 1] : ''
+          const items: unknown[] = []
+          if (item1Open && statusVal.includes('in-progress')) {
+            items.push({
+              uid: 'u-active-1',
+              number: 42,
+              version: 1,
+              status: 'in_progress',
+              title: '[PROJ-12] Working task',
+              updatedAt: virtualNow,
+              chat: { id: 'chat-42', kind: 'thread', title: 'PROJ-12' }
+            })
+          }
+          if (!item1Open && statusVal.includes('done')) {
+            items.push({
+              uid: 'u-active-1',
+              number: 42,
+              version: 2,
+              status: 'done',
+              title: '[PROJ-12] Working task',
+              updatedAt: virtualNow,
+              closedAt: virtualNow,
+              chat: { id: 'chat-42', kind: 'thread', title: 'PROJ-12' }
+            })
+          }
+          return { stdout: okJson({ items, nextCursor: null }), stderr: '' }
+        }
+        if (cleanArgs[0] === 'bot' && cleanArgs[1] === 'chats') {
+          return {
+            stdout: okJson({
+              chats: [{ id: 'chat-42', kind: 'thread', title: 'PROJ-12', archived: false }]
+            }),
+            stderr: ''
+          }
+        }
+        return { stdout: okJson({ messages: [], worktrees: [], terminals: [] }), stderr: '' }
+      }
+    }
+
+    workerModule.setWorkerTestDeps({
+      cliRunner: runner,
+      now: () => virtualNow,
+      platform: 'win32'
+    })
+    const host = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: false } })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      // Wait for initial poll to settle
+      await worker.request('inbox.getState')
+      await new Promise((r) => setTimeout(r, 40))
+
+      // Trigger a warm non-forceFull poll 15s later via panel_open (hidden -> visible)
+      callLog.length = 0
+      virtualNow += 15_000
+      await worker.request('inbox.reportPanelActivity', { visible: false })
+      virtualNow += 50_000 // > 60s? No, keep < 60s from initial poll so chatsCacheTtlMs (60s) hits!
+      // Reset virtualNow to +20s from start for warm poll while chats cache (60s) & closed cache (120s) are fresh
+      virtualNow = 1_700_000_000_000 + 20_000
+      // Simulate timer poll by setting pollIntervalSeconds to 5 and triggering panel_open after >5s
+      await worker.request('inbox.setPollInterval', { pollIntervalSeconds: 5 })
+      callLog.length = 0
+      await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      await new Promise((r) => setTimeout(r, 50))
+
+      // Verify warm poll:
+      // 1) environment list NOT called (cached for 5 min)
+      assert.equal(
+        callLog.some((c) => c.startsWith('environment list')),
+        false,
+        `expected environment list to be cached, calls: ${callLog.join(' | ')}`
+      )
+      // 2) bot chats --all NOT called (cached for 60s & chat-42 already known)
+      assert.equal(
+        callLog.some((c) => c.startsWith('bot chats')),
+        false,
+        `expected bot chats to be cached, calls: ${callLog.join(' | ')}`
+      )
+      // 3) bot item list queried open-only status (skipped done,canceled)
+      const itemListCalls = callLog.filter((c) => c.startsWith('bot item list'))
+      assert.ok(itemListCalls.length >= 1, 'expected at least one bot item list call')
+      assert.ok(
+        itemListCalls.every((c) => !c.includes('done,canceled')),
+        `expected warm poll to skip done,canceled, got: ${itemListCalls.join(' | ')}`
+      )
+
+      // Now item #42 transitions to done! Next warm poll must detect disappeared open UID and fetch done,canceled immediately!
+      item1Open = false
+      virtualNow += 10_000
+      callLog.length = 0
+      await worker.request('inbox.reportPanelActivity', { visible: false })
+      await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      await new Promise((r) => setTimeout(r, 50))
+
+      assert.equal(
+        callLog.some((c) => c.startsWith('bot item list') && c.includes('--status done,canceled')),
+        true,
+        `expected immediate done,canceled refresh when open item disappeared, calls: ${callLog.join(' | ')}`
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('computeEffectivePollDelayMs applies exponential backoff on failures, background slowdown when hidden, and idle slowdown when inactive', () => {
+    // Active & visible -> base interval (15s)
+    assert.equal(
+      workerModule.computeEffectivePollDelayMs({
+        baseIntervalSeconds: 15,
+        consecutiveFailures: 0,
+        panelVisible: true,
+        idleDurationMs: 10_000,
+        hasPendingOrActiveWork: false
+      }),
+      15_000
+    )
+
+    // Panel hidden with active work -> mild slowdown (30s)
+    assert.equal(
+      workerModule.computeEffectivePollDelayMs({
+        baseIntervalSeconds: 15,
+        consecutiveFailures: 0,
+        panelVisible: false,
+        idleDurationMs: 0,
+        hasPendingOrActiveWork: true
+      }),
+      30_000
+    )
+
+    // Panel hidden & idle -> deeper slowdown (60s)
+    assert.equal(
+      workerModule.computeEffectivePollDelayMs({
+        baseIntervalSeconds: 15,
+        consecutiveFailures: 0,
+        panelVisible: false,
+        idleDurationMs: 0,
+        hasPendingOrActiveWork: false
+      }),
+      60_000
+    )
+
+    // Panel visible but idle >= 5 min & no active work -> 45s
+    assert.equal(
+      workerModule.computeEffectivePollDelayMs({
+        baseIntervalSeconds: 15,
+        consecutiveFailures: 0,
+        panelVisible: true,
+        idleDurationMs: workerModule.PANEL_IDLE_THRESHOLD_MS + 1_000,
+        hasPendingOrActiveWork: false
+      }),
+      45_000
+    )
+
+    // Consecutive RPC failures -> exponential backoff (30s -> 60s -> 120s -> 240s -> 240s cap <= 300s)
+    assert.equal(
+      workerModule.computeEffectivePollDelayMs({
+        baseIntervalSeconds: 15,
+        consecutiveFailures: 1,
+        panelVisible: true,
+        idleDurationMs: 0,
+        hasPendingOrActiveWork: true
+      }),
+      30_000
+    )
+    assert.equal(
+      workerModule.computeEffectivePollDelayMs({
+        baseIntervalSeconds: 15,
+        consecutiveFailures: 2,
+        panelVisible: true,
+        idleDurationMs: 0,
+        hasPendingOrActiveWork: true
+      }),
+      60_000
+    )
+    assert.equal(
+      workerModule.computeEffectivePollDelayMs({
+        baseIntervalSeconds: 15,
+        consecutiveFailures: 3,
+        panelVisible: true,
+        idleDurationMs: 0,
+        hasPendingOrActiveWork: true
+      }),
+      120_000
+    )
+    assert.equal(
+      workerModule.computeEffectivePollDelayMs({
+        baseIntervalSeconds: 60,
+        consecutiveFailures: 10,
+        panelVisible: true,
+        idleDurationMs: 0,
+        hasPendingOrActiveWork: true
+      }),
+      workerModule.MAX_POLL_BACKOFF_MS
+    )
+  })
+
+  test('inbox.reportPanelActivity dynamically adjusts effectivePollIntervalMs and backs off on poll timeout', async () => {
+    let shouldFail = false
+    const runner: CliRunner = {
+      async exec(args) {
+        const cleanArgs = args[0] === '--environment' ? args.slice(2) : [...args]
+        if (shouldFail) {
+          throw new InboxRpcError('timeout', 'remote RPC timeout')
+        }
+        if (cleanArgs[0] === 'bot' && cleanArgs[1] === 'list') {
+          return { stdout: okJson({ bots: [] }), stderr: '' }
+        }
+        return { stdout: okJson({ environments: [], messages: [], worktrees: [] }), stderr: '' }
+      }
+    }
+
+    workerModule.setWorkerTestDeps({
+      cliRunner: runner,
+      platform: 'win32'
+    })
+    const host = mockHost({ settings: { pollIntervalSeconds: 15, notificationsEnabled: false } })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      await worker.request('inbox.refresh')
+      const hiddenRes = await worker.request('inbox.reportPanelActivity', { visible: false })
+      assert.equal(hiddenRes.ok, true)
+      assert.equal(hiddenRes.effectivePollIntervalMs, 60_000)
+
+      const visibleRes = await worker.request('inbox.reportPanelActivity', { visible: true })
+      assert.equal(visibleRes.ok, true)
+      assert.equal(visibleRes.effectivePollIntervalMs, 15_000)
+
+      // Trigger RPC timeout failure -> exponential backoff kicks in
+      shouldFail = true
+      await worker.request('inbox.refresh')
+      const afterFailRes = await worker.request('inbox.reportPanelActivity', { visible: true })
+      assert.equal(afterFailRes.effectivePollIntervalMs, 30_000)
+    } finally {
+      await worker.deactivate()
+    }
+  })
+})
+
+describe('200 KB UTF-8 storage budget guard, sharding, legacy compatibility & write backoff', () => {
+  test('tokenSummaryCache sharding keeps every key <= 200 KB, preserves LRU order, and round-trips cleanly', async () => {
+    const bigCache: Record<string, TokenSummaryCacheEntry> = {}
+    for (let i = 0; i < 320; i++) {
+      const entry = makeFakeTokenEntry(i, 1_700_000_000_000 + i * 1000, 950)
+      bigCache[entry.cacheKey] = entry
+    }
+    const rawBytes = utf8JsonByteLength(bigCache)
+    assert.ok(rawBytes > 262_144, `test fixture must exceed 256 KB host limit, got ${rawBytes}`)
+
+    const plan = buildTokenCacheWritePlan(STORAGE_KEY_TOKEN_CACHE, bigCache, {
+      maxKeyBytes: STORAGE_KEY_BUDGET_BYTES,
+      nowMs: 1_700_001_000_000
+    })
+    assert.equal(plan.stats.sharded, true)
+    assert.ok(plan.stats.shardCount >= 2, `expected >= 2 shards, got ${plan.stats.shardCount}`)
+    assert.ok(
+      plan.stats.maxKeyBytes <= STORAGE_KEY_BUDGET_BYTES,
+      `every key must be <= ${STORAGE_KEY_BUDGET_BYTES}, got ${plan.stats.maxKeyBytes}`
+    )
+    for (const w of plan.writes) {
+      const keyBytes = utf8JsonByteLength(w.value)
+      assert.ok(
+        keyBytes <= STORAGE_KEY_BUDGET_BYTES,
+        `write key ${w.key} exceeded 200 KB budget: ${keyBytes}`
+      )
+    }
+
+    // Store in mock map and round-trip via readShardedTokenCache
+    const store = new Map<string, JsonValue>()
+    for (const w of plan.writes) {
+      store.set(w.key, w.value)
+    }
+    assert.equal(isShardedTokenCacheManifest(store.get(STORAGE_KEY_TOKEN_CACHE)), true)
+
+    const loaded = await readShardedTokenCache(STORAGE_KEY_TOKEN_CACHE, async (k) => store.get(k) ?? null)
+    assert.equal(Object.keys(loaded.cache).length, plan.stats.keptEntries)
+    assert.equal(loaded.shardKeys.length, plan.stats.shardCount)
+    // Most recent entry (idx 319) must be preserved
+    const newestKey = makeFakeTokenEntry(319, 0, 950).cacheKey
+    assert.ok(loaded.cache[newestKey], 'newest LRU entry must be preserved')
+  })
+
+  test('readShardedTokenCache remains 100% compatible with legacy flat single-key token cache', async () => {
+    const legacyCache: Record<string, TokenSummaryCacheEntry> = {}
+    for (let i = 0; i < 5; i++) {
+      const entry = makeFakeTokenEntry(i, 1_700_000_000_000 + i * 1000, 120)
+      legacyCache[entry.cacheKey] = entry
+    }
+    const store = new Map<string, JsonValue>([
+      [STORAGE_KEY_TOKEN_CACHE, legacyCache as unknown as JsonValue]
+    ])
+    const loaded = await readShardedTokenCache(STORAGE_KEY_TOKEN_CACHE, async (k) => store.get(k) ?? null)
+    assert.equal(loaded.shardKeys.length, 0)
+    assert.equal(Object.keys(loaded.cache).length, 5)
+  })
+
+  test('enforceSnapshotStorageBudget trims >400 KB snapshot strictly <= 200 KB while preserving Needs You items', () => {
+    const hugeSnapshot: InboxSnapshot = {
+      items: Array.from({ length: 10 }, (_, i) => makeHeavyNeedsYouItem(i)),
+      activePipelines: Array.from({ length: 30 }, (_, i) => makeHeavyPipeline(i, 'active')),
+      waitingPipelines: Array.from({ length: 20 }, (_, i) => makeHeavyPipeline(100 + i, 'waiting')),
+      completedPipelines: Array.from({ length: 20 }, (_, i) => makeHeavyPipeline(200 + i, 'completed')),
+      unreadCompletedCount: 0,
+      lastSyncedAt: 1_700_000_000_000,
+      pollError: null,
+      pollErrorKind: null,
+      partialWarnings: [],
+      pollIntervalSeconds: 15,
+      notificationsEnabled: true,
+      colorTheme: 'orca',
+      targetEnvironment: 'local',
+      availableEnvironments: [{ id: 'local', name: 'Local' }],
+      isRemoteEnvironment: false
+    }
+
+    const beforeBytes = utf8JsonByteLength(hugeSnapshot)
+    assert.ok(beforeBytes > 300_000, `fixture must exceed 300 KB, got ${beforeBytes}`)
+
+    const trimmed = enforceSnapshotStorageBudget(hugeSnapshot, STORAGE_KEY_BUDGET_BYTES)
+    const afterBytes = utf8JsonByteLength(trimmed)
+    assert.ok(
+      afterBytes <= STORAGE_KEY_BUDGET_BYTES,
+      `trimmed snapshot must be <= ${STORAGE_KEY_BUDGET_BYTES}, got ${afterBytes}`
+    )
+    // High-priority Needs You items must be preserved
+    assert.equal(trimmed.items.length, 10)
+    assert.equal(trimmed.items[0]?.uid, 'uid-ny-0')
+  })
+
+  test('enforceRecordStorageBudget trims oversized timestamped record keeping newest entries', () => {
+    const bigMap: Record<string, number> = {}
+    for (let i = 0; i < 6000; i++) {
+      bigMap[`notified-key-${'x'.repeat(30)}-${i}`] = 1_700_000_000_000 + i
+    }
+    assert.ok(utf8JsonByteLength(bigMap) > STORAGE_KEY_BUDGET_BYTES)
+
+    const trimmed = enforceRecordStorageBudget(bigMap, (ts) => ts, STORAGE_KEY_BUDGET_BYTES)
+    assert.ok(utf8JsonByteLength(trimmed) <= STORAGE_KEY_BUDGET_BYTES)
+    assert.equal(trimmed[`notified-key-${'x'.repeat(30)}-5999`], 1_700_000_005_999)
+    assert.equal(trimmed[`notified-key-${'x'.repeat(30)}-0`], undefined)
+  })
+
+  test('storage write backoff controller prevents high-frequency retry storms after storage.set failure', async () => {
+    let virtualNow = 1_700_000_000_000
+    const ctrl = createStorageWriteBackoffController(() => virtualNow, {
+      baseBackoffMs: 30_000,
+      maxBackoffMs: 120_000
+    })
+
+    assert.equal(ctrl.canWrite('k1'), true)
+    const f1 = ctrl.recordFailure('k1')
+    assert.equal(f1.backoffMs, 30_000)
+    assert.equal(ctrl.canWrite('k1'), false)
+
+    virtualNow += 29_999
+    assert.equal(ctrl.canWrite('k1'), false)
+    virtualNow += 1
+    assert.equal(ctrl.canWrite('k1'), true)
+
+    const f2 = ctrl.recordFailure('k1')
+    assert.equal(f2.backoffMs, 60_000)
+    ctrl.recordSuccess('k1')
+    assert.equal(ctrl.canWrite('k1'), true)
+    assert.equal(ctrl.getState('k1'), null)
+
+    // Also verify end-to-end inside worker: failing storage.set backs off instead of retrying every poll
+    let storageSetCalls = 0
+    const runner: CliRunner = {
+      async exec(args) {
+        const cleanArgs = args[0] === '--environment' ? args.slice(2) : [...args]
+        if (cleanArgs[0] === 'bot' && cleanArgs[1] === 'list') {
+          return { stdout: okJson({ bots: [] }), stderr: '' }
+        }
+        return { stdout: okJson({ environments: [], messages: [], worktrees: [] }), stderr: '' }
+      }
+    }
+    workerModule.setWorkerTestDeps({
+      cliRunner: runner,
+      now: () => virtualNow,
+      platform: 'win32'
+    })
+    const host = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: false } })
+    const origWorkerDefault = workerModule.default
+    const worker = await mountWorker(
+      {
+        default(orca) {
+          const origSet = orca.storage.set.bind(orca.storage)
+          return origWorkerDefault({
+            ...orca,
+            storage: {
+              ...orca.storage,
+              async set(key: string, value: JsonValue) {
+                if (key === STORAGE_KEY_CACHED) {
+                  storageSetCalls += 1
+                  throw new Error('value exceeds 262144 bytes')
+                }
+                return origSet(key, value)
+              }
+            }
+          })
+        },
+        deactivate: workerModule.deactivate
+      },
+      { host }
+    )
+    try {
+      await worker.request('inbox.refresh')
+      const callsAfterFirst = storageSetCalls
+      assert.equal(callsAfterFirst, 1)
+
+      // Second refresh 10s later (within 30s backoff window) must NOT hammer storage.set again!
+      virtualNow += 10_000
+      await worker.request('inbox.refresh')
+      assert.equal(storageSetCalls, 1, 'storage.set must be suppressed during failure backoff window')
+
+      // After 30s backoff expires, next refresh retries once
+      virtualNow += 25_000
+      await worker.request('inbox.refresh')
+      assert.equal(storageSetCalls, 2, 'storage.set should retry after backoff window expires')
+    } finally {
+      await worker.deactivate()
+    }
+  })
+})

@@ -6,6 +6,10 @@ export const DEFAULT_MIN_COLD_SKIP_TICKS = 2
 export const DEFAULT_MAX_COLD_SKIP_TICKS = 4
 export const DEFAULT_MAX_COLD_TTL_MS = 60_000
 export const DEFAULT_IDLE_POLLS_TO_ENTER_COLD = 2
+export const DEFAULT_PAUSED_BOT_SKIP_TICKS = 40
+export const DEFAULT_PAUSED_BOT_TTL_MS = 10 * 60_000
+export const DEFAULT_CHATS_CACHE_TTL_MS = 60_000
+export const DEFAULT_CLOSED_ITEMS_CACHE_TTL_MS = 120_000
 
 export type PollReason =
   | 'initial'
@@ -42,6 +46,7 @@ export type BotActivityTier = 'hot' | 'cold'
 export type BotTierEntry = {
   botId: string
   tier: BotActivityTier
+  paused: boolean
   consecutiveIdlePolls: number
   remainingSkipTicks: number
   lastPolledAtMs: number
@@ -50,6 +55,8 @@ export type BotTierEntry = {
   lastItemsDigest: string
   cachedItems: CachedBotItemsPayload
   cachedChats: readonly RawBotChat[] | null
+  cachedChatsAtMs: number
+  cachedClosedAtMs: number
 }
 
 export type BotPollPlan = {
@@ -86,6 +93,9 @@ export type PollSchedulerMetrics = {
   peakConcurrentRuns: number
   liveBotPolls: number
   coldBotSkips: number
+  pausedBotSkips: number
+  chatsCacheHits: number
+  closedItemsCacheHits: number
   forceFullBypassCount: number
   digestChecks: number
   digestShortCircuits: number
@@ -98,6 +108,10 @@ export type PollSchedulerOptions<TSnapshot = InboxSnapshot> = {
   maxColdSkipTicks?: number
   maxColdTtlMs?: number
   idlePollsToEnterCold?: number
+  pausedBotSkipTicks?: number
+  pausedBotTtlMs?: number
+  chatsCacheTtlMs?: number
+  closedItemsCacheTtlMs?: number
   hashFn?: (input: string) => string
   digestSnapshot?: (snapshot: TSnapshot) => string
 }
@@ -226,6 +240,24 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     Number.isFinite(options.idlePollsToEnterCold)
       ? Math.max(1, Math.floor(options.idlePollsToEnterCold))
       : DEFAULT_IDLE_POLLS_TO_ENTER_COLD
+  const pausedBotSkipTicks =
+    typeof options.pausedBotSkipTicks === 'number' &&
+    Number.isFinite(options.pausedBotSkipTicks)
+      ? Math.max(1, Math.floor(options.pausedBotSkipTicks))
+      : DEFAULT_PAUSED_BOT_SKIP_TICKS
+  const pausedBotTtlMs =
+    typeof options.pausedBotTtlMs === 'number' && Number.isFinite(options.pausedBotTtlMs)
+      ? Math.max(0, Math.floor(options.pausedBotTtlMs))
+      : DEFAULT_PAUSED_BOT_TTL_MS
+  const chatsCacheTtlMs =
+    typeof options.chatsCacheTtlMs === 'number' && Number.isFinite(options.chatsCacheTtlMs)
+      ? Math.max(0, Math.floor(options.chatsCacheTtlMs))
+      : DEFAULT_CHATS_CACHE_TTL_MS
+  const closedItemsCacheTtlMs =
+    typeof options.closedItemsCacheTtlMs === 'number' &&
+    Number.isFinite(options.closedItemsCacheTtlMs)
+      ? Math.max(0, Math.floor(options.closedItemsCacheTtlMs))
+      : DEFAULT_CLOSED_ITEMS_CACHE_TTL_MS
   const hashFn = options.hashFn ?? hashSnapshotFnv1a64
   const digestSnapshot: (snapshot: TSnapshot) => string =
     options.digestSnapshot ??
@@ -242,6 +274,9 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     peakConcurrentRuns: 0,
     liveBotPolls: 0,
     coldBotSkips: 0,
+    pausedBotSkips: 0,
+    chatsCacheHits: 0,
+    closedItemsCacheHits: 0,
     forceFullBypassCount: 0,
     digestChecks: 0,
     digestShortCircuits: 0,
@@ -719,16 +754,33 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
         params.externalWakeBotIds?.has(botKey) === true ||
         (!bot.server && params.externalWakeBotIds?.has(bot.id) === true)
 
-      const wouldBeColdEligible =
+      const isPausedNow = bot.paused === true
+      const unpausedSinceLastPoll = entry !== undefined && entry.paused && !isPausedNow
+      const isPausedIdleCached =
+        isPausedNow &&
         entry !== undefined &&
-        entry.tier === 'cold' &&
+        entry.cachedItems.needsYou.length === 0 &&
+        entry.cachedItems.active.length === 0 &&
         entry.remainingSkipTicks > 0 &&
-        maxColdTtlMs > 0 &&
+        pausedBotTtlMs > 0 &&
         params.nowMs >= entry.lastPolledAtMs &&
         params.nowMs < entry.cachedUntilMs &&
         !isForcedHot &&
         !hasActiveWorker &&
         !hasExternalWake
+
+      const wouldBeColdEligible =
+        !unpausedSinceLastPoll &&
+        (isPausedIdleCached ||
+          (entry !== undefined &&
+            entry.tier === 'cold' &&
+            entry.remainingSkipTicks > 0 &&
+            maxColdTtlMs > 0 &&
+            params.nowMs >= entry.lastPolledAtMs &&
+            params.nowMs < entry.cachedUntilMs &&
+            !isForcedHot &&
+            !hasActiveWorker &&
+            !hasExternalWake))
 
       if (params.forceFull) {
         if (wouldBeColdEligible) {
@@ -742,6 +794,9 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       if (wouldBeColdEligible && entry) {
         entry.remainingSkipTicks = Math.max(0, entry.remainingSkipTicks - 1)
         metrics.coldBotSkips += 1
+        if (isPausedIdleCached) {
+          metrics.pausedBotSkips += 1
+        }
         coldSkippedBotIds.add(botKey)
         cachedBots.push({
           bot,
@@ -786,12 +841,15 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     nowMs: number
     items: CachedBotItemsPayload
     hasActiveWorker?: boolean
+    paused?: boolean
+    refreshedClosed?: boolean
   }): BotTierEntry => {
     const envKey = normalizeEnvKey(params.targetEnvironment)
     const botMap = getEnvBotMap(envKey)
     const prev = botMap.get(params.botId)
     const nextDigest = computeBotItemsDigest(params.items, hashFn)
     const changed = prev !== undefined && prev.lastItemsDigest !== nextDigest
+    const isPaused = params.paused === true
     const hasOpenOrWorkingActivity =
       params.items.needsYou.length > 0 ||
       params.items.active.length > 0 ||
@@ -800,11 +858,18 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     let tier: BotActivityTier = 'hot'
     let consecutiveIdlePolls = 0
     let remainingSkipTicks = 0
+    let cachedUntilMs = params.nowMs + maxColdTtlMs
 
     if (hasOpenOrWorkingActivity) {
       tier = 'hot'
       consecutiveIdlePolls = 0
       remainingSkipTicks = 0
+    } else if (isPaused && pausedBotTtlMs > 0) {
+      // Paused bot with no pending needs_you/in_progress items: skip immediately with extended TTL.
+      tier = 'cold'
+      consecutiveIdlePolls = Math.max(idlePollsToEnterCold, (prev?.consecutiveIdlePolls ?? 0) + 1)
+      remainingSkipTicks = pausedBotSkipTicks
+      cachedUntilMs = params.nowMs + pausedBotTtlMs
     } else if (changed) {
       // State changed to empty/completed-only on this poll: stay Hot for 1 confirmation cycle (0 skip)
       tier = 'hot'
@@ -821,13 +886,20 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       }
     }
 
+    const preserveChats = prev !== undefined && prev.cachedChats !== null
+    const cachedClosedAtMs =
+      params.refreshedClosed !== false
+        ? params.nowMs
+        : (prev?.cachedClosedAtMs ?? params.nowMs)
+
     const entry: BotTierEntry = {
       botId: params.botId,
       tier,
+      paused: isPaused,
       consecutiveIdlePolls,
       remainingSkipTicks,
       lastPolledAtMs: params.nowMs,
-      cachedUntilMs: params.nowMs + maxColdTtlMs,
+      cachedUntilMs,
       changedOnLastPoll: changed,
       lastItemsDigest: nextDigest,
       cachedItems: {
@@ -835,8 +907,10 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
         active: [...params.items.active],
         closed: [...params.items.closed]
       },
-      // Preserve cachedChats only when items digest is unchanged; invalidate on any change
-      cachedChats: !changed && prev ? prev.cachedChats : null
+      // Preserve cachedChats with its original timestamp; TTL + unknown-chatId checks govern reuse
+      cachedChats: preserveChats ? prev.cachedChats : null,
+      cachedChatsAtMs: preserveChats ? prev.cachedChatsAtMs : 0,
+      cachedClosedAtMs
     }
     botMap.set(params.botId, entry)
     return entry
@@ -855,7 +929,8 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
   const recordBotChats = (
     targetEnvironment: string,
     botId: string,
-    chats: readonly RawBotChat[] | null
+    chats: readonly RawBotChat[] | null,
+    nowMs?: number
   ): void => {
     const envKey = normalizeEnvKey(targetEnvironment)
     const entry = botTiersByEnv.get(envKey)?.get(botId)
@@ -863,6 +938,12 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       return
     }
     entry.cachedChats = chats ? [...chats] : null
+    entry.cachedChatsAtMs =
+      chats !== null
+        ? typeof nowMs === 'number' && Number.isFinite(nowMs)
+          ? nowMs
+          : entry.lastPolledAtMs
+        : 0
   }
 
   const getCachedBotChats = (
@@ -871,6 +952,65 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
   ): readonly RawBotChat[] | null => {
     const envKey = normalizeEnvKey(targetEnvironment)
     return botTiersByEnv.get(envKey)?.get(botId)?.cachedChats ?? null
+  }
+
+  const getFreshCachedBotChats = (
+    targetEnvironment: string,
+    botId: string,
+    nowMs: number,
+    ttlMsOverride?: number
+  ): readonly RawBotChat[] | null => {
+    const ttl =
+      typeof ttlMsOverride === 'number' && Number.isFinite(ttlMsOverride)
+        ? Math.max(0, ttlMsOverride)
+        : chatsCacheTtlMs
+    if (ttl <= 0) {
+      return null
+    }
+    const envKey = normalizeEnvKey(targetEnvironment)
+    const entry = botTiersByEnv.get(envKey)?.get(botId)
+    if (!entry || entry.cachedChats === null || entry.cachedChatsAtMs <= 0) {
+      return null
+    }
+    if (nowMs >= entry.cachedChatsAtMs && nowMs - entry.cachedChatsAtMs < ttl) {
+      metrics.chatsCacheHits += 1
+      return entry.cachedChats
+    }
+    return null
+  }
+
+  const getFreshCachedClosedItems = (
+    targetEnvironment: string,
+    botId: string,
+    nowMs: number,
+    ttlMsOverride?: number
+  ): { closed: RawBotItem[]; prevOpenUids: Set<string> } | null => {
+    const ttl =
+      typeof ttlMsOverride === 'number' && Number.isFinite(ttlMsOverride)
+        ? Math.max(0, ttlMsOverride)
+        : closedItemsCacheTtlMs
+    if (ttl <= 0) {
+      return null
+    }
+    const envKey = normalizeEnvKey(targetEnvironment)
+    const entry = botTiersByEnv.get(envKey)?.get(botId)
+    if (!entry || entry.cachedClosedAtMs <= 0) {
+      return null
+    }
+    if (nowMs >= entry.cachedClosedAtMs && nowMs - entry.cachedClosedAtMs < ttl) {
+      metrics.closedItemsCacheHits += 1
+      const prevOpenUids = new Set<string>()
+      for (const item of [...entry.cachedItems.needsYou, ...entry.cachedItems.active]) {
+        if (typeof item.uid === 'string' && item.uid.trim()) {
+          prevOpenUids.add(item.uid.trim())
+        }
+      }
+      return {
+        closed: [...entry.cachedItems.closed],
+        prevOpenUids
+      }
+    }
+    return null
   }
 
   const getBotTierState = (
@@ -953,6 +1093,8 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     recordBotPollFailure,
     recordBotChats,
     getCachedBotChats,
+    getFreshCachedBotChats,
+    getFreshCachedClosedItems,
     markBotHot,
     notifyStateMutation,
     getBotTierState,

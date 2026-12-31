@@ -682,6 +682,16 @@ export type LaunchOptimizationChatResult = {
   worktreeSelector: string | null
 }
 
+export type PanelActivityInput = {
+  visible: boolean
+  lastInteractionAt?: number
+}
+
+export type PanelActivityResult = {
+  ok: true
+  effectivePollIntervalMs: number
+}
+
 export type InboxErrorCode =
   | 'conflict'
   | 'invalid_params'
@@ -763,6 +773,10 @@ declare module 'orca' {
     'inbox.applyAgentsMdWrite': {
       input: ApplyAgentsMdWriteInput
       output: ApplyAgentsMdWriteResult
+    }
+    'inbox.reportPanelActivity': {
+      input: PanelActivityInput
+      output: PanelActivityResult
     }
   }
   interface PluginPanelEvents {
