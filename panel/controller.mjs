@@ -1661,6 +1661,19 @@ export function createPanelController(options) {
       }
     }
 
+    for (const scopeKey of Object.keys(expandedWorkersByNodeKey)) {
+      let stillPresent = false
+      for (const pKey of nextBadgesByKey.keys()) {
+        if (scopeKey.startsWith(`${pKey}:`)) {
+          stillPresent = true
+          break
+        }
+      }
+      if (!stillPresent) {
+        delete expandedWorkersByNodeKey[scopeKey]
+      }
+    }
+
     snapshot = next
     loadError = null
     ensureAvatarsForSnapshot(next)
@@ -1925,7 +1938,7 @@ export function createPanelController(options) {
     if (hasCollapsible) {
       const sortedSettledByRecency = settledIndices
         .slice()
-        .sort((a, b) => getWorkerPodRecencyMs(pods[b]) - getWorkerPodRecencyMs(pods[a]) || a - b)
+        .sort((a, b) => getWorkerPodRecencyMs(pods[b]) - getWorkerPodRecencyMs(pods[a]) || b - a)
       const latestSettledSet = new Set(sortedSettledByRecency.slice(0, MAX_VISIBLE_SETTLED_WORKERS))
       for (const idx of settledIndices) {
         if (!latestSettledSet.has(idx)) {
@@ -1943,8 +1956,39 @@ export function createPanelController(options) {
         ? pods.filter((_, idx) => !hiddenIndexSet.has(idx))
         : pods
 
-    const items = visiblePods.map((pod, idx) => {
-      const isLastRow = !hasCollapsible && idx === visiblePods.length - 1
+    /** @type {string[]} */
+    const items = []
+
+    if (hasCollapsible) {
+      const toggleCaret = isExpanded ? '▾' : '▸'
+      const toggleLabel = isExpanded
+        ? `收起较早的 ${hiddenCount} 条历史子 Worker`
+        : `展开较早的 ${hiddenCount} 条历史子 Worker`
+      const failedHintHtml =
+        !isExpanded && hiddenFailedCount > 0
+          ? `<span class="worker-pods-toggle-failed">· ${hiddenFailedCount} 失败</span>`
+          : ''
+      items.push(`
+        <div class="worker-pod-row worker-pod-toggle-row">
+          <span class="worker-tree-branch" aria-hidden="true">├─</span>
+          <button
+            type="button"
+            class="worker-pods-toggle-btn${isExpanded ? ' is-expanded' : ''}"
+            data-action="toggle-worker-pods"
+            data-worker-scope-key="${escapeHtml(workerScopeKey)}"
+            aria-expanded="${isExpanded ? 'true' : 'false'}"
+          >
+            <span class="worker-pods-toggle-caret" aria-hidden="true">${toggleCaret}</span>
+            <span class="worker-pods-toggle-label">${escapeHtml(toggleLabel)}</span>
+            ${failedHintHtml}
+          </button>
+        </div>
+      `)
+    }
+
+    for (let idx = 0; idx < visiblePods.length; idx++) {
+      const pod = visiblePods[idx]
+      const isLastRow = idx === visiblePods.length - 1
       const treeBranch = isLastRow ? '└─' : '├─'
       const isRunning = pod.status === 'running'
       const isPaused = pod.status === 'blocked' || pod.status === 'waiting'
@@ -2131,7 +2175,7 @@ export function createPanelController(options) {
         ? `<div class="pod-focus-feedback is-${focusFeedback.tone}" role="status">${escapeHtml(focusFeedback.message)}</div>`
         : ''
 
-      return `
+      items.push(`
         <div class="worker-pod-row">
           <span class="worker-tree-branch" aria-hidden="true">${treeBranch}</span>
           <div class="worker-pod ${podStateClass}">
@@ -2150,33 +2194,6 @@ export function createPanelController(options) {
             <div class="worker-pod-summary">${escapeHtml(pod.taskSummary)}</div>
             ${podFeedbackHtml}
           </div>
-        </div>
-      `
-    })
-
-    if (hasCollapsible) {
-      const toggleCaret = isExpanded ? '▾' : '▸'
-      const toggleLabel = isExpanded
-        ? `收起较早的 ${hiddenCount} 条历史子 Worker`
-        : `展开其余 ${hiddenCount} 条历史子 Worker`
-      const failedHintHtml =
-        !isExpanded && hiddenFailedCount > 0
-          ? `<span class="worker-pods-toggle-failed">· ${hiddenFailedCount} 失败</span>`
-          : ''
-      items.push(`
-        <div class="worker-pod-row worker-pod-toggle-row">
-          <span class="worker-tree-branch" aria-hidden="true">└─</span>
-          <button
-            type="button"
-            class="worker-pods-toggle-btn${isExpanded ? ' is-expanded' : ''}"
-            data-action="toggle-worker-pods"
-            data-worker-scope-key="${escapeHtml(workerScopeKey)}"
-            aria-expanded="${isExpanded ? 'true' : 'false'}"
-          >
-            <span class="worker-pods-toggle-caret" aria-hidden="true">${toggleCaret}</span>
-            <span class="worker-pods-toggle-label">${escapeHtml(toggleLabel)}</span>
-            ${failedHintHtml}
-          </button>
         </div>
       `)
     }
@@ -2484,7 +2501,7 @@ export function createPanelController(options) {
         : isApprovalNode
           ? (params.fallbackPods ?? [])
           : []
-    const workerScopeKey = `${params.cardKey || params.pipelineKey || 'card'}:${node.nodeId || `hop-${hopIndex}`}`
+    const workerScopeKey = `${params.pipelineKey || params.cardKey || 'card'}:${node.nodeId || `hop-${hopIndex}`}`
     const nodeHasRealCoord = Boolean(
       node.roleKind === 'bot' &&
         node.botId &&
