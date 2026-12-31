@@ -161,7 +161,16 @@ export function extractLegacyTokenCacheEntries(
   return out
 }
 
+export type StorageReadResult =
+  | { status: 'ok'; value: JsonValue }
+  | { status: 'not_found' }
+  | { status: 'read_error' }
+
+export type ReadShardedTokenCacheStatus = 'ok' | 'not_found' | 'incomplete' | 'read_error'
+
 export type ReadShardedTokenCacheResult = {
+  status: ReadShardedTokenCacheStatus
+  allowWriteAndCleanup: boolean
   cache: Record<string, TokenSummaryCacheEntry>
   shardKeys: string[]
   activeSlot: TokenCacheSlot | null
@@ -170,17 +179,42 @@ export type ReadShardedTokenCacheResult = {
 }
 
 /**
- * Reads a token summary cache stored either in the legacy single-key flat format,
- * legacy v1 sharded format, or v2 dual-slot (A/B) sharded format.
- * Only shard keys passing `isAllowedTokenCacheShardKey(baseKey, key)` are read.
+ * Detailed reader distinguishing `not_found` vs `read_error` vs `incomplete` shards.
+ * When `allowWriteAndCleanup` is `false` (root read error, missing shard, or shard read error),
+ * callers MUST NOT overwrite or delete any shard/manifest keys, protecting the on-disk active slot.
  */
-export async function readShardedTokenCache(
+export async function readShardedTokenCacheDetailed(
   baseKey: string,
-  storageGet: (key: string) => Promise<JsonValue | null>
+  storageGetDetailed: (key: string) => Promise<StorageReadResult>
 ): Promise<ReadShardedTokenCacheResult> {
-  const root = await storageGet(baseKey)
+  const rootRes = await storageGetDetailed(baseKey)
+  if (rootRes.status === 'read_error') {
+    return {
+      status: 'read_error',
+      allowWriteAndCleanup: false,
+      cache: {},
+      shardKeys: [],
+      activeSlot: null,
+      generation: 0,
+      isLegacyV1Sharded: false
+    }
+  }
+  if (rootRes.status === 'not_found') {
+    return {
+      status: 'not_found',
+      allowWriteAndCleanup: true,
+      cache: {},
+      shardKeys: [],
+      activeSlot: null,
+      generation: 0,
+      isLegacyV1Sharded: false
+    }
+  }
+  const root = rootRes.value
   if (!root || typeof root !== 'object' || Array.isArray(root)) {
     return {
+      status: 'not_found',
+      allowWriteAndCleanup: true,
       cache: {},
       shardKeys: [],
       activeSlot: null,
@@ -190,6 +224,8 @@ export async function readShardedTokenCache(
   }
   if (!isShardedTokenCacheManifest(root)) {
     return {
+      status: 'ok',
+      allowWriteAndCleanup: true,
       cache: extractLegacyTokenCacheEntries(root),
       shardKeys: [],
       activeSlot: null,
@@ -210,10 +246,29 @@ export async function readShardedTokenCache(
     .filter((k) => isAllowedTokenCacheShardKey(baseKey, k))
     .slice(0, MAX_TOKEN_CACHE_SHARDS)
 
+  if (validShardKeys.length === 0) {
+    return {
+      status: 'incomplete',
+      allowWriteAndCleanup: false,
+      cache: {},
+      shardKeys: [],
+      activeSlot,
+      generation,
+      isLegacyV1Sharded
+    }
+  }
+
   const merged: Record<string, TokenSummaryCacheEntry> = {}
+  let hadShardErrorOrMissing = false
   for (const shardKey of validShardKeys) {
-    const shardRaw = await storageGet(shardKey)
+    const shardRes = await storageGetDetailed(shardKey)
+    if (shardRes.status !== 'ok') {
+      hadShardErrorOrMissing = true
+      continue
+    }
+    const shardRaw = shardRes.value
     if (!shardRaw || typeof shardRaw !== 'object' || Array.isArray(shardRaw)) {
+      hadShardErrorOrMissing = true
       continue
     }
     for (const [entryKey, entryVal] of Object.entries(shardRaw as Record<string, unknown>)) {
@@ -222,13 +277,33 @@ export async function readShardedTokenCache(
       }
     }
   }
+
   return {
+    status: hadShardErrorOrMissing ? 'incomplete' : 'ok',
+    allowWriteAndCleanup: !hadShardErrorOrMissing,
     cache: merged,
     shardKeys: validShardKeys,
     activeSlot,
     generation,
     isLegacyV1Sharded
   }
+}
+
+/**
+ * Convenience reader wrapping `readShardedTokenCacheDetailed` for simple `storageGet` callers.
+ */
+export async function readShardedTokenCache(
+  baseKey: string,
+  storageGet: (key: string) => Promise<JsonValue | null>
+): Promise<ReadShardedTokenCacheResult> {
+  return readShardedTokenCacheDetailed(baseKey, async (key) => {
+    try {
+      const val = await storageGet(key)
+      return val === null || val === undefined ? { status: 'not_found' } : { status: 'ok', value: val }
+    } catch {
+      return { status: 'read_error' }
+    }
+  })
 }
 
 /**
@@ -706,6 +781,8 @@ export type StorageWriteBackoffController = {
   recordSuccess(key: string): void
   recordFailure(key: string): { failures: number; backoffMs: number; nextRetryAtMs: number }
   getState(key: string): StorageWriteBackoffState | null
+  clearKey(key: string): void
+  clearPrefix(prefix: string): void
   clear(): void
 }
 
@@ -758,6 +835,18 @@ export function createStorageWriteBackoffController(
     getState(key: string): StorageWriteBackoffState | null {
       const st = states.get(key)
       return st ? { ...st } : null
+    },
+
+    clearKey(key: string): void {
+      states.delete(key)
+    },
+
+    clearPrefix(prefix: string): void {
+      for (const k of Array.from(states.keys())) {
+        if (k.startsWith(prefix)) {
+          states.delete(k)
+        }
+      }
     },
 
     clear(): void {

@@ -165,8 +165,9 @@ import {
   enforceRecordStorageBudget,
   enforceSnapshotStorageBudget,
   isAllowedTokenCacheShardKey,
-  readShardedTokenCache,
-  utf8JsonByteLength
+  readShardedTokenCacheDetailed,
+  utf8JsonByteLength,
+  type StorageReadResult
 } from './storage-budget.ts'
 
 export const POLL_CONCURRENCY = 10
@@ -906,6 +907,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       ? Math.floor(deps.panelLeaseTtlMs)
       : PANEL_LEASE_TTL_MS
   let fallbackPanelVisible = deps.initialPanelVisible ?? true
+  let hasRegisteredPanelLease = false
   let lastPanelInteractionAt = now()
   const panelLeases = new Map<
     string,
@@ -922,14 +924,50 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   const dirtyNotifiedByEnv = new Map<string, NotifiedKeysMap>()
   const dirtyWatermarksByEnv = new Map<string, CompletedReadWatermarks>()
 
+  const isTransportOrHostError = (err: unknown): boolean => {
+    if (err instanceof InboxRpcError) {
+      return err.code === 'timeout' || err.code === 'unavailable'
+    }
+    const msg = err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase()
+    return (
+      msg.includes('timeout') ||
+      msg.includes('timed out') ||
+      msg.includes('aborted') ||
+      msg.includes('unreachable') ||
+      msg.includes('econnrefused') ||
+      msg.includes('econnreset') ||
+      msg.includes('enotfound') ||
+      msg.includes('offline')
+    )
+  }
+
+  const clearFaultDomainBackoffsForEnv = (
+    targetEnv: string,
+    includePairedRemoteHosts = false
+  ): void => {
+    faultDomainBackoff.clearKey(`inbox:${targetEnv}`)
+    faultDomainBackoff.clearKey(`worktree:${targetEnv}`)
+    faultDomainBackoff.clearPrefix(`chats:${targetEnv}:`)
+    faultDomainBackoff.clearPrefix(`bot:${targetEnv}:`)
+    if (isRemoteTargetEnvironment(targetEnv)) {
+      faultDomainBackoff.clearKey(`remote-host:${targetEnv}`)
+    } else if (includePairedRemoteHosts) {
+      faultDomainBackoff.clearPrefix('remote-host:')
+    }
+  }
+
   const getAggregatedPanelActivity = (nowMs: number): { visible: boolean; lastInteractionAt: number } => {
     for (const [id, lease] of Array.from(panelLeases.entries())) {
-      if (lease.visible && nowMs >= lease.expiresAt) {
+      if (nowMs >= lease.expiresAt) {
         panelLeases.delete(id)
       }
     }
     if (panelLeases.size === 0) {
-      return { visible: fallbackPanelVisible, lastInteractionAt: lastPanelInteractionAt }
+      // Distinguish "never registered any panel" (default true) from "all registered panels hidden or expired" (false).
+      return {
+        visible: hasRegisteredPanelLease ? false : fallbackPanelVisible,
+        lastInteractionAt: lastPanelInteractionAt
+      }
     }
     let anyVisible = false
     let latestInteraction = lastPanelInteractionAt
@@ -1272,16 +1310,25 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
   }
 
-  const safeStorageGet = async (key: string): Promise<JsonValue | null> => {
+  const safeStorageGetDetailed = async (key: string): Promise<StorageReadResult> => {
     try {
-      return await orca.storage.get(key)
+      const value = await orca.storage.get(key)
+      if (value === null || value === undefined) {
+        return { status: 'not_found' }
+      }
+      return { status: 'ok', value }
     } catch (err) {
       if (isHostError(err) && isPermissionErrorCode(err.code)) {
         throw err
       }
       orca.log(`needs-you-inbox: storage.get(${key}) failed (${shortErrorForLog(err)})`)
-      return null
+      return { status: 'read_error' }
     }
+  }
+
+  const safeStorageGet = async (key: string): Promise<JsonValue | null> => {
+    const res = await safeStorageGetDetailed(key)
+    return res.status === 'ok' ? res.value : null
   }
 
   const safeStorageSet = async (
@@ -1749,6 +1796,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       const retentionCutoff = now() - COMPLETED_RETENTION_MS
       let closedCursor: string | null = null
       let backfillOk = true
+      let hasMoreClosedCursor = false
       try {
         for (let page = 0; page < MAX_ITEM_LIST_PAGES; page++) {
           const timeoutMs = getRemainingTimeout()
@@ -1800,6 +1848,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           }
           const nextClosedCursor = closedEnv.result?.nextCursor
           if (typeof nextClosedCursor === 'string' && nextClosedCursor.trim() && !allAncient) {
+            if (page === MAX_ITEM_LIST_PAGES - 1) {
+              hasMoreClosedCursor = true
+              break
+            }
             closedCursor = nextClosedCursor
           } else {
             break
@@ -1808,7 +1860,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       } catch {
         backfillOk = false
       }
-      if (backfillOk) {
+      if (backfillOk && !hasMoreClosedCursor) {
         return {
           needsYou,
           active,
@@ -1817,11 +1869,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           needsClosedBackfill: false
         }
       }
-      // Backfill failed: keep prior filtered closed list, flag needsClosedBackfill so bot stays hot & retries next poll.
+      // Backfill failed or cursor remained unfinished after MAX_ITEM_LIST_PAGES:
+      // keep bot hot & flag needsClosedBackfill so next poll continues full refresh.
       return {
         needsYou,
         active,
-        closed: filteredCachedClosed,
+        closed: backfillOk ? closed : filteredCachedClosed,
         refreshedClosed: false,
         needsClosedBackfill: true
       }
@@ -2354,16 +2407,30 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         }
       }
 
+      const remoteHostTransportFailures = new Set<string>()
+      const remoteHostSuccesses = new Set<string>()
+
       await mapWithConcurrency(botPollPlan.botsToPoll, effectiveConcurrency, async (bot) => {
         if (disposed || lifecycleController.signal.aborted || checkBudgetExceeded()) {
           return
         }
         const botScopeKey = getBotScopeKey(bot.id, bot.server)
         const botLabel = bot.server?.name ? `${bot.name} (${bot.server.name})` : bot.name
-        const pairedRemoteDomain = !isRemotePoll && bot.server?.on ? `remote:${bot.server.on}` : null
-        if (pairedRemoteDomain && !isForceFullPoll && !faultDomainBackoff.canWrite(pairedRemoteDomain)) {
+        const pairedRemoteHostKey =
+          !isRemotePoll && bot.server?.on ? `remote-host:${bot.server.on}` : null
+        const botBusinessDomainKey = `bot:${pollTargetEnv}:${botScopeKey}`
+        if (
+          pairedRemoteHostKey &&
+          !isForceFullPoll &&
+          !faultDomainBackoff.canWrite(pairedRemoteHostKey)
+        ) {
           execCtx?.markUsedSlowCache()
-          botErrors.push(`${botLabel}: 远端环境退避中，已临时跳过`)
+          botErrors.push(`${botLabel}: 远端主机传输退避中，已临时跳过`)
+          return
+        }
+        if (!isForceFullPoll && !faultDomainBackoff.canWrite(botBusinessDomainKey)) {
+          execCtx?.markUsedSlowCache()
+          botErrors.push(`${botLabel}: 单 Bot 异常退避中，已临时跳过`)
           return
         }
         const cachedClosedHint = !isForceFullPoll
@@ -2382,8 +2449,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           if (disposed || lifecycleController.signal.aborted || pollEnvEpoch !== envEpoch) {
             return
           }
-          if (pairedRemoteDomain) {
-            faultDomainBackoff.recordSuccess(pairedRemoteDomain)
+          faultDomainBackoff.recordSuccess(botBusinessDomainKey)
+          if (pairedRemoteHostKey) {
+            remoteHostSuccesses.add(pairedRemoteHostKey)
           }
           if (!refreshedClosed && cachedClosedHint) {
             execCtx?.markUsedSlowCache()
@@ -2414,8 +2482,11 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             return
           }
           pollScheduler.recordBotPollFailure(pollTargetEnv, botScopeKey)
-          if (pairedRemoteDomain) {
-            faultDomainBackoff.recordFailure(pairedRemoteDomain)
+          if (pairedRemoteHostKey && isTransportOrHostError(err)) {
+            remoteHostTransportFailures.add(pairedRemoteHostKey)
+          } else {
+            // Isolate single-bot business failures so healthy bots on the same host are unaffected.
+            faultDomainBackoff.recordFailure(botBusinessDomainKey)
           }
           if (checkBudgetExceeded() || signal.aborted) {
             budgetExceeded = true
@@ -2425,11 +2496,22 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           orca.log(`needs-you-inbox: poll bot ${botLabel} failed (${code})`)
           const errLine = `${botLabel}: ${toUserErrorMessage(err)}`
           botErrors.push(errLine)
-          if (!pairedRemoteDomain) {
+          if (!pairedRemoteHostKey) {
             localBotErrors.push(errLine)
           }
         }
       })
+
+      // Aggregate host-level transport failures ONCE per poll (prevents concurrent amplification
+      // and prevents another bot's success in the same wave from clearing a host transport failure).
+      for (const hostKey of remoteHostTransportFailures) {
+        faultDomainBackoff.recordFailure(hostKey)
+      }
+      for (const hostKey of remoteHostSuccesses) {
+        if (!remoteHostTransportFailures.has(hostKey)) {
+          faultDomainBackoff.recordSuccess(hostKey)
+        }
+      }
 
       if (disposed || lifecycleController.signal.aborted) {
         return currentSnapshot
@@ -3009,8 +3091,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           )
           const wrote = await safeStorageSet(
             storageKeyFor(STORAGE_KEY_REPLIED, pollTargetEnv),
-            budgetedReplied as unknown as JsonValue,
-            { bypassBackoff: true }
+            budgetedReplied as unknown as JsonValue
           )
           if (wrote) {
             dirtyRepliedByEnv.delete(pollTargetEnv)
@@ -3054,8 +3135,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           )
           const wrote = await safeStorageSet(
             storageKeyFor(STORAGE_KEY_NOTIFIED, pollTargetEnv),
-            budgetedNotified as unknown as JsonValue,
-            { bypassBackoff: true }
+            budgetedNotified as unknown as JsonValue
           )
           if (wrote) {
             dirtyNotifiedByEnv.delete(pollTargetEnv)
@@ -3390,8 +3470,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           const budgetedWm: CompletedReadWatermarks = { ...wm, seenByPipeline: budgetedReadMap }
           const wrote = await safeStorageSet(
             storageKeyFor(STORAGE_KEY_COMPLETED_READ, pollTargetEnv),
-            budgetedWm as unknown as JsonValue,
-            { bypassBackoff: true }
+            budgetedWm as unknown as JsonValue
           )
           if (wrote) {
             dirtyWatermarksByEnv.delete(pollTargetEnv)
@@ -3548,62 +3627,73 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           }
 
           const tokenCacheStorageKey = storageKeyFor(STORAGE_KEY_TOKEN_CACHE, pollTargetEnv)
+          const tokenRead = await readShardedTokenCacheDetailed(
+            tokenCacheStorageKey,
+            safeStorageGetDetailed
+          )
           const {
             cache: storedTokenCache,
             shardKeys: prevTokenShardKeys,
             activeSlot: prevActiveSlot,
             generation: prevGeneration,
-            isLegacyV1Sharded
-          } = await readShardedTokenCache(tokenCacheStorageKey, safeStorageGet)
+            isLegacyV1Sharded,
+            allowWriteAndCleanup
+          } = tokenRead
           const { badgesByPipelineKey, nextPersistedCache, cacheChanged } =
             await tokenEngine.collectPipelineBadges(targets, storedTokenCache, signal)
 
-          const legacyOversized =
-            prevTokenShardKeys.length === 0 &&
-            utf8JsonByteLength(nextPersistedCache) > storageBudgetBytes
-          const needsCleanupSweep = pendingTokenShardCleanup.has(tokenCacheStorageKey)
-          if (cacheChanged || legacyOversized || isLegacyV1Sharded || needsCleanupSweep) {
-            const writePlan = buildTokenCacheWritePlan(tokenCacheStorageKey, nextPersistedCache, {
-              maxKeyBytes: storageBudgetBytes,
-              previousShardKeys: prevTokenShardKeys,
-              activeSlot: prevActiveSlot,
-              generation: prevGeneration,
-              sweepAllInactive: needsCleanupSweep,
-              nowMs: now()
-            })
-            // Dual-slot atomic commit: write all inactive-slot shards first; abort before manifest on any failure.
-            let allShardsOk = true
-            for (const shardItem of writePlan.shardWrites) {
-              const ok = await safeStorageSet(shardItem.key, shardItem.value)
-              if (!ok) {
-                allShardsOk = false
-                pendingTokenShardCleanup.add(tokenCacheStorageKey)
-                break
-              }
-            }
-            if (allShardsOk) {
-              const manifestOk = await safeStorageSet(
-                writePlan.manifestWrite.key,
-                writePlan.manifestWrite.value
-              )
-              if (manifestOk) {
-                let allDeletesOk = true
-                for (const obsoleteKey of writePlan.obsoleteShardKeys) {
-                  if (!isAllowedTokenCacheShardKey(tokenCacheStorageKey, obsoleteKey)) {
-                    continue
-                  }
-                  const deleted = await safeStorageDelete(obsoleteKey)
-                  if (!deleted) {
-                    allDeletesOk = false
-                  }
+          if (!allowWriteAndCleanup) {
+            orca.log(
+              `needs-you-inbox: token cache read ${tokenRead.status} (${tokenCacheStorageKey}); preserving on-disk slot without overwrite or cleanup`
+            )
+          } else {
+            const legacyOversized =
+              prevTokenShardKeys.length === 0 &&
+              utf8JsonByteLength(nextPersistedCache) > storageBudgetBytes
+            const needsCleanupSweep = pendingTokenShardCleanup.has(tokenCacheStorageKey)
+            if (cacheChanged || legacyOversized || isLegacyV1Sharded || needsCleanupSweep) {
+              const writePlan = buildTokenCacheWritePlan(tokenCacheStorageKey, nextPersistedCache, {
+                maxKeyBytes: storageBudgetBytes,
+                previousShardKeys: prevTokenShardKeys,
+                activeSlot: prevActiveSlot,
+                generation: prevGeneration,
+                sweepAllInactive: needsCleanupSweep,
+                nowMs: now()
+              })
+              // Dual-slot atomic commit: write all inactive-slot shards first; abort before manifest on any failure.
+              let allShardsOk = true
+              for (const shardItem of writePlan.shardWrites) {
+                const ok = await safeStorageSet(shardItem.key, shardItem.value)
+                if (!ok) {
+                  allShardsOk = false
+                  pendingTokenShardCleanup.add(tokenCacheStorageKey)
+                  break
                 }
-                if (allDeletesOk) {
-                  pendingTokenShardCleanup.delete(tokenCacheStorageKey)
+              }
+              if (allShardsOk) {
+                const manifestOk = await safeStorageSet(
+                  writePlan.manifestWrite.key,
+                  writePlan.manifestWrite.value
+                )
+                if (manifestOk) {
+                  let allDeletesOk = true
+                  for (const obsoleteKey of writePlan.obsoleteShardKeys) {
+                    if (!isAllowedTokenCacheShardKey(tokenCacheStorageKey, obsoleteKey)) {
+                      continue
+                    }
+                    const deleted = await safeStorageDelete(obsoleteKey)
+                    if (!deleted) {
+                      allDeletesOk = false
+                    }
+                  }
+                  if (allDeletesOk) {
+                    pendingTokenShardCleanup.delete(tokenCacheStorageKey)
+                  } else {
+                    pendingTokenShardCleanup.add(tokenCacheStorageKey)
+                  }
                 } else {
                   pendingTokenShardCleanup.add(tokenCacheStorageKey)
                 }
-              } else {
-                pendingTokenShardCleanup.add(tokenCacheStorageKey)
               }
             }
           }
@@ -3760,16 +3850,22 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     if (isCheckMode) {
       return initializeState().then(() => currentSnapshot)
     }
-    if (options?.reason === 'manual' || options?.reason === 'env_switch' || options?.reason === 'mutation') {
-      consecutivePollFailuresByEnv.delete(currentSettings.targetEnvironment)
+    const targetEnv = currentSettings.targetEnvironment
+    if (options?.reason === 'manual') {
+      consecutivePollFailuresByEnv.delete(targetEnv)
       if (options?.forceFull === true) {
-        faultDomainBackoff.clear()
+        clearFaultDomainBackoffsForEnv(targetEnv, true)
       }
+    } else if (options?.reason === 'env_switch') {
+      consecutivePollFailuresByEnv.delete(targetEnv)
+      clearFaultDomainBackoffsForEnv(targetEnv, false)
+    } else if (options?.reason === 'mutation') {
+      consecutivePollFailuresByEnv.delete(targetEnv)
     }
     const forceFull = options?.forceFull === true
     return pollScheduler.runPoll(
       {
-        targetEnvironment: currentSettings.targetEnvironment,
+        targetEnvironment: targetEnv,
         epoch: envEpoch,
         forceFull,
         hasPotentialSlowCache: !forceFull && hasFreshEnvDiscoveryCache(),
@@ -4629,6 +4725,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           ? input.panelId.trim()
           : '__default__'
 
+      hasRegisteredPanelLease = true
       if (nextVisible) {
         panelLeases.set(panelId, {
           visible: true,
@@ -4641,12 +4738,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           lastPanelInteractionAt = interactionTs
         }
       } else {
-        panelLeases.set(panelId, {
-          visible: false,
-          updatedAt: nowMs,
-          lastInteractionAt: panelLeases.get(panelId)?.lastInteractionAt ?? lastPanelInteractionAt,
-          expiresAt: nowMs
-        })
+        // Delete hidden panel lease immediately so closed/hidden panel IDs never accumulate in memory.
+        panelLeases.delete(panelId)
         if (panelId === '__default__') {
           fallbackPanelVisible = false
         }

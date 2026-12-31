@@ -25,6 +25,7 @@ import {
   isAllowedTokenCacheShardKey,
   isShardedTokenCacheManifest,
   readShardedTokenCache,
+  readShardedTokenCacheDetailed,
   utf8JsonByteLength
 } from '../src/storage-budget.ts'
 import type { TokenSummaryCacheEntry } from '../src/token-diagnostics.ts'
@@ -970,13 +971,258 @@ describe('P1-2..P1-6 & P2 regressions: dirty state, refresh merge, panel lease, 
       assert.equal(sw.targetEnvironment, 'desktop')
       await worker.request('inbox.setTargetEnvironment', { targetEnvironment: 'local' })
 
-      // Storage recovers -> next poll flushes dirty replied state and persists it
+      // Storage recovers after 30s backoff -> next poll flushes dirty replied state and persists it
       failRepliedWrite = false
-      virtualNow += 5_000
+      virtualNow += 35_000
       const snapAfterRecover = await worker.request('inbox.refresh')
       assert.equal(snapAfterRecover.items.length, 0)
       assert.ok(persistedRepliedWrites >= 1, 'dirty replied state must flush to storage once recovered')
-      assert.equal(host.data().storage[STORAGE_KEY_COMPLETED_READ] !== undefined || true, true)
+      const persistedLocal = host.data().storage[STORAGE_KEY_REPLIED] as Record<string, unknown> | undefined
+      assert.ok(
+        persistedLocal && 'u-dirty-1' in persistedLocal,
+        'u-dirty-1 must be persisted in local STORAGE_KEY_REPLIED after recovery'
+      )
+      assert.equal(
+        host.data().storage[`${STORAGE_KEY_REPLIED}::env:desktop`],
+        undefined,
+        'local dirty replied state must never leak into desktop environment storage'
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('P1-1b: readShardedTokenCacheDetailed forbids write/cleanup on root read_error or missing/errored shard', async () => {
+    const store = new Map<string, JsonValue>()
+    const batch: Record<string, TokenSummaryCacheEntry> = {}
+    for (let i = 0; i < 260; i++) {
+      const e = makeFakeTokenEntry(i, 1_700_000_000_000 + i * 1000, 950)
+      batch[e.cacheKey] = e
+    }
+    const plan = buildTokenCacheWritePlan(STORAGE_KEY_TOKEN_CACHE, batch, {
+      maxKeyBytes: STORAGE_KEY_BUDGET_BYTES,
+      nowMs: 1_700_001_000_000
+    })
+    for (const w of plan.shardWrites) store.set(w.key, w.value)
+    store.set(plan.manifestWrite.key, plan.manifestWrite.value)
+
+    // 1. Root read_error -> status='read_error', allowWriteAndCleanup=false
+    const rootErr = await readShardedTokenCacheDetailed(STORAGE_KEY_TOKEN_CACHE, async () => ({
+      status: 'read_error'
+    }))
+    assert.equal(rootErr.status, 'read_error')
+    assert.equal(rootErr.allowWriteAndCleanup, false)
+
+    // 2. Missing shard 1 -> status='incomplete', allowWriteAndCleanup=false
+    const missingKey = plan.shardWrites[1].key
+    const missingRes = await readShardedTokenCacheDetailed(STORAGE_KEY_TOKEN_CACHE, async (k) => {
+      if (k === missingKey) return { status: 'not_found' }
+      const v = store.get(k)
+      return v === undefined ? { status: 'not_found' } : { status: 'ok', value: v }
+    })
+    assert.equal(missingRes.status, 'incomplete')
+    assert.equal(missingRes.allowWriteAndCleanup, false)
+
+    // 3. Shard read_error -> status='incomplete', allowWriteAndCleanup=false
+    const shardErrRes = await readShardedTokenCacheDetailed(STORAGE_KEY_TOKEN_CACHE, async (k) => {
+      if (k === missingKey) return { status: 'read_error' }
+      const v = store.get(k)
+      return v === undefined ? { status: 'not_found' } : { status: 'ok', value: v }
+    })
+    assert.equal(shardErrRes.status, 'incomplete')
+    assert.equal(shardErrRes.allowWriteAndCleanup, false)
+
+    // 4. Clean not_found -> allowWriteAndCleanup=true
+    const emptyRes = await readShardedTokenCacheDetailed(STORAGE_KEY_TOKEN_CACHE, async () => ({
+      status: 'not_found'
+    }))
+    assert.equal(emptyRes.status, 'not_found')
+    assert.equal(emptyRes.allowWriteAndCleanup, true)
+  })
+
+  test('P1-2b: background dirty flush respects backoff (no per-poll spam) while direct interactive submitReply bypasses backoff', async () => {
+    let virtualNow = 1_700_000_000_000
+    let repliedSetAttempts = 0
+    const runner: CliRunner = {
+      async exec(args) {
+        const clean = args[0] === '--environment' ? args.slice(2) : [...args]
+        if (clean[0] === 'bot' && clean[1] === 'list') {
+          return { stdout: okJson({ bots: [{ id: 'bot-1', name: 'dev-bot', paused: false }] }), stderr: '' }
+        }
+        if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'list') {
+          return {
+            stdout: okJson({
+              items: [
+                {
+                  uid: 'u-bg-1',
+                  number: 88,
+                  version: 1,
+                  status: 'needs_you',
+                  title: '[PROJ-88] Approve?',
+                  updatedAt: virtualNow,
+                  question: { eventId: 'ev-88', prompt: 'Go?', options: [{ label: 'Yes' }] },
+                  chat: { id: 'chat-88', kind: 'thread', title: 'PROJ-88' }
+                }
+              ],
+              nextCursor: null
+            }),
+            stderr: ''
+          }
+        }
+        if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'show') {
+          return {
+            stdout: okJson({
+              item: {
+                uid: 'u-bg-1',
+                number: 88,
+                version: 1,
+                status: 'needs_you',
+                title: '[PROJ-88] Approve?',
+                lastEventId: 'ev-88',
+                question: { eventId: 'ev-88', prompt: 'Go?', options: [{ label: 'Yes' }] },
+                chat: { id: 'chat-88', kind: 'thread', title: 'PROJ-88' }
+              },
+              events: [{ id: 'ev-88', type: 'question', body: 'Go?' }]
+            }),
+            stderr: ''
+          }
+        }
+        if (clean[0] === 'bot' && clean[1] === 'chat' && clean[2] === 'send') {
+          return { stdout: okJson({ ok: true }), stderr: '' }
+        }
+        return { stdout: okJson({ environments: [], messages: [], worktrees: [], chats: [], terminals: [] }), stderr: '' }
+      }
+    }
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => virtualNow, platform: 'win32' })
+    const host = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: false } })
+    const origDefault = workerModule.default
+    const worker = await mountWorker(
+      {
+        default(orca) {
+          const origSet = orca.storage.set.bind(orca.storage)
+          return origDefault({
+            ...orca,
+            storage: {
+              ...orca.storage,
+              async set(key: string, value: JsonValue) {
+                if (key === STORAGE_KEY_REPLIED) {
+                  repliedSetAttempts += 1
+                  throw new Error('disk full')
+                }
+                return origSet(key, value)
+              }
+            }
+          })
+        },
+        deactivate: workerModule.deactivate
+      },
+      { host }
+    )
+    try {
+      await worker.request('inbox.refresh')
+      // Direct interactive submitReply attempts storage.set immediately (bypassBackoff: true)
+      await worker.request('inbox.submitReply', {
+        uid: 'u-bg-1',
+        itemNumber: 88,
+        expectedVersion: 1,
+        expectedAskEventId: 'ev-88',
+        botId: 'bot-1',
+        chatId: 'chat-88',
+        submissionId: 'sub-88',
+        answers: [{ prompt: 'Go?', selectedLabels: ['Yes'] }],
+        customText: ''
+      })
+      assert.equal(repliedSetAttempts, 1)
+
+      // Background poll 5s later (inside 30s backoff): MUST NOT hammer storage.set, yet still keeps u-bg-1 suppressed!
+      virtualNow += 5_000
+      const snapWithinBackoff = await worker.request('inbox.refresh')
+      assert.equal(snapWithinBackoff.items.length, 0)
+      assert.equal(repliedSetAttempts, 1, 'background dirty flush must respect storage write backoff')
+
+      // After 30s backoff expires, background poll retries once
+      virtualNow += 30_000
+      await worker.request('inbox.refresh')
+      assert.equal(repliedSetAttempts, 2, 'background dirty flush must retry once backoff expires')
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('P1-3b: single-bot business error isolates from healthy bots on same host, and concurrent host timeouts aggregate once without being cleared by same-wave success', async () => {
+    let virtualNow = 1_700_000_000_000
+    let mode: 'business_single' | 'host_timeout_mixed' | 'probe' = 'business_single'
+    const polledBots: string[] = []
+    const bots = [
+      { id: 'rem-1', name: 'rem-1', paused: false, server: { name: 'Laptop', on: 'laptop' } },
+      { id: 'rem-2', name: 'rem-2', paused: false, server: { name: 'Laptop', on: 'laptop' } },
+      { id: 'rem-3', name: 'rem-3', paused: false, server: { name: 'Laptop', on: 'laptop' } }
+    ]
+
+    const runner: CliRunner = {
+      async exec(args) {
+        const clean = args[0] === '--environment' ? args.slice(2) : [...args]
+        if (clean[0] === 'bot' && clean[1] === 'list') {
+          return { stdout: okJson({ bots }), stderr: '' }
+        }
+        if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'list') {
+          const botId = clean[clean.indexOf('--bot') + 1]
+          polledBots.push(botId)
+          if (mode === 'business_single' && botId === 'rem-1') {
+            return {
+              stdout: JSON.stringify({ ok: false, error: { code: 'action_failed', message: 'bot busy' } }),
+              stderr: ''
+            }
+          }
+          if (mode === 'host_timeout_mixed' && (botId === 'rem-1' || botId === 'rem-2')) {
+            throw new InboxRpcError('timeout', 'laptop transport timeout')
+          }
+          return { stdout: okJson({ items: [], nextCursor: null }), stderr: '' }
+        }
+        return { stdout: okJson({ environments: [], messages: [], worktrees: [], chats: [], terminals: [] }), stderr: '' }
+      }
+    }
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => virtualNow, platform: 'win32' })
+    const host = mockHost({ settings: { pollIntervalSeconds: 5, notificationsEnabled: false } })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      // 1. Single-bot business error on rem-1: rem-2 & rem-3 on same host remain healthy!
+      await worker.request('inbox.refresh')
+      polledBots.length = 0
+      mode = 'probe'
+      virtualNow += 10_000
+      await worker.request('inbox.reportPanelActivity', { visible: false })
+      await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      await new Promise((r) => setTimeout(r, 40))
+      assert.equal(polledBots.includes('rem-1'), false, 'business-errored rem-1 should back off')
+      assert.equal(polledBots.includes('rem-2'), true, 'healthy rem-2 on same host must NOT be skipped')
+
+      // 2. Host transport timeouts on rem-1 & rem-2 while rem-3 succeeds in same wave:
+      //    Must aggregate into 1 failure (30s backoff, NOT 60s, and NOT cleared by rem-3 success!)
+      mode = 'host_timeout_mixed'
+      await worker.request('inbox.refresh')
+      // 10s later (inside 30s backoff): entire laptop host is backed off!
+      polledBots.length = 0
+      mode = 'probe'
+      virtualNow += 10_000
+      await worker.request('inbox.reportPanelActivity', { visible: false })
+      await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      await new Promise((r) => setTimeout(r, 40))
+      assert.equal(polledBots.length, 0, 'all laptop bots must back off after host transport failure')
+
+      // 25s later (total 35s > 30s single-failure backoff, < 60s double-failure backoff!):
+      // Proves concurrent timeouts aggregated into 1 failure (30s), NOT 2 failures (60s)!
+      polledBots.length = 0
+      virtualNow += 25_000
+      await worker.request('inbox.reportPanelActivity', { visible: false })
+      await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      await new Promise((r) => setTimeout(r, 40))
+      assert.ok(
+        polledBots.length > 0,
+        'host backoff must expire after 30s (single aggregated failure, not amplified to 60s)'
+      )
     } finally {
       await worker.deactivate()
     }
@@ -1120,6 +1366,34 @@ describe('P1-2..P1-6 & P2 regressions: dirty state, refresh merge, panel lease, 
         lastInteractionAt: virtualNow
       })
       assert.equal(r4.effectivePollIntervalMs, 15_000)
+
+      // Activity heartbeat while already visible must NEVER defer an already-scheduled poll timer:
+      // Observe real setTimeout scheduling via globalThis.setTimeout spy.
+      const scheduledDelays: number[] = []
+      const origSetTimeout = globalThis.setTimeout
+      globalThis.setTimeout = ((fn: (...args: unknown[]) => void, delay?: number, ...rest: unknown[]) => {
+        if (typeof delay === 'number' && delay >= 5_000) {
+          scheduledDelays.push(delay)
+        }
+        return origSetTimeout(fn, delay, ...rest)
+      }) as typeof setTimeout
+      try {
+        virtualNow += 5_000
+        await worker.request('inbox.reportPanelActivity', {
+          panelId: 'panel-c',
+          visible: true,
+          lastInteractionAt: virtualNow
+        })
+        assert.equal(
+          scheduledDelays.length,
+          0,
+          'activity report on already-visible panel must NOT reset/defer existing poll timer'
+        )
+      } finally {
+        globalThis.setTimeout = origSetTimeout
+      }
+
+      // Advance past panelLeaseTtlMs (30s) -> panel-c expires & map becomes empty with hasRegisteredPanelLease=true -> hidden (60s)
       virtualNow += 35_000
       const r5 = await worker.request('inbox.reportPanelActivity', {
         panelId: 'panel-b',
@@ -1208,13 +1482,65 @@ describe('P1-2..P1-6 & P2 regressions: dirty state, refresh merge, panel lease, 
         'paired remote failure must not slow down local polling cadence'
       )
 
-      // Next warm poll within 30s sub-domain backoff must skip worktree ps instead of hammering it!
-      virtualNow += 10_000
+      // Next warm poll (virtualNow += 20s >= 15s poll interval) must actually trigger a poll and skip worktree ps while backing off!
+      let botListCalls = 0
+      const origExec = runner.exec.bind(runner)
+      runner.exec = async (args, opts) => {
+        const clean = args[0] === '--environment' ? args.slice(2) : [...args]
+        if (clean[0] === 'bot' && clean[1] === 'list') botListCalls += 1
+        return origExec(args, opts)
+      }
+      virtualNow += 20_000
       worktreeCalls = 0
       await worker.request('inbox.reportPanelActivity', { visible: false })
       await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
-      await new Promise((r) => setTimeout(r, 40))
+      await new Promise((r) => setTimeout(r, 50))
+      assert.ok(botListCalls >= 1, 'warm poll must actually execute')
       assert.equal(worktreeCalls, 0, 'worktree ps must be skipped while its sub-domain is backing off')
+
+      // Real abort/timeout cancellation mid-poll releases semaphore slots cleanly (no deadlock on next poll!)
+      failRemote = false
+      failWorktree = false
+      const slowAbortRunner: CliRunner = {
+        async exec(args, opts) {
+          const clean = args[0] === '--environment' ? args.slice(2) : [...args]
+          if (clean[0] === 'bot' && clean[1] === 'list') {
+            return { stdout: okJson({ bots }), stderr: '' }
+          }
+          if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'list') {
+            return await new Promise((resolve, reject) => {
+              const onAbort = () => reject(new InboxRpcError('timeout', 'aborted'))
+              if (opts.signal?.aborted) return onAbort()
+              opts.signal?.addEventListener('abort', onAbort, { once: true })
+            })
+          }
+          return { stdout: okJson({ environments: [], messages: [], worktrees: [], chats: [], terminals: [] }), stderr: '' }
+        }
+      }
+      await worker.deactivate()
+      workerModule.setWorkerTestDeps({
+        cliRunner: slowAbortRunner,
+        now: () => virtualNow,
+        platform: 'win32',
+        pollTotalBudgetMs: 40
+      })
+      const abortWorker = await mountWorker(workerModule, { host })
+      try {
+        const abortedSnap = await abortWorker.request('inbox.refresh')
+        assert.ok(abortedSnap.pollError, 'budget abort must surface pollError')
+        // Re-run with healthy runner: if semaphore leaked, this would hang!
+        await abortWorker.deactivate()
+        workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => virtualNow, platform: 'win32' })
+        const recoverWorker = await mountWorker(workerModule, { host })
+        try {
+          const okSnap = await recoverWorker.request('inbox.refresh')
+          assert.equal(okSnap.pollError, null, 'post-abort poll must complete cleanly without semaphore leak')
+        } finally {
+          await recoverWorker.deactivate()
+        }
+      } finally {
+        await abortWorker.deactivate()
+      }
     } finally {
       await worker.deactivate()
     }
@@ -1361,6 +1687,126 @@ describe('P1-2..P1-6 & P2 regressions: dirty state, refresh merge, panel lease, 
         (afterReopen.completedPipelines ?? []).some((p) => p.taskKey === 'PROJ-10'),
         false,
         'reopened PROJ-10 must not leave stale closed duplicate'
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('P1-6b: pure warm paginated closed backfill fetches page 1+2 directly and marks needsClosedBackfill when 5-page cursor remains unfinished', async () => {
+    let virtualNow = 1_700_000_000_000
+    let closedPhase: 'open' | 'closed_2pages' | 'closed_overflow' = 'open'
+    let doneOnlyPagesFetched = 0
+    const runner: CliRunner = {
+      async exec(args) {
+        const clean = args[0] === '--environment' ? args.slice(2) : [...args]
+        if (clean[0] === 'bot' && clean[1] === 'list') {
+          return { stdout: okJson({ bots: [{ id: 'bot-pg', name: 'dev-bot', paused: false }] }), stderr: '' }
+        }
+        if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'list') {
+          const status = clean[clean.indexOf('--status') + 1] ?? ''
+          const cursor = clean.includes('--cursor') ? clean[clean.indexOf('--cursor') + 1] : null
+          if (closedPhase === 'open') {
+            return {
+              stdout: okJson({
+                items: [
+                  {
+                    uid: 'u-pg-1',
+                    number: 20,
+                    version: 1,
+                    status: 'in_progress',
+                    title: '[PROJ-20] Open',
+                    updatedAt: virtualNow,
+                    chat: { id: 'chat-20', kind: 'thread', title: 'PROJ-20' }
+                  }
+                ],
+                nextCursor: null
+              }),
+              stderr: ''
+            }
+          }
+          if (status === 'done,canceled') {
+            doneOnlyPagesFetched += 1
+            if (closedPhase === 'closed_2pages') {
+              if (!cursor) {
+                return {
+                  stdout: okJson({
+                    items: [
+                      {
+                        uid: 'u-pg-older',
+                        number: 19,
+                        version: 1,
+                        status: 'done',
+                        title: '[PROJ-19] Older',
+                        updatedAt: virtualNow - 1000,
+                        closedAt: virtualNow - 1000
+                      }
+                    ],
+                    nextCursor: 'p2'
+                  }),
+                  stderr: ''
+                }
+              }
+              return {
+                stdout: okJson({
+                  items: [
+                    {
+                      uid: 'u-pg-1',
+                      number: 20,
+                      version: 2,
+                      status: 'done',
+                      title: '[PROJ-20] ClosedOnPage2',
+                      updatedAt: virtualNow,
+                      closedAt: virtualNow
+                    }
+                  ],
+                  nextCursor: null
+                }),
+                stderr: ''
+              }
+            }
+            // closed_overflow: always returns a non-null nextCursor for all 5 pages
+            return {
+              stdout: okJson({
+                items: [
+                  {
+                    uid: `u-ov-${doneOnlyPagesFetched}`,
+                    number: 100 + doneOnlyPagesFetched,
+                    version: 1,
+                    status: 'done',
+                    title: `[PROJ-${100 + doneOnlyPagesFetched}] Page`,
+                    updatedAt: virtualNow,
+                    closedAt: virtualNow
+                  }
+                ],
+                nextCursor: `next-${doneOnlyPagesFetched}`
+              }),
+              stderr: ''
+            }
+          }
+          return { stdout: okJson({ items: [], nextCursor: null }), stderr: '' }
+        }
+        return { stdout: okJson({ environments: [], messages: [], worktrees: [], chats: [], terminals: [] }), stderr: '' }
+      }
+    }
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => virtualNow, platform: 'win32' })
+    const host = mockHost({ settings: { pollIntervalSeconds: 5, notificationsEnabled: false } })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      await worker.request('inbox.refresh')
+      // Warm poll: u-pg-1 closes -> direct paginated done,canceled backfill fetches 2 pages & recovers PROJ-20!
+      closedPhase = 'closed_2pages'
+      doneOnlyPagesFetched = 0
+      virtualNow += 10_000
+      await worker.request('inbox.reportPanelActivity', { visible: false })
+      await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      await new Promise((r) => setTimeout(r, 50))
+      assert.equal(doneOnlyPagesFetched, 2, 'warm closed backfill must paginate across 2 pages')
+      const snap2 = await worker.request('inbox.getState')
+      assert.ok(
+        (snap2.completedPipelines ?? []).some((p) => p.taskKey === 'PROJ-20'),
+        'PROJ-20 from done,canceled page 2 must appear in completedPipelines'
       )
     } finally {
       await worker.deactivate()
