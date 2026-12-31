@@ -6,8 +6,8 @@ export const DEFAULT_MIN_COLD_SKIP_TICKS = 2
 export const DEFAULT_MAX_COLD_SKIP_TICKS = 4
 export const DEFAULT_MAX_COLD_TTL_MS = 60_000
 export const DEFAULT_IDLE_POLLS_TO_ENTER_COLD = 2
-export const DEFAULT_PAUSED_BOT_SKIP_TICKS = 40
-export const DEFAULT_PAUSED_BOT_TTL_MS = 10 * 60_000
+export const DEFAULT_PAUSED_BOT_SKIP_TICKS = 10
+export const DEFAULT_PAUSED_BOT_TTL_MS = 150_000
 export const DEFAULT_CHATS_CACHE_TTL_MS = 60_000
 export const DEFAULT_CLOSED_ITEMS_CACHE_TTL_MS = 120_000
 
@@ -57,6 +57,7 @@ export type BotTierEntry = {
   cachedChats: readonly RawBotChat[] | null
   cachedChatsAtMs: number
   cachedClosedAtMs: number
+  needsClosedBackfill?: boolean
 }
 
 export type BotPollPlan = {
@@ -75,6 +76,7 @@ export type PollExecutionContext = {
   readonly startMutationSeq: number
   updateEnvironment(nextTargetEnvironment: string, nextEpoch: number): void
   markUsedColdCache(): void
+  markUsedSlowCache(): void
 }
 
 export type SnapshotPublishDecision = {
@@ -301,6 +303,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     epoch: number
     forceFull: boolean
     usedColdCache: boolean
+    usedSlowCache: boolean
     hasPotentialColdCache: boolean
     startMutationSeq: number
     superseded: boolean
@@ -352,7 +355,11 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       return false
     }
     for (const entry of map.values()) {
-      if (entry.tier === 'cold' && entry.remainingSkipTicks > 0) {
+      if (
+        (entry.tier === 'cold' && entry.remainingSkipTicks > 0 && maxColdTtlMs > 0) ||
+        (entry.cachedChats !== null && entry.cachedChatsAtMs > 0 && chatsCacheTtlMs > 0) ||
+        (entry.cachedClosedAtMs > 0 && closedItemsCacheTtlMs > 0 && !entry.needsClosedBackfill)
+      ) {
         return true
       }
     }
@@ -435,6 +442,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     targetEnvironment: string
     epoch: number
     forceFull: boolean
+    hasPotentialSlowCache?: boolean
     reason: PollReason
     onIdle?: () => void
     executor: (ctx: PollExecutionContext) => Promise<TSnapshot>
@@ -452,7 +460,8 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       epoch: params.epoch,
       forceFull: params.forceFull,
       usedColdCache: false,
-      hasPotentialColdCache: potentialCold,
+      usedSlowCache: false,
+      hasPotentialColdCache: potentialCold || params.hasPotentialSlowCache === true,
       startMutationSeq,
       superseded: false,
       onIdle: params.onIdle,
@@ -506,6 +515,13 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
           return
         }
         state.usedColdCache = true
+        state.hasPotentialColdCache = true
+      },
+      markUsedSlowCache(): void {
+        if (!isCurrentActiveInFlight() || state.forceFull) {
+          return
+        }
+        state.usedSlowCache = true
         state.hasPotentialColdCache = true
       }
     }
@@ -598,6 +614,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       targetEnvironment: string
       epoch: number
       forceFull?: boolean
+      hasPotentialSlowCache?: boolean
       stateMutated?: boolean
       reason?: PollReason
       onIdle?: () => void
@@ -621,7 +638,8 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       }
 
       const inFlightIsFullCoverage =
-        inFlight.forceFull || (!inFlight.usedColdCache && !inFlight.hasPotentialColdCache)
+        inFlight.forceFull ||
+        (!inFlight.usedColdCache && !inFlight.usedSlowCache && !inFlight.hasPotentialColdCache)
       const mutatedAfterInFlightStart = mutationSeq > inFlight.startMutationSeq
       const needsTrailingFullRefresh =
         mutatedAfterInFlightStart || (forceFull && !inFlightIsFullCoverage)
@@ -690,6 +708,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       targetEnvironment: envKey,
       epoch: params.epoch,
       forceFull,
+      hasPotentialSlowCache: params.hasPotentialSlowCache,
       reason,
       onIdle: params.onIdle,
       executor,
@@ -771,6 +790,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
 
       const wouldBeColdEligible =
         !unpausedSinceLastPoll &&
+        entry?.needsClosedBackfill !== true &&
         (isPausedIdleCached ||
           (entry !== undefined &&
             entry.tier === 'cold' &&
@@ -843,6 +863,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     hasActiveWorker?: boolean
     paused?: boolean
     refreshedClosed?: boolean
+    needsClosedBackfill?: boolean
   }): BotTierEntry => {
     const envKey = normalizeEnvKey(params.targetEnvironment)
     const botMap = getEnvBotMap(envKey)
@@ -850,10 +871,12 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     const nextDigest = computeBotItemsDigest(params.items, hashFn)
     const changed = prev !== undefined && prev.lastItemsDigest !== nextDigest
     const isPaused = params.paused === true
+    const needsClosedBackfill = params.needsClosedBackfill === true
     const hasOpenOrWorkingActivity =
       params.items.needsYou.length > 0 ||
       params.items.active.length > 0 ||
-      params.hasActiveWorker === true
+      params.hasActiveWorker === true ||
+      needsClosedBackfill
 
     let tier: BotActivityTier = 'hot'
     let consecutiveIdlePolls = 0
@@ -865,7 +888,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       consecutiveIdlePolls = 0
       remainingSkipTicks = 0
     } else if (isPaused && pausedBotTtlMs > 0) {
-      // Paused bot with no pending needs_you/in_progress items: skip immediately with extended TTL.
+      // Paused bot with no pending needs_you/in_progress items: skip with bounded 2.5m fallback TTL.
       tier = 'cold'
       consecutiveIdlePolls = Math.max(idlePollsToEnterCold, (prev?.consecutiveIdlePolls ?? 0) + 1)
       remainingSkipTicks = pausedBotSkipTicks
@@ -887,8 +910,9 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     }
 
     const preserveChats = prev !== undefined && prev.cachedChats !== null
-    const cachedClosedAtMs =
-      params.refreshedClosed !== false
+    const cachedClosedAtMs = needsClosedBackfill
+      ? 0
+      : params.refreshedClosed !== false
         ? params.nowMs
         : (prev?.cachedClosedAtMs ?? params.nowMs)
 
@@ -910,7 +934,8 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
       // Preserve cachedChats with its original timestamp; TTL + unknown-chatId checks govern reuse
       cachedChats: preserveChats ? prev.cachedChats : null,
       cachedChatsAtMs: preserveChats ? prev.cachedChatsAtMs : 0,
-      cachedClosedAtMs
+      cachedClosedAtMs,
+      needsClosedBackfill
     }
     botMap.set(params.botId, entry)
     return entry
@@ -994,7 +1019,7 @@ export function createPollScheduler<TSnapshot = InboxSnapshot>(
     }
     const envKey = normalizeEnvKey(targetEnvironment)
     const entry = botTiersByEnv.get(envKey)?.get(botId)
-    if (!entry || entry.cachedClosedAtMs <= 0) {
+    if (!entry || entry.cachedClosedAtMs <= 0 || entry.needsClosedBackfill === true) {
       return null
     }
     if (nowMs >= entry.cachedClosedAtMs && nowMs - entry.cachedClosedAtMs < ttl) {

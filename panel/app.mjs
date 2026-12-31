@@ -1165,6 +1165,7 @@ export function bootstrapPanel() {
     popoverPortal.addEventListener('click', handleActionClick)
   }
 
+  const panelInstanceId = `panel-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
   let lastActivityReportAt = 0
   /**
    * @param {boolean} visible
@@ -1182,6 +1183,7 @@ export function bootstrapPanel() {
     lastActivityReportAt = nowTs
     try {
       const p = req.call(window.orca.plugin, 'inbox.reportPanelActivity', {
+        panelId: panelInstanceId,
         visible: Boolean(visible),
         ...(visible ? { lastInteractionAt: nowTs } : {})
       })

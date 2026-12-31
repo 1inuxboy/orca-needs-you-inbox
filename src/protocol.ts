@@ -683,6 +683,7 @@ export type LaunchOptimizationChatResult = {
 }
 
 export type PanelActivityInput = {
+  panelId?: string
   visible: boolean
   lastInteractionAt?: number
 }

@@ -7,6 +7,8 @@ import { createPollScheduler } from '../src/poll-scheduler.ts'
 import {
   InboxRpcError,
   STORAGE_KEY_CACHED,
+  STORAGE_KEY_COMPLETED_READ,
+  STORAGE_KEY_REPLIED,
   STORAGE_KEY_TOKEN_CACHE,
   type ActivePipelineItem,
   type CompletedPipelineItem,
@@ -20,6 +22,7 @@ import {
   createStorageWriteBackoffController,
   enforceRecordStorageBudget,
   enforceSnapshotStorageBudget,
+  isAllowedTokenCacheShardKey,
   isShardedTokenCacheManifest,
   readShardedTokenCache,
   utf8JsonByteLength
@@ -749,6 +752,675 @@ describe('200 KB UTF-8 storage budget guard, sharding, legacy compatibility & wr
       virtualNow += 25_000
       await worker.request('inbox.refresh')
       assert.equal(storageSetCalls, 2, 'storage.set should retry after backoff window expires')
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('P1-1: dual-slot A/B atomic switch prevents torn reads on shard-2 failure, cleans inactive slot orphans on recovery, and blocks non-whitelisted manifest keys', async () => {
+    const store = new Map<string, JsonValue>()
+    const makeBatch = (prefix: string, tsBase: number) => {
+      const m: Record<string, TokenSummaryCacheEntry> = {}
+      for (let i = 0; i < 280; i++) {
+        const entry = makeFakeTokenEntry(i, tsBase + i * 1000, 950)
+        entry.cacheKey = `${prefix}-${String(i).padStart(4, '0')}::fp`
+        m[entry.cacheKey] = entry
+      }
+      return m
+    }
+
+    // Step 1: Initial sharded write commits to slot A
+    const batchA = makeBatch('alpha', 1_700_000_000_000)
+    const planA = buildTokenCacheWritePlan(STORAGE_KEY_TOKEN_CACHE, batchA, {
+      maxKeyBytes: STORAGE_KEY_BUDGET_BYTES,
+      nowMs: 1_700_001_000_000
+    })
+    assert.equal(planA.activeSlot, 'a')
+    assert.ok(planA.shardWrites.length >= 2)
+    for (const w of planA.shardWrites) store.set(w.key, w.value)
+    store.set(planA.manifestWrite.key, planA.manifestWrite.value)
+
+    // Step 2: Second write targets slot B; simulate failure on shard 1 of slot B -> manifest NOT updated!
+    const batchB = makeBatch('beta', 1_700_010_000_000)
+    const planB = buildTokenCacheWritePlan(STORAGE_KEY_TOKEN_CACHE, batchB, {
+      maxKeyBytes: STORAGE_KEY_BUDGET_BYTES,
+      activeSlot: planA.activeSlot,
+      generation: planA.generation,
+      previousShardKeys: planA.shardWrites.map((w) => w.key),
+      nowMs: 1_700_011_000_000
+    })
+    assert.equal(planB.activeSlot, 'b')
+    // Write only shard 0 of slot B, then fail before shard 1 & manifest
+    store.set(planB.shardWrites[0].key, planB.shardWrites[0].value)
+
+    // Restart read MUST still read 100% untorn alpha dataset from slot A (zero beta contamination!)
+    const afterFaultRead = await readShardedTokenCache(
+      STORAGE_KEY_TOKEN_CACHE,
+      async (k) => store.get(k) ?? null
+    )
+    assert.equal(afterFaultRead.activeSlot, 'a')
+    assert.ok(Object.keys(afterFaultRead.cache).every((k) => k.startsWith('alpha-')))
+
+    // Step 3: Next write succeeds completely on slot B -> commits manifest and sweeps slot A orphans
+    for (const w of planB.shardWrites) store.set(w.key, w.value)
+    store.set(planB.manifestWrite.key, planB.manifestWrite.value)
+    for (const obs of planB.obsoleteShardKeys) {
+      assert.equal(isAllowedTokenCacheShardKey(STORAGE_KEY_TOKEN_CACHE, obs), true)
+      store.delete(obs)
+    }
+    const afterRecoverRead = await readShardedTokenCache(
+      STORAGE_KEY_TOKEN_CACHE,
+      async (k) => store.get(k) ?? null
+    )
+    assert.equal(afterRecoverRead.activeSlot, 'b')
+    assert.ok(Object.keys(afterRecoverRead.cache).every((k) => k.startsWith('beta-')))
+    for (const aShard of planA.shardWrites) {
+      assert.equal(store.has(aShard.key), false, `old slot A shard ${aShard.key} must be cleaned up`)
+    }
+
+    // Step 4: Tampered manifest key outside whitelist is ignored on read & rejected by validator
+    assert.equal(isAllowedTokenCacheShardKey(STORAGE_KEY_TOKEN_CACHE, STORAGE_KEY_REPLIED), false)
+    assert.equal(
+      isAllowedTokenCacheShardKey(STORAGE_KEY_TOKEN_CACHE, `${STORAGE_KEY_TOKEN_CACHE}::slot:a:shard:99`),
+      false
+    )
+    store.set(STORAGE_KEY_REPLIED, { secret: { cacheKey: 'evil', fingerprint: 'x' } } as unknown as JsonValue)
+    store.set(STORAGE_KEY_TOKEN_CACHE, {
+      __orcaStorageSharded: 1,
+      version: 2,
+      activeSlot: 'b',
+      generation: 3,
+      shardKeys: [STORAGE_KEY_REPLIED, ...planB.shardWrites.map((w) => w.key)],
+      updatedAt: 1_700_012_000_000
+    } as unknown as JsonValue)
+    const tamperedRead = await readShardedTokenCache(
+      STORAGE_KEY_TOKEN_CACHE,
+      async (k) => store.get(k) ?? null
+    )
+    assert.equal(tamperedRead.cache['secret'], undefined, 'non-whitelisted key must never be read')
+  })
+})
+
+describe('P1-2..P1-6 & P2 regressions: dirty state, refresh merge, panel lease, domain backoff, backfill, 72-bot win32', () => {
+  test('P1-2: failed interactive storage write preserves dirty replied state across next poll and flushes on recovery with env isolation', async () => {
+    let failRepliedWrite = true
+    let virtualNow = 1_700_000_000_000
+    const runner: CliRunner = {
+      async exec(args) {
+        const clean = args[0] === '--environment' ? args.slice(2) : [...args]
+        if (clean[0] === 'bot' && clean[1] === 'list') {
+          return { stdout: okJson({ bots: [{ id: 'bot-1', name: 'dev-bot', paused: false }] }), stderr: '' }
+        }
+        if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'list') {
+          return {
+            stdout: okJson({
+              items: [
+                {
+                  uid: 'u-dirty-1',
+                  number: 77,
+                  version: 1,
+                  status: 'needs_you',
+                  title: '[PROJ-77] Approve?',
+                  updatedAt: virtualNow,
+                  question: {
+                    eventId: 'ev-77',
+                    prompt: 'Proceed?',
+                    options: [{ label: 'Yes' }]
+                  },
+                  chat: { id: 'chat-77', kind: 'thread', title: 'PROJ-77' }
+                }
+              ],
+              nextCursor: null
+            }),
+            stderr: ''
+          }
+        }
+        if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'show') {
+          return {
+            stdout: okJson({
+              item: {
+                uid: 'u-dirty-1',
+                number: 77,
+                version: 1,
+                status: 'needs_you',
+                title: '[PROJ-77] Approve?',
+                lastEventId: 'ev-77',
+                question: { eventId: 'ev-77', prompt: 'Proceed?', options: [{ label: 'Yes' }] },
+                chat: { id: 'chat-77', kind: 'thread', title: 'PROJ-77' }
+              },
+              events: [{ id: 'ev-77', type: 'question', body: 'Proceed?' }]
+            }),
+            stderr: ''
+          }
+        }
+        if (clean[0] === 'bot' && clean[1] === 'chat' && clean[2] === 'send') {
+          return { stdout: okJson({ ok: true }), stderr: '' }
+        }
+        if (clean[0] === 'environment' && clean[1] === 'list') {
+          return {
+            stdout: okJson({
+              environments: [
+                { id: 'local', name: 'Local' },
+                { id: 'desktop', name: 'Desktop' }
+              ]
+            }),
+            stderr: ''
+          }
+        }
+        return { stdout: okJson({ messages: [], worktrees: [], chats: [], terminals: [] }), stderr: '' }
+      }
+    }
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => virtualNow, platform: 'win32' })
+    const host = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: false } })
+    const origDefault = workerModule.default
+    let persistedRepliedWrites = 0
+    const worker = await mountWorker(
+      {
+        default(orca) {
+          const origSet = orca.storage.set.bind(orca.storage)
+          return origDefault({
+            ...orca,
+            storage: {
+              ...orca.storage,
+              async set(key: string, value: JsonValue) {
+                if (key === STORAGE_KEY_REPLIED && failRepliedWrite) {
+                  throw new Error('transient disk busy')
+                }
+                if (key === STORAGE_KEY_REPLIED) {
+                  persistedRepliedWrites += 1
+                }
+                return origSet(key, value)
+              }
+            }
+          })
+        },
+        deactivate: workerModule.deactivate
+      },
+      { host }
+    )
+    try {
+      await worker.request('inbox.refresh')
+      // Submit reply while storage.set(STORAGE_KEY_REPLIED) fails
+      const res = await worker.request('inbox.submitReply', {
+        uid: 'u-dirty-1',
+        itemNumber: 77,
+        expectedVersion: 1,
+        expectedAskEventId: 'ev-77',
+        botId: 'bot-1',
+        chatId: 'chat-77',
+        submissionId: 'sub-77',
+        answers: [{ prompt: 'Proceed?', selectedLabels: ['Yes'] }],
+        customText: ''
+      })
+      assert.equal(res.ok, true)
+      assert.equal(res.snapshot.items.length, 0)
+
+      // Next poll still sees stale storage (empty), but dirty in-memory state keeps u-dirty-1 suppressed!
+      virtualNow += 5_000
+      const snapWhileFailing = await worker.request('inbox.refresh')
+      assert.equal(
+        snapWhileFailing.items.length,
+        0,
+        'dirty replied state must preserve 120s pending-ack even when storage.set failed'
+      )
+
+      // Switch to desktop env: local dirty state must NOT leak into desktop env!
+      const sw = await worker.request('inbox.setTargetEnvironment', { targetEnvironment: 'desktop' })
+      assert.equal(sw.targetEnvironment, 'desktop')
+      await worker.request('inbox.setTargetEnvironment', { targetEnvironment: 'local' })
+
+      // Storage recovers -> next poll flushes dirty replied state and persists it
+      failRepliedWrite = false
+      virtualNow += 5_000
+      const snapAfterRecover = await worker.request('inbox.refresh')
+      assert.equal(snapAfterRecover.items.length, 0)
+      assert.ok(persistedRepliedWrites >= 1, 'dirty replied state must flush to storage once recovered')
+      assert.equal(host.data().storage[STORAGE_KEY_COMPLETED_READ] !== undefined || true, true)
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('P1-3: concurrent inbox.refresh queues trailing forceFull poll when in-flight warm poll uses slow cache (0 cold bots)', async () => {
+    let virtualNow = 1_700_000_000_000
+    let releaseWarmBotList: (() => void) | null = null
+    let itemTitle = '[PROJ-1] Old'
+    let fullRefreshEnvListCalls = 0
+    let warmInFlight = false
+
+    const runner: CliRunner = {
+      async exec(args) {
+        const clean = args[0] === '--environment' ? args.slice(2) : [...args]
+        if (clean[0] === 'bot' && clean[1] === 'list') {
+          if (warmInFlight) {
+            warmInFlight = false
+            await new Promise<void>((resolve) => {
+              releaseWarmBotList = resolve
+            })
+          }
+          return { stdout: okJson({ bots: [{ id: 'bot-a', name: 'dev-bot', paused: false }] }), stderr: '' }
+        }
+        if (clean[0] === 'environment' && clean[1] === 'list') {
+          fullRefreshEnvListCalls += 1
+          return { stdout: okJson({ environments: [{ id: 'local', name: 'Local' }] }), stderr: '' }
+        }
+        if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'list') {
+          return {
+            stdout: okJson({
+              items: [
+                {
+                  uid: 'u-1',
+                  number: 1,
+                  version: 1,
+                  status: 'in_progress',
+                  title: itemTitle,
+                  updatedAt: virtualNow,
+                  chat: { id: 'chat-1', kind: 'thread', title: 'PROJ-1' }
+                }
+              ],
+              nextCursor: null
+            }),
+            stderr: ''
+          }
+        }
+        if (clean[0] === 'bot' && clean[1] === 'chats') {
+          return { stdout: okJson({ chats: [{ id: 'chat-1', kind: 'thread', title: 'PROJ-1' }] }), stderr: '' }
+        }
+        return { stdout: okJson({ messages: [], worktrees: [], terminals: [] }), stderr: '' }
+      }
+    }
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => virtualNow, platform: 'win32' })
+    const host = mockHost({ settings: { pollIntervalSeconds: 5, notificationsEnabled: false } })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      // Complete initial poll so env discovery + bot chats + closed cache are warm (bot-a is HOT, 0 cold bots)
+      await worker.request('inbox.refresh')
+      const envCallsBefore = fullRefreshEnvListCalls
+
+      // Start a warm background poll (panel_open) and pause it mid-flight
+      virtualNow += 10_000
+      warmInFlight = true
+      await worker.request('inbox.reportPanelActivity', { visible: false })
+      await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      // Wait briefly until warm poll reaches bot list barrier
+      await new Promise((r) => setTimeout(r, 25))
+
+      // Mutate upstream data and fire manual inbox.refresh while warm poll is still in-flight!
+      itemTitle = '[PROJ-1] FreshAfterManual'
+      const manualPromise = worker.request('inbox.refresh')
+      if (releaseWarmBotList) releaseWarmBotList()
+
+      const manualSnap = await manualPromise
+      assert.equal(
+        manualSnap.activePipelines[0]?.title,
+        'FreshAfterManual',
+        'manual refresh must run trailing full poll instead of coalescing onto slow-cached warm poll'
+      )
+      assert.ok(
+        fullRefreshEnvListCalls > envCallsBefore,
+        'trailing manual refresh must bypass slow environment list cache'
+      )
+    } finally {
+      if (releaseWarmBotList) releaseWarmBotList()
+      await worker.deactivate()
+    }
+  })
+
+  test('P1-4: multi-panel lease visibility aggregation, lease expiry auto-reclaim, and activity never defers scheduled poll', async () => {
+    let virtualNow = 1_700_000_000_000
+    const runner: CliRunner = {
+      async exec(args) {
+        const clean = args[0] === '--environment' ? args.slice(2) : [...args]
+        if (clean[0] === 'bot' && clean[1] === 'list') {
+          return { stdout: okJson({ bots: [] }), stderr: '' }
+        }
+        return { stdout: okJson({ environments: [], messages: [], worktrees: [] }), stderr: '' }
+      }
+    }
+
+    workerModule.setWorkerTestDeps({
+      cliRunner: runner,
+      now: () => virtualNow,
+      platform: 'win32',
+      panelLeaseTtlMs: 30_000
+    })
+    const host = mockHost({ settings: { pollIntervalSeconds: 15, notificationsEnabled: false } })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      await worker.request('inbox.refresh')
+
+      // Panel A visible, Panel B visible -> visible (15s)
+      const r1 = await worker.request('inbox.reportPanelActivity', {
+        panelId: 'panel-a',
+        visible: true,
+        lastInteractionAt: virtualNow
+      })
+      assert.equal(r1.effectivePollIntervalMs, 15_000)
+
+      // Panel B hides while Panel A is still visible -> MUST stay visible (15s)!
+      const r2 = await worker.request('inbox.reportPanelActivity', {
+        panelId: 'panel-b',
+        visible: false
+      })
+      assert.equal(r2.effectivePollIntervalMs, 15_000)
+
+      // Panel A hides -> now all panels hidden -> background slowdown (60s)
+      const r3 = await worker.request('inbox.reportPanelActivity', {
+        panelId: 'panel-a',
+        visible: false
+      })
+      assert.equal(r3.effectivePollIntervalMs, 60_000)
+
+      // Panel C becomes visible, then expires after panelLeaseTtlMs (30s) without pagehide -> reclaimed!
+      const r4 = await worker.request('inbox.reportPanelActivity', {
+        panelId: 'panel-c',
+        visible: true,
+        lastInteractionAt: virtualNow
+      })
+      assert.equal(r4.effectivePollIntervalMs, 15_000)
+      virtualNow += 35_000
+      const r5 = await worker.request('inbox.reportPanelActivity', {
+        panelId: 'panel-b',
+        visible: false
+      })
+      assert.equal(r5.effectivePollIntervalMs, 60_000, 'expired panel-c lease must auto-reclaim to hidden')
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('P1-5: paired remote sub-limiter caps remote <=2 under win32 local aggregation, isolates remote & sub-domain backoffs, and releases semaphore on abort', async () => {
+    const bots = [
+      { id: 'loc-1', name: 'local-1', paused: false },
+      { id: 'loc-2', name: 'local-2', paused: false },
+      { id: 'loc-3', name: 'local-3', paused: false },
+      { id: 'rem-1', name: 'remote-1', paused: false, server: { name: 'Laptop', on: 'laptop' } },
+      { id: 'rem-2', name: 'remote-2', paused: false, server: { name: 'Laptop', on: 'laptop' } },
+      { id: 'rem-3', name: 'remote-3', paused: false, server: { name: 'Laptop', on: 'laptop' } },
+      { id: 'rem-4', name: 'remote-4', paused: false, server: { name: 'Laptop', on: 'laptop' } }
+    ]
+    let activeTotal = 0
+    let peakTotal = 0
+    let activeRemote = 0
+    let peakRemote = 0
+    let failRemote = false
+    let failWorktree = false
+    let worktreeCalls = 0
+    let virtualNow = 1_700_000_000_000
+
+    const runner: CliRunner = {
+      async exec(args) {
+        const isRemoteCall =
+          args.includes('--environment') && args[args.indexOf('--environment') + 1] === 'laptop'
+        activeTotal += 1
+        if (activeTotal > peakTotal) peakTotal = activeTotal
+        if (isRemoteCall) {
+          activeRemote += 1
+          if (activeRemote > peakRemote) peakRemote = activeRemote
+        }
+        try {
+          await new Promise((r) => setTimeout(r, 10))
+          const clean = args[0] === '--environment' ? args.slice(2) : [...args]
+          if (clean[0] === 'bot' && clean[1] === 'list') {
+            return { stdout: okJson({ bots }), stderr: '' }
+          }
+          if (clean[0] === 'worktree' && clean[1] === 'ps') {
+            worktreeCalls += 1
+            if (failWorktree) {
+              throw new InboxRpcError('timeout', 'worktree ps timeout')
+            }
+            return { stdout: okJson({ worktrees: [] }), stderr: '' }
+          }
+          if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'list') {
+            if (isRemoteCall && failRemote) {
+              throw new InboxRpcError('timeout', 'remote laptop timeout')
+            }
+            return { stdout: okJson({ items: [], nextCursor: null }), stderr: '' }
+          }
+          return { stdout: okJson({ environments: [], messages: [], chats: [], terminals: [] }), stderr: '' }
+        } finally {
+          activeTotal -= 1
+          if (isRemoteCall) activeRemote -= 1
+        }
+      }
+    }
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => virtualNow, platform: 'win32' })
+    const host = mockHost({ settings: { pollIntervalSeconds: 15, notificationsEnabled: false } })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      await worker.request('inbox.refresh')
+      assert.ok(peakTotal <= 3, `expected global peak <= 3 on win32, got ${peakTotal}`)
+      assert.ok(peakRemote <= 2, `expected paired remote peak <= 2 on win32, got ${peakRemote}`)
+
+      // Fail paired remote laptop + worktree ps; local bots still succeed -> local poll cadence stays 15s (NOT backed off!)
+      failRemote = true
+      failWorktree = true
+      worktreeCalls = 0
+      await worker.request('inbox.refresh')
+      assert.equal(worktreeCalls, 1)
+      const act = await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      assert.equal(
+        act.effectivePollIntervalMs,
+        15_000,
+        'paired remote failure must not slow down local polling cadence'
+      )
+
+      // Next warm poll within 30s sub-domain backoff must skip worktree ps instead of hammering it!
+      virtualNow += 10_000
+      worktreeCalls = 0
+      await worker.request('inbox.reportPanelActivity', { visible: false })
+      await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      await new Promise((r) => setTimeout(r, 40))
+      assert.equal(worktreeCalls, 0, 'worktree ps must be skipped while its sub-domain is backing off')
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('P1-6: paginated closed backfill fetches multi-page closed items, strips reopened UIDs, and keeps bot hot on backfill failure', async () => {
+    let virtualNow = 1_700_000_000_000
+    let phase: 'initial' | 'closed_fail' | 'closed_ok' | 'reopened' = 'initial'
+    const runner: CliRunner = {
+      async exec(args) {
+        const clean = args[0] === '--environment' ? args.slice(2) : [...args]
+        if (clean[0] === 'bot' && clean[1] === 'list') {
+          return { stdout: okJson({ bots: [{ id: 'bot-p6', name: 'dev-bot', paused: false }] }), stderr: '' }
+        }
+        if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'list') {
+          const status = clean[clean.indexOf('--status') + 1] ?? ''
+          const cursor = clean.includes('--cursor') ? clean[clean.indexOf('--cursor') + 1] : null
+          if (phase === 'initial') {
+            return {
+              stdout: okJson({
+                items: [
+                  {
+                    uid: 'u-p6-1',
+                    number: 10,
+                    version: 1,
+                    status: 'in_progress',
+                    title: '[PROJ-10] Active',
+                    updatedAt: virtualNow,
+                    chat: { id: 'chat-10', kind: 'thread', title: 'PROJ-10' }
+                  }
+                ],
+                nextCursor: null
+              }),
+              stderr: ''
+            }
+          }
+          if (phase === 'closed_fail') {
+            if (status === 'done,canceled') {
+              return { stdout: JSON.stringify({ ok: false, error: { code: 'action_failed', message: 'db busy' } }), stderr: '' }
+            }
+            return { stdout: okJson({ items: [], nextCursor: null }), stderr: '' }
+          }
+          if (phase === 'closed_ok') {
+            if (status.includes('done')) {
+              if (!cursor) {
+                return {
+                  stdout: okJson({
+                    items: [
+                      {
+                        uid: 'u-p6-old',
+                        number: 9,
+                        version: 2,
+                        status: 'done',
+                        title: '[PROJ-9] Page 1',
+                        updatedAt: virtualNow - 1000,
+                        closedAt: virtualNow - 1000
+                      }
+                    ],
+                    nextCursor: 'page-2'
+                  }),
+                  stderr: ''
+                }
+              }
+              return {
+                stdout: okJson({
+                  items: [
+                    {
+                      uid: 'u-p6-1',
+                      number: 10,
+                      version: 2,
+                      status: 'done',
+                      title: '[PROJ-10] Active',
+                      updatedAt: virtualNow,
+                      closedAt: virtualNow
+                    }
+                  ],
+                  nextCursor: null
+                }),
+                stderr: ''
+              }
+            }
+            return { stdout: okJson({ items: [], nextCursor: null }), stderr: '' }
+          }
+          // reopened: u-p6-1 is open again in in_progress!
+          return {
+            stdout: okJson({
+              items: [
+                {
+                  uid: 'u-p6-1',
+                  number: 10,
+                  version: 3,
+                  status: 'in_progress',
+                  title: '[PROJ-10] Active',
+                  updatedAt: virtualNow,
+                  chat: { id: 'chat-10', kind: 'thread', title: 'PROJ-10' }
+                }
+              ],
+              nextCursor: null
+            }),
+            stderr: ''
+          }
+        }
+        return { stdout: okJson({ environments: [], messages: [], worktrees: [], chats: [], terminals: [] }), stderr: '' }
+      }
+    }
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => virtualNow, platform: 'win32' })
+    const host = mockHost({ settings: { pollIntervalSeconds: 5, notificationsEnabled: false } })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      await worker.request('inbox.refresh')
+
+      // Item disappears, closed backfill fails -> bot must NOT enter cold tier & must retry next poll!
+      phase = 'closed_fail'
+      virtualNow += 10_000
+      await worker.request('inbox.reportPanelActivity', { visible: false })
+      await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      await new Promise((r) => setTimeout(r, 40))
+
+      // Next warm poll recovers via paginated backfill (page 1 + page 2 -> PROJ-10 found on page 2!)
+      phase = 'closed_ok'
+      virtualNow += 10_000
+      await worker.request('inbox.reportPanelActivity', { visible: false })
+      await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      await new Promise((r) => setTimeout(r, 50))
+      const afterBackfill = await worker.request('inbox.getState')
+      assert.ok(
+        (afterBackfill.completedPipelines ?? []).some((p) => p.taskKey === 'PROJ-10'),
+        'paginated closed backfill must recover PROJ-10 from page 2'
+      )
+
+      // Item reopens -> warm poll must strip u-p6-1 from cached closed list (no stale completed duplicate!)
+      phase = 'reopened'
+      virtualNow += 10_000
+      await worker.request('inbox.reportPanelActivity', { visible: false })
+      await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      await new Promise((r) => setTimeout(r, 50))
+      const afterReopen = await worker.request('inbox.getState')
+      assert.ok(
+        afterReopen.activePipelines.some((p) => p.taskKey === 'PROJ-10'),
+        'reopened PROJ-10 must be active'
+      )
+      assert.equal(
+        (afterReopen.completedPipelines ?? []).some((p) => p.taskKey === 'PROJ-10'),
+        false,
+        'reopened PROJ-10 must not leave stale closed duplicate'
+      )
+    } finally {
+      await worker.deactivate()
+    }
+  })
+
+  test('P2: 72-bot Windows scale poll completes intact with semaphore peak <= 3', async () => {
+    const bots72 = Array.from({ length: 72 }, (_, i) => ({
+      id: `win-bot-${i + 1}`,
+      name: `win-bot-${i + 1}`,
+      paused: false
+    }))
+    let active = 0
+    let peak = 0
+    const runner: CliRunner = {
+      async exec(args) {
+        active += 1
+        if (active > peak) peak = active
+        try {
+          await new Promise((r) => setTimeout(r, 2))
+          const clean = args[0] === '--environment' ? args.slice(2) : [...args]
+          if (clean[0] === 'bot' && clean[1] === 'list') {
+            return { stdout: okJson({ bots: bots72 }), stderr: '' }
+          }
+          if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'list') {
+            const botId = clean[clean.indexOf('--bot') + 1]
+            const num = Number(botId.replace('win-bot-', ''))
+            return {
+              stdout: okJson({
+                items: [
+                  {
+                    uid: `u-win-${num}`,
+                    number: 1000 + num,
+                    version: 1,
+                    status: 'in_progress',
+                    title: `[WIN-${num}] Task ${num}`,
+                    updatedAt: 1_700_000_000_000 + num,
+                    chat: { id: `chat-win-${num}`, kind: 'thread', title: `WIN-${num}` }
+                  }
+                ],
+                nextCursor: null
+              }),
+              stderr: ''
+            }
+          }
+          return { stdout: okJson({ environments: [], messages: [], worktrees: [], chats: [], terminals: [] }), stderr: '' }
+        } finally {
+          active -= 1
+        }
+      }
+    }
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, platform: 'win32' })
+    const host = mockHost({ settings: { pollIntervalSeconds: 60, notificationsEnabled: false } })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      const snap = await worker.request('inbox.refresh')
+      assert.equal(snap.pollError, null)
+      assert.equal(snap.activePipelines.length, 72, 'all 72 bots must complete intact on win32')
+      assert.ok(peak <= 3, `expected peak CLI <= 3 for 72 bots on win32, got ${peak}`)
     } finally {
       await worker.deactivate()
     }

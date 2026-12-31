@@ -26,18 +26,32 @@ export const MAX_TOKEN_CACHE_SHARDS = 4
 export const STORAGE_WRITE_BACKOFF_BASE_MS = 30_000
 export const STORAGE_WRITE_BACKOFF_MAX_MS = 10 * 60_000
 
-const SHARD_KEY_INFIX = '::shard:'
+const LEGACY_SHARD_INFIX = '::shard:'
+const SLOT_SHARD_INFIX_A = '::slot:a:shard:'
+const SLOT_SHARD_INFIX_B = '::slot:b:shard:'
+
+export type TokenCacheSlot = 'a' | 'b'
 
 export type ShardedTokenCacheManifest = {
   __orcaStorageSharded: 1
-  version: 1
+  version: 1 | 2
+  activeSlot?: TokenCacheSlot
+  generation?: number
   shardKeys: string[]
   updatedAt: number
 }
 
 export type TokenCacheBudgetWritePlan = {
+  /** Shard payload writes that MUST all succeed before committing `manifestWrite`. */
+  shardWrites: Array<{ key: string; value: JsonValue }>
+  /** Root key commit write (either flat object or manifest pointing to `nextSlot`). */
+  manifestWrite: { key: string; value: JsonValue }
+  /** Ordered convenience list: `[...shardWrites, manifestWrite]`. */
   writes: Array<{ key: string; value: JsonValue }>
+  /** Whitelisted inactive-slot & legacy shard keys safe to delete AFTER `manifestWrite` succeeds. */
   obsoleteShardKeys: string[]
+  activeSlot: TokenCacheSlot | null
+  generation: number
   stats: {
     totalEntries: number
     keptEntries: number
@@ -56,8 +70,57 @@ export function utf8JsonByteLength(value: unknown): number {
   return Buffer.from(serialized, 'utf8').length
 }
 
-export function buildTokenCacheShardKey(baseKey: string, shardIndex: number): string {
-  return `${baseKey}${SHARD_KEY_INFIX}${shardIndex}`
+export function buildTokenCacheShardKey(
+  baseKey: string,
+  shardIndex: number,
+  slot?: TokenCacheSlot
+): string {
+  if (slot === 'a') {
+    return `${baseKey}${SLOT_SHARD_INFIX_A}${shardIndex}`
+  }
+  if (slot === 'b') {
+    return `${baseKey}${SLOT_SHARD_INFIX_B}${shardIndex}`
+  }
+  return `${baseKey}${LEGACY_SHARD_INFIX}${shardIndex}`
+}
+
+/**
+ * Strict prefix & index whitelist for token-cache shard keys belonging to `baseKey`.
+ * Prevents a corrupted or tampered manifest from reading or deleting unrelated storage keys.
+ */
+export function isAllowedTokenCacheShardKey(baseKey: string, candidateKey: string): boolean {
+  if (!baseKey || !candidateKey) {
+    return false
+  }
+  for (const infix of [SLOT_SHARD_INFIX_A, SLOT_SHARD_INFIX_B, LEGACY_SHARD_INFIX]) {
+    const prefix = `${baseKey}${infix}`
+    if (!candidateKey.startsWith(prefix)) {
+      continue
+    }
+    const suffix = candidateKey.slice(prefix.length)
+    if (!/^\d+$/.test(suffix)) {
+      return false
+    }
+    const idx = Number(suffix)
+    return Number.isInteger(idx) && idx >= 0 && idx < MAX_TOKEN_CACHE_SHARDS
+  }
+  return false
+}
+
+export function enumerateSlotShardKeys(baseKey: string, slot: TokenCacheSlot): string[] {
+  const keys: string[] = []
+  for (let i = 0; i < MAX_TOKEN_CACHE_SHARDS; i++) {
+    keys.push(buildTokenCacheShardKey(baseKey, i, slot))
+  }
+  return keys
+}
+
+export function enumerateLegacyShardKeys(baseKey: string): string[] {
+  const keys: string[] = []
+  for (let i = 0; i < MAX_TOKEN_CACHE_SHARDS; i++) {
+    keys.push(buildTokenCacheShardKey(baseKey, i))
+  }
+  return keys
 }
 
 export function isShardedTokenCacheManifest(value: unknown): value is ShardedTokenCacheManifest {
@@ -98,27 +161,56 @@ export function extractLegacyTokenCacheEntries(
   return out
 }
 
+export type ReadShardedTokenCacheResult = {
+  cache: Record<string, TokenSummaryCacheEntry>
+  shardKeys: string[]
+  activeSlot: TokenCacheSlot | null
+  generation: number
+  isLegacyV1Sharded: boolean
+}
+
 /**
- * Reads a token summary cache stored either in the legacy single-key flat format
- * or in the sharded manifest + shard-key format.
+ * Reads a token summary cache stored either in the legacy single-key flat format,
+ * legacy v1 sharded format, or v2 dual-slot (A/B) sharded format.
+ * Only shard keys passing `isAllowedTokenCacheShardKey(baseKey, key)` are read.
  */
 export async function readShardedTokenCache(
   baseKey: string,
   storageGet: (key: string) => Promise<JsonValue | null>
-): Promise<{ cache: Record<string, TokenSummaryCacheEntry>; shardKeys: string[] }> {
+): Promise<ReadShardedTokenCacheResult> {
   const root = await storageGet(baseKey)
   if (!root || typeof root !== 'object' || Array.isArray(root)) {
-    return { cache: {}, shardKeys: [] }
+    return {
+      cache: {},
+      shardKeys: [],
+      activeSlot: null,
+      generation: 0,
+      isLegacyV1Sharded: false
+    }
   }
   if (!isShardedTokenCacheManifest(root)) {
     return {
       cache: extractLegacyTokenCacheEntries(root),
-      shardKeys: []
+      shardKeys: [],
+      activeSlot: null,
+      generation: 0,
+      isLegacyV1Sharded: false
     }
   }
 
+  const activeSlot: TokenCacheSlot | null =
+    root.activeSlot === 'a' || root.activeSlot === 'b' ? root.activeSlot : null
+  const generation =
+    typeof root.generation === 'number' && Number.isFinite(root.generation) && root.generation >= 0
+      ? Math.floor(root.generation)
+      : 0
+  const isLegacyV1Sharded = root.version !== 2 || activeSlot === null
+
+  const validShardKeys = root.shardKeys
+    .filter((k) => isAllowedTokenCacheShardKey(baseKey, k))
+    .slice(0, MAX_TOKEN_CACHE_SHARDS)
+
   const merged: Record<string, TokenSummaryCacheEntry> = {}
-  const validShardKeys = root.shardKeys.slice(0, MAX_TOKEN_CACHE_SHARDS * 2)
   for (const shardKey of validShardKeys) {
     const shardRaw = await storageGet(shardKey)
     if (!shardRaw || typeof shardRaw !== 'object' || Array.isArray(shardRaw)) {
@@ -132,16 +224,22 @@ export async function readShardedTokenCache(
   }
   return {
     cache: merged,
-    shardKeys: validShardKeys
+    shardKeys: validShardKeys,
+    activeSlot,
+    generation,
+    isLegacyV1Sharded
   }
 }
 
 /**
- * Plans writes for `inbox.tokenSummaryCache.v1` (and env-scoped variants) so every
- * persisted key stays strictly within `maxKeyBytes` (default 200 KiB UTF-8):
- * - If the flat record fits within `maxKeyBytes`, writes a single legacy-compatible key.
+ * Plans writes for `inbox.tokenSummaryCache.v1` (and env-scoped variants) using a
+ * dual-slot (A/B) atomic switch protocol so every persisted key stays strictly <= `maxKeyBytes`
+ * (default 200 KiB UTF-8) and partial shard failures NEVER corrupt the active slot:
+ * - If the flat record fits within `maxKeyBytes`, writes a single legacy-compatible key
+ *   and schedules cleanup of any whitelisted shard keys if previously sharded/dirty.
  * - Otherwise sorts entries by LRU (`lastAccessedAt` descending), packs them into
- *   <= `maxShards` shards each <= `shardTargetBytes`, and stores a tiny manifest in `baseKey`.
+ *   <= `maxShards` shards in the INACTIVE slot (`a` <-> `b`), and commits a v2 manifest
+ *   pointing to the new slot only after all shard writes succeed.
  */
 export function buildTokenCacheWritePlan(
   baseKey: string,
@@ -151,6 +249,9 @@ export function buildTokenCacheWritePlan(
     shardTargetBytes?: number
     maxShards?: number
     previousShardKeys?: readonly string[]
+    activeSlot?: TokenCacheSlot | null
+    generation?: number
+    sweepAllInactive?: boolean
     nowMs?: number
   } = {}
 ): TokenCacheBudgetWritePlan {
@@ -170,10 +271,32 @@ export function buildTokenCacheWritePlan(
     typeof options.maxShards === 'number' && Number.isFinite(options.maxShards)
       ? Math.max(1, Math.min(MAX_TOKEN_CACHE_SHARDS, Math.floor(options.maxShards)))
       : MAX_TOKEN_CACHE_SHARDS
-  const prevShards = new Set(options.previousShardKeys ?? [])
+
+  const currentSlot = options.activeSlot === 'a' || options.activeSlot === 'b' ? options.activeSlot : null
+  const prevGen =
+    typeof options.generation === 'number' && Number.isFinite(options.generation) && options.generation >= 0
+      ? Math.floor(options.generation)
+      : 0
+  const prevValidShards = (options.previousShardKeys ?? []).filter((k) =>
+    isAllowedTokenCacheShardKey(baseKey, k)
+  )
+  const hadPriorShards = prevValidShards.length > 0 || currentSlot !== null || options.sweepAllInactive === true
 
   const entries = Object.entries(cache).filter(([, v]) => isTokenCacheEntryLike(v))
   const totalEntries = entries.length
+
+  const buildFlatCleanupKeys = (): string[] => {
+    if (!hadPriorShards) {
+      return []
+    }
+    const set = new Set<string>(prevValidShards)
+    if (options.sweepAllInactive || currentSlot !== null) {
+      for (const k of enumerateSlotShardKeys(baseKey, 'a')) set.add(k)
+      for (const k of enumerateSlotShardKeys(baseKey, 'b')) set.add(k)
+      for (const k of enumerateLegacyShardKeys(baseKey)) set.add(k)
+    }
+    return Array.from(set).filter((k) => isAllowedTokenCacheShardKey(baseKey, k))
+  }
 
   // Fast path: flat legacy-compatible record fits within budget.
   const flatObj: Record<string, TokenSummaryCacheEntry> = {}
@@ -182,9 +305,14 @@ export function buildTokenCacheWritePlan(
   }
   const flatBytes = utf8JsonByteLength(flatObj)
   if (flatBytes <= maxKeyBytes) {
+    const manifestWrite = { key: baseKey, value: flatObj as unknown as JsonValue }
     return {
-      writes: [{ key: baseKey, value: flatObj as unknown as JsonValue }],
-      obsoleteShardKeys: Array.from(prevShards),
+      shardWrites: [],
+      manifestWrite,
+      writes: [manifestWrite],
+      obsoleteShardKeys: buildFlatCleanupKeys(),
+      activeSlot: null,
+      generation: prevGen + 1,
       stats: {
         totalEntries,
         keptEntries: totalEntries,
@@ -214,7 +342,6 @@ export function buildTokenCacheWritePlan(
     const entryPairBytes =
       utf8JsonByteLength(k) + 1 + utf8JsonByteLength(v) + (Object.keys(currentShard).length > 0 ? 1 : 0)
     if (entryPairBytes + 2 > shardTargetBytes) {
-      // Single pathological entry exceeds shard ceiling; drop to guarantee budget invariant.
       continue
     }
 
@@ -228,7 +355,6 @@ export function buildTokenCacheWritePlan(
       currentBytes = 2
     }
 
-    // Re-check exact byte cost for a fresh shard (no leading comma).
     const exactAddBytes =
       utf8JsonByteLength(k) + 1 + utf8JsonByteLength(v) + (Object.keys(currentShard).length > 0 ? 1 : 0)
     if (currentBytes + exactAddBytes > maxKeyBytes) {
@@ -247,9 +373,14 @@ export function buildTokenCacheWritePlan(
   if (shards.length <= 1) {
     const single = shards[0] ?? {}
     const singleBytes = utf8JsonByteLength(single)
+    const manifestWrite = { key: baseKey, value: single as unknown as JsonValue }
     return {
-      writes: [{ key: baseKey, value: single as unknown as JsonValue }],
-      obsoleteShardKeys: Array.from(prevShards),
+      shardWrites: [],
+      manifestWrite,
+      writes: [manifestWrite],
+      obsoleteShardKeys: buildFlatCleanupKeys(),
+      activeSlot: null,
+      generation: prevGen + 1,
       stats: {
         totalEntries,
         keptEntries,
@@ -261,24 +392,31 @@ export function buildTokenCacheWritePlan(
     }
   }
 
+  // Dual-slot switch: write to the INACTIVE slot so active slot stays untouched until manifest commits.
+  const nextSlot: TokenCacheSlot = currentSlot === 'a' ? 'b' : 'a'
+  const inactiveSlot: TokenCacheSlot = nextSlot === 'a' ? 'b' : 'a'
+  const nextGeneration = prevGen + 1
+
   const shardKeys: string[] = []
-  const writes: Array<{ key: string; value: JsonValue }> = []
+  const shardWrites: Array<{ key: string; value: JsonValue }> = []
   let peakBytes = 0
 
   for (let i = 0; i < shards.length; i++) {
-    const shardKey = buildTokenCacheShardKey(baseKey, i)
+    const shardKey = buildTokenCacheShardKey(baseKey, i, nextSlot)
     const shardVal = shards[i]
     const bytes = utf8JsonByteLength(shardVal)
     if (bytes > peakBytes) {
       peakBytes = bytes
     }
     shardKeys.push(shardKey)
-    writes.push({ key: shardKey, value: shardVal as unknown as JsonValue })
+    shardWrites.push({ key: shardKey, value: shardVal as unknown as JsonValue })
   }
 
   const manifest: ShardedTokenCacheManifest = {
     __orcaStorageSharded: 1,
-    version: 1,
+    version: 2,
+    activeSlot: nextSlot,
+    generation: nextGeneration,
     shardKeys,
     updatedAt: typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
   }
@@ -286,14 +424,39 @@ export function buildTokenCacheWritePlan(
   if (manifestBytes > peakBytes) {
     peakBytes = manifestBytes
   }
-  writes.push({ key: baseKey, value: manifest as unknown as JsonValue })
+  const manifestWrite = { key: baseKey, value: manifest as unknown as JsonValue }
 
-  const activeShardSet = new Set(shardKeys)
-  const obsoleteShardKeys = Array.from(prevShards).filter((k) => !activeShardSet.has(k))
+  // Build strict whitelist of obsolete keys: inactive slot + unused tail in nextSlot + legacy v1 shards.
+  const activeSet = new Set(shardKeys)
+  const obsoleteSet = new Set<string>()
+  for (const k of prevValidShards) {
+    if (!activeSet.has(k)) obsoleteSet.add(k)
+  }
+  if (hadPriorShards) {
+    for (const k of enumerateSlotShardKeys(baseKey, inactiveSlot)) {
+      obsoleteSet.add(k)
+    }
+    for (const k of enumerateLegacyShardKeys(baseKey)) {
+      obsoleteSet.add(k)
+    }
+  }
+  // Also sweep any tail shards in `nextSlot` beyond current `shards.length` if previously dirty.
+  if (options.sweepAllInactive) {
+    for (const k of enumerateSlotShardKeys(baseKey, nextSlot)) {
+      if (!activeSet.has(k)) obsoleteSet.add(k)
+    }
+  }
+  const obsoleteShardKeys = Array.from(obsoleteSet).filter((k) =>
+    isAllowedTokenCacheShardKey(baseKey, k)
+  )
 
   return {
-    writes,
+    shardWrites,
+    manifestWrite,
+    writes: [...shardWrites, manifestWrite],
     obsoleteShardKeys,
+    activeSlot: nextSlot,
+    generation: nextGeneration,
     stats: {
       totalEntries,
       keptEntries,
