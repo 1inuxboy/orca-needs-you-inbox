@@ -925,8 +925,8 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
   const dirtyWatermarksByEnv = new Map<string, CompletedReadWatermarks>()
 
   const isTransportOrHostError = (err: unknown): boolean => {
-    if (err instanceof InboxRpcError) {
-      return err.code === 'timeout' || err.code === 'unavailable'
+    if (err instanceof InboxRpcError && (err.code === 'timeout' || err.code === 'unavailable')) {
+      return true
     }
     const msg = err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase()
     return (
@@ -1686,6 +1686,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     let statusFilter = skipClosedInitially
       ? 'needs-you,in-progress,waiting'
       : 'needs-you,in-progress,waiting,done,canceled'
+    let hasMoreMainClosedCursor = false
 
     for (let page = 0; page < MAX_ITEM_LIST_PAGES; page++) {
       const timeoutMs = getRemainingTimeout()
@@ -1715,7 +1716,14 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         signal
       })
       if (!env.ok) {
-        throw new InboxRpcError('action_failed', env.error.message || env.error.code || 'item list failed')
+        const rawCode = typeof env.error.code === 'string' ? env.error.code.trim().toLowerCase() : ''
+        const rpcCode =
+          rawCode === 'timeout' || rawCode === 'etimedout' || rawCode === 'abort_err'
+            ? 'timeout'
+            : rawCode === 'unavailable' || rawCode === 'offline' || rawCode === 'network_error'
+              ? 'unavailable'
+              : 'action_failed'
+        throw new InboxRpcError(rpcCode, env.error.message || env.error.code || 'item list failed')
       }
       const pageItems = env.result?.items ?? []
       let allPageItemsAncientClosed = pageItems.length >= 100
@@ -1756,6 +1764,10 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           statusFilter = 'needs-you,in-progress,waiting'
           cursor = null
           continue
+        }
+        if (page === MAX_ITEM_LIST_PAGES - 1 && statusFilter.includes('done')) {
+          hasMoreMainClosedCursor = true
+          break
         }
         cursor = nextCursor
       } else {
@@ -1880,7 +1892,13 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       }
     }
 
-    return { needsYou, active, closed, refreshedClosed: true, needsClosedBackfill: false }
+    return {
+      needsYou,
+      active,
+      closed,
+      refreshedClosed: !hasMoreMainClosedCursor,
+      needsClosedBackfill: hasMoreMainClosedCursor
+    }
   }
 
   const fetchBotChats = async (
@@ -2409,6 +2427,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
       const remoteHostTransportFailures = new Set<string>()
       const remoteHostSuccesses = new Set<string>()
+      let coreTransportFailureCount = 0
 
       await mapWithConcurrency(botPollPlan.botsToPoll, effectiveConcurrency, async (bot) => {
         if (disposed || lifecycleController.signal.aborted || checkBudgetExceeded()) {
@@ -2485,8 +2504,12 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           if (pairedRemoteHostKey && isTransportOrHostError(err)) {
             remoteHostTransportFailures.add(pairedRemoteHostKey)
           } else {
-            // Isolate single-bot business failures so healthy bots on the same host are unaffected.
-            faultDomainBackoff.recordFailure(botBusinessDomainKey)
+            if (!pairedRemoteHostKey && isTransportOrHostError(err)) {
+              coreTransportFailureCount += 1
+            } else {
+              // Isolate single-bot business failures so healthy bots on the same host are unaffected.
+              faultDomainBackoff.recordFailure(botBusinessDomainKey)
+            }
           }
           if (checkBudgetExceeded() || signal.aborted) {
             budgetExceeded = true
@@ -3753,12 +3776,11 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         if (pollEnvEpoch !== envEpoch) {
           return currentSnapshot
         }
-        // Fault-domain isolation: in local aggregation mode, single paired-remote bot errors
-        // back off their own remote domain without penalizing the local polling cadence.
+        // Fault-domain isolation: only core transport/host failures, budget exhaustion, or
+        // total bot failure escalate the environment-wide poll backoff; single-bot business
+        // errors and per-bot backoff skips never slow down healthy bots in local or remote mode.
         const coreDomainFailed =
-          budgetExceeded ||
-          allBotsFailed ||
-          (isRemotePoll ? botErrors.length > 0 : localBotErrors.length > 0)
+          budgetExceeded || allBotsFailed || coreTransportFailureCount > 0
         if (!coreDomainFailed) {
           consecutivePollFailuresByEnv.delete(pollTargetEnv)
         } else {

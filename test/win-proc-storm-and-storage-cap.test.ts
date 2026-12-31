@@ -1032,7 +1032,65 @@ describe('P1-2..P1-6 & P2 regressions: dirty state, refresh merge, panel lease, 
     assert.equal(shardErrRes.status, 'incomplete')
     assert.equal(shardErrRes.allowWriteAndCleanup, false)
 
-    // 4. Clean not_found -> allowWriteAndCleanup=true
+    // 4. Tampered activeSlot ('a' -> 'b' while keeping slot A keys) -> incomplete & allowWriteAndCleanup=false (never flat fallback!)
+    const tamperedSlotManifest: JsonValue = {
+      __orcaStorageSharded: 1,
+      version: 2,
+      activeSlot: 'b',
+      generation: 1,
+      shardKeys: plan.shardWrites.map((w) => w.key),
+      updatedAt: 1_700_002_000_000
+    }
+    const tamperedSlotRes = await readShardedTokenCacheDetailed(STORAGE_KEY_TOKEN_CACHE, async (k) => {
+      if (k === STORAGE_KEY_TOKEN_CACHE) return { status: 'ok', value: tamperedSlotManifest }
+      const v = store.get(k)
+      return v === undefined ? { status: 'not_found' } : { status: 'ok', value: v }
+    })
+    assert.equal(tamperedSlotRes.status, 'incomplete')
+    assert.equal(tamperedSlotRes.allowWriteAndCleanup, false)
+
+    // 5. Mixed foreign key / duplicate / skipped index / malformed __orcaStorageSharded -> incomplete & allowWriteAndCleanup=false
+    for (const badManifest of [
+      {
+        __orcaStorageSharded: 1,
+        version: 2,
+        activeSlot: 'a',
+        generation: 1,
+        shardKeys: [plan.shardWrites[0].key, STORAGE_KEY_REPLIED],
+        updatedAt: 1_700_002_000_000
+      },
+      {
+        __orcaStorageSharded: 1,
+        version: 2,
+        activeSlot: 'a',
+        generation: 1,
+        shardKeys: [plan.shardWrites[0].key, plan.shardWrites[0].key],
+        updatedAt: 1_700_002_000_000
+      },
+      {
+        __orcaStorageSharded: 1,
+        version: 2,
+        activeSlot: 'a',
+        generation: 1,
+        shardKeys: [`${STORAGE_KEY_TOKEN_CACHE}::slot:a:shard:1`],
+        updatedAt: 1_700_002_000_000
+      },
+      {
+        __orcaStorageSharded: 'corrupt',
+        extra: { cacheKey: 'should-not-read-as-flat', fingerprint: 'x' }
+      }
+    ] as JsonValue[]) {
+      const badRes = await readShardedTokenCacheDetailed(STORAGE_KEY_TOKEN_CACHE, async (k) => {
+        if (k === STORAGE_KEY_TOKEN_CACHE) return { status: 'ok', value: badManifest }
+        const v = store.get(k)
+        return v === undefined ? { status: 'not_found' } : { status: 'ok', value: v }
+      })
+      assert.equal(badRes.status, 'incomplete')
+      assert.equal(badRes.allowWriteAndCleanup, false)
+      assert.equal(Object.keys(badRes.cache).length, 0, 'corrupt manifest must never fall back to flat entries')
+    }
+
+    // 6. Clean not_found -> allowWriteAndCleanup=true
     const emptyRes = await readShardedTokenCacheDetailed(STORAGE_KEY_TOKEN_CACHE, async () => ({
       status: 'not_found'
     }))
@@ -1225,6 +1283,112 @@ describe('P1-2..P1-6 & P2 regressions: dirty state, refresh merge, panel lease, 
       )
     } finally {
       await worker.deactivate()
+    }
+  })
+
+  test('P1-3c: direct remote single-bot business error does not escalate env global backoff, and JSON timeout/unavailable envelopes trigger paired host backoff', async () => {
+    let virtualNow = 1_700_000_000_000
+    // Part A: Direct remote targetEnvironment='desktop' with 1 business-failing bot + 1 healthy bot
+    const directRunner: CliRunner = {
+      async exec(args) {
+        const clean = args[0] === '--environment' ? args.slice(2) : [...args]
+        if (clean[0] === 'bot' && clean[1] === 'list') {
+          return {
+            stdout: okJson({
+              bots: [
+                { id: 'desk-bad', name: 'desk-bad', paused: false },
+                { id: 'desk-ok', name: 'desk-ok', paused: false }
+              ]
+            }),
+            stderr: ''
+          }
+        }
+        if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'list') {
+          const botId = clean[clean.indexOf('--bot') + 1]
+          if (botId === 'desk-bad') {
+            return {
+              stdout: JSON.stringify({ ok: false, error: { code: 'action_failed', message: 'bot busy' } }),
+              stderr: ''
+            }
+          }
+          return { stdout: okJson({ items: [], nextCursor: null }), stderr: '' }
+        }
+        return { stdout: okJson({ environments: [{ id: 'desktop', name: 'Desktop' }], messages: [], worktrees: [], chats: [], terminals: [] }), stderr: '' }
+      }
+    }
+    workerModule.setWorkerTestDeps({ cliRunner: directRunner, now: () => virtualNow, platform: 'win32' })
+    const hostA = mockHost({
+      settings: { pollIntervalSeconds: 15, notificationsEnabled: false, targetEnvironment: 'desktop' }
+    })
+    const workerA = await mountWorker(workerModule, { host: hostA })
+    try {
+      await workerA.request('inbox.refresh')
+      const actA = await workerA.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      assert.equal(
+        actA.effectivePollIntervalMs,
+        15_000,
+        'single-bot business error in direct remote mode must NOT escalate global env backoff'
+      )
+    } finally {
+      await workerA.deactivate()
+    }
+
+    // Part B: JSON envelope { ok: false, error: { code: 'timeout' | 'unavailable', message: 'rpc failed' } } triggers paired host backoff
+    let jsonCode: 'timeout' | 'unavailable' = 'timeout'
+    let returnJsonError = true
+    const polledRemoteBots: string[] = []
+    const pairedRunner: CliRunner = {
+      async exec(args) {
+        const clean = args[0] === '--environment' ? args.slice(2) : [...args]
+        if (clean[0] === 'bot' && clean[1] === 'list') {
+          return {
+            stdout: okJson({
+              bots: [
+                { id: 'r1', name: 'r1', paused: false, server: { name: 'Laptop', on: 'laptop' } },
+                { id: 'r2', name: 'r2', paused: false, server: { name: 'Laptop', on: 'laptop' } }
+              ]
+            }),
+            stderr: ''
+          }
+        }
+        if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'list') {
+          const botId = clean[clean.indexOf('--bot') + 1]
+          polledRemoteBots.push(botId)
+          if (returnJsonError && botId === 'r1') {
+            return {
+              stdout: JSON.stringify({ ok: false, error: { code: jsonCode, message: 'rpc failed' } }),
+              stderr: ''
+            }
+          }
+          return { stdout: okJson({ items: [], nextCursor: null }), stderr: '' }
+        }
+        return { stdout: okJson({ environments: [], messages: [], worktrees: [], chats: [], terminals: [] }), stderr: '' }
+      }
+    }
+    workerModule.setWorkerTestDeps({ cliRunner: pairedRunner, now: () => virtualNow, platform: 'win32' })
+    const hostB = mockHost({ settings: { pollIntervalSeconds: 5, notificationsEnabled: false } })
+    const workerB = await mountWorker(workerModule, { host: hostB })
+    try {
+      for (const code of ['timeout', 'unavailable'] as const) {
+        jsonCode = code
+        returnJsonError = true
+        await workerB.request('inbox.refresh')
+        // Next warm poll 10s later (inside 30s host backoff) must skip BOTH r1 and r2 on laptop!
+        returnJsonError = false
+        polledRemoteBots.length = 0
+        virtualNow += 10_000
+        await workerB.request('inbox.reportPanelActivity', { visible: false })
+        await workerB.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+        await new Promise((r) => setTimeout(r, 40))
+        assert.equal(
+          polledRemoteBots.length,
+          0,
+          `JSON error code=${code} must preserve transport classification and trigger paired host backoff`
+        )
+        virtualNow += 35_000
+      }
+    } finally {
+      await workerB.deactivate()
     }
   })
 
@@ -1498,46 +1662,44 @@ describe('P1-2..P1-6 & P2 regressions: dirty state, refresh merge, panel lease, 
       assert.ok(botListCalls >= 1, 'warm poll must actually execute')
       assert.equal(worktreeCalls, 0, 'worktree ps must be skipped while its sub-domain is backing off')
 
-      // Real abort/timeout cancellation mid-poll releases semaphore slots cleanly (no deadlock on next poll!)
+      // Real abort/timeout cancellation mid-poll releases semaphore slots cleanly on the SAME worker instance!
       failRemote = false
       failWorktree = false
-      const slowAbortRunner: CliRunner = {
+      let abortMode = true
+      const sameWorkerRunner: CliRunner = {
         async exec(args, opts) {
           const clean = args[0] === '--environment' ? args.slice(2) : [...args]
           if (clean[0] === 'bot' && clean[1] === 'list') {
             return { stdout: okJson({ bots }), stderr: '' }
           }
           if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'list') {
-            return await new Promise((resolve, reject) => {
-              const onAbort = () => reject(new InboxRpcError('timeout', 'aborted'))
-              if (opts.signal?.aborted) return onAbort()
-              opts.signal?.addEventListener('abort', onAbort, { once: true })
-            })
+            if (abortMode) {
+              return await new Promise((resolve, reject) => {
+                const onAbort = () => reject(new InboxRpcError('timeout', 'aborted'))
+                if (opts.signal?.aborted) return onAbort()
+                opts.signal?.addEventListener('abort', onAbort, { once: true })
+              })
+            }
+            return { stdout: okJson({ items: [], nextCursor: null }), stderr: '' }
           }
           return { stdout: okJson({ environments: [], messages: [], worktrees: [], chats: [], terminals: [] }), stderr: '' }
         }
       }
       await worker.deactivate()
       workerModule.setWorkerTestDeps({
-        cliRunner: slowAbortRunner,
+        cliRunner: sameWorkerRunner,
         now: () => virtualNow,
         platform: 'win32',
-        pollTotalBudgetMs: 40
+        pollTotalBudgetMs: 60
       })
       const abortWorker = await mountWorker(workerModule, { host })
       try {
         const abortedSnap = await abortWorker.request('inbox.refresh')
         assert.ok(abortedSnap.pollError, 'budget abort must surface pollError')
-        // Re-run with healthy runner: if semaphore leaked, this would hang!
-        await abortWorker.deactivate()
-        workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => virtualNow, platform: 'win32' })
-        const recoverWorker = await mountWorker(workerModule, { host })
-        try {
-          const okSnap = await recoverWorker.request('inbox.refresh')
-          assert.equal(okSnap.pollError, null, 'post-abort poll must complete cleanly without semaphore leak')
-        } finally {
-          await recoverWorker.deactivate()
-        }
+        // Re-run on the SAME worker instance: if semaphore leaked, this would hang or timeout!
+        abortMode = false
+        const okSnap = await abortWorker.request('inbox.refresh')
+        assert.equal(okSnap.pollError, null, 'post-abort poll on SAME worker must complete cleanly without semaphore leak')
       } finally {
         await abortWorker.deactivate()
       }
@@ -1807,6 +1969,42 @@ describe('P1-2..P1-6 & P2 regressions: dirty state, refresh merge, panel lease, 
       assert.ok(
         (snap2.completedPipelines ?? []).some((p) => p.taskKey === 'PROJ-20'),
         'PROJ-20 from done,canceled page 2 must appear in completedPipelines'
+      )
+
+      // Now exercise 5-page unfinished cursor overflow path (closed_overflow):
+      // Re-open u-pg-1 briefly, then close into 5-page overflow -> must hit 5 pages and keep bot hot (full status on next warm poll)!
+      closedPhase = 'open'
+      await worker.request('inbox.refresh')
+      closedPhase = 'closed_overflow'
+      doneOnlyPagesFetched = 0
+      virtualNow += 10_000
+      await worker.request('inbox.reportPanelActivity', { visible: false })
+      await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      await new Promise((r) => setTimeout(r, 60))
+      assert.equal(doneOnlyPagesFetched, 5, 'overflow backfill must paginate all 5 pages')
+
+      // Next warm poll must NOT treat closed cache as complete (must query mixed status including done,canceled!)
+      let sawMixedWithDoneOnNextWarm = false
+      const origExec2 = runner.exec.bind(runner)
+      runner.exec = async (args, opts) => {
+        const clean = args[0] === '--environment' ? args.slice(2) : [...args]
+        if (clean[0] === 'bot' && clean[1] === 'item' && clean[2] === 'list') {
+          const status = clean[clean.indexOf('--status') + 1] ?? ''
+          if (status.includes('needs-you') && status.includes('done')) {
+            sawMixedWithDoneOnNextWarm = true
+          }
+        }
+        return origExec2(args, opts)
+      }
+      closedPhase = 'closed_2pages'
+      virtualNow += 10_000
+      await worker.request('inbox.reportPanelActivity', { visible: false })
+      await worker.request('inbox.reportPanelActivity', { visible: true, lastInteractionAt: virtualNow })
+      await new Promise((r) => setTimeout(r, 60))
+      assert.equal(
+        sawMixedWithDoneOnNextWarm,
+        true,
+        'unfinished 5-page cursor must keep needsClosedBackfill=true so next warm poll does not skip done,canceled'
       )
     } finally {
       await worker.deactivate()

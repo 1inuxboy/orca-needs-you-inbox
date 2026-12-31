@@ -178,10 +178,79 @@ export type ReadShardedTokenCacheResult = {
   isLegacyV1Sharded: boolean
 }
 
+function hasShardedManifestMarker(value: unknown): boolean {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    '__orcaStorageSharded' in (value as Record<string, unknown>)
+  )
+}
+
+function validateCanonicalManifestShardKeys(
+  baseKey: string,
+  root: Record<string, unknown>
+):
+  | { ok: true; activeSlot: TokenCacheSlot | null; generation: number; isLegacyV1Sharded: boolean; shardKeys: string[] }
+  | { ok: false } {
+  if (root.__orcaStorageSharded !== 1) {
+    return { ok: false }
+  }
+  const version = root.version
+  if (version !== 1 && version !== 2) {
+    return { ok: false }
+  }
+  if (!Array.isArray(root.shardKeys) || root.shardKeys.length === 0 || root.shardKeys.length > MAX_TOKEN_CACHE_SHARDS) {
+    return { ok: false }
+  }
+  if (!root.shardKeys.every((k): k is string => typeof k === 'string' && k.length > 0)) {
+    return { ok: false }
+  }
+
+  let activeSlot: TokenCacheSlot | null = null
+  let isLegacyV1Sharded = false
+  if (version === 2) {
+    if (root.activeSlot !== 'a' && root.activeSlot !== 'b') {
+      return { ok: false }
+    }
+    activeSlot = root.activeSlot
+  } else {
+    if (root.activeSlot !== undefined) {
+      return { ok: false }
+    }
+    isLegacyV1Sharded = true
+  }
+
+  // Every shard key must match the exact canonical contiguous sequence 0..N-1 for this slot (no foreign, cross-slot, duplicate, or skipped keys).
+  for (let i = 0; i < root.shardKeys.length; i++) {
+    const expectedKey =
+      version === 2
+        ? buildTokenCacheShardKey(baseKey, i, activeSlot!)
+        : buildTokenCacheShardKey(baseKey, i)
+    if (root.shardKeys[i] !== expectedKey) {
+      return { ok: false }
+    }
+  }
+
+  const generation =
+    typeof root.generation === 'number' && Number.isFinite(root.generation) && root.generation >= 0
+      ? Math.floor(root.generation)
+      : 0
+
+  return {
+    ok: true,
+    activeSlot,
+    generation,
+    isLegacyV1Sharded,
+    shardKeys: [...root.shardKeys]
+  }
+}
+
 /**
  * Detailed reader distinguishing `not_found` vs `read_error` vs `incomplete` shards.
- * When `allowWriteAndCleanup` is `false` (root read error, missing shard, or shard read error),
- * callers MUST NOT overwrite or delete any shard/manifest keys, protecting the on-disk active slot.
+ * When `allowWriteAndCleanup` is `false` (root read error, malformed/tampered manifest,
+ * missing shard, or shard read error), callers MUST NOT overwrite or delete any shard/manifest
+ * keys and MUST NOT fall back to treating a sharded marker object as a flat cache.
  */
 export async function readShardedTokenCacheDetailed(
   baseKey: string,
@@ -222,7 +291,7 @@ export async function readShardedTokenCacheDetailed(
       isLegacyV1Sharded: false
     }
   }
-  if (!isShardedTokenCacheManifest(root)) {
+  if (!hasShardedManifestMarker(root)) {
     return {
       status: 'ok',
       allowWriteAndCleanup: true,
@@ -234,30 +303,20 @@ export async function readShardedTokenCacheDetailed(
     }
   }
 
-  const activeSlot: TokenCacheSlot | null =
-    root.activeSlot === 'a' || root.activeSlot === 'b' ? root.activeSlot : null
-  const generation =
-    typeof root.generation === 'number' && Number.isFinite(root.generation) && root.generation >= 0
-      ? Math.floor(root.generation)
-      : 0
-  const isLegacyV1Sharded = root.version !== 2 || activeSlot === null
-
-  const validShardKeys = root.shardKeys
-    .filter((k) => isAllowedTokenCacheShardKey(baseKey, k))
-    .slice(0, MAX_TOKEN_CACHE_SHARDS)
-
-  if (validShardKeys.length === 0) {
+  const validated = validateCanonicalManifestShardKeys(baseKey, root as Record<string, unknown>)
+  if (!validated.ok) {
     return {
       status: 'incomplete',
       allowWriteAndCleanup: false,
       cache: {},
       shardKeys: [],
-      activeSlot,
-      generation,
-      isLegacyV1Sharded
+      activeSlot: null,
+      generation: 0,
+      isLegacyV1Sharded: false
     }
   }
 
+  const { activeSlot, generation, isLegacyV1Sharded, shardKeys: validShardKeys } = validated
   const merged: Record<string, TokenSummaryCacheEntry> = {}
   let hadShardErrorOrMissing = false
   for (const shardKey of validShardKeys) {
