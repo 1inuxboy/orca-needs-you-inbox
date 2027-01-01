@@ -19,6 +19,7 @@
 | 接力链节点切换 | `.relay-node[data-action="select-node"]` | 切换下方 `.node-inspector` 检视棒次，不跳转离开收件箱且保留全部未提交草稿 |
 | 打开节点会话 | `.open-chat-btn[data-action="open-chat"]`（远端含 `data-environment`） | 调用 `inbox.openChat` → `orca bot chats open <chatId> --bot <botId> --focus`（远端自动附带 `--environment <server.on>`） |
 | Worker 聚焦与降级 | `[data-action="focus-worker"]`、`[data-action="open-worker-coordinator"]` | 活跃 Worker 直达终端/Worktree；已结束或已清理 Worker 打开所属非 Home 协调会话（远端自动透传 `data-environment`） |
+| 历史子 Worker 折叠 | `[data-action="toggle-worker-pods"][data-worker-scope-key]` | 节点下已结束子 Worker `> 2` 条时在树首行折叠较早历史并提示失败数；支持展开/收起、跨区保持展开态与焦点保留 |
 | 审批表单与一键批复 | `[data-action="quick-reply"]`、`textarea[data-draft-uid]`、`[data-action="submit-reply"]` | 调用 `inbox.submitReply`（`bot item show` 乐观锁 + `agent send` 投递 + `bot chats open` 唤醒 + `agent read` 对账，远端全程透传 `--environment <server.on>`） |
 | Token 诊断与规则沉淀 | `[data-action="toggle-token-drawer"]`、`[data-action="open-agents-md-modal"]` | 懒加载 `inbox.getTokenDiagnosis`，支持一键拉起优化会话与 `AGENTS.md` Diff 预览原子直写 |
 
