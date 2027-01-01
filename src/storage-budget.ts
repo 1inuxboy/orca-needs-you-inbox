@@ -650,7 +650,7 @@ function stripPipelineHeavyFields<T extends ActivePipelineItem | CompletedPipeli
 /**
  * Guarantees `inbox.cachedSnapshot.v1` fits strictly within `maxBytes`
  * (default 200 KiB UTF-8) via priority-preserving progressive trimming:
- * `items` (Needs You) > `activePipelines` > `completedPipelines`.
+ * `items` (Needs You) > `activePipelines` > `waitingPipelines` > `completedPipelines`.
  */
 export function enforceSnapshotStorageBudget(
   snapshot: InboxSnapshot,
@@ -692,9 +692,12 @@ export function enforceSnapshotStorageBudget(
     }
   }
 
-  // Stage 3: Strip heavy outputMarkdown from active pipelines.
+  // Stage 3: Strip heavy outputMarkdown from waiting & active pipelines.
   candidate = {
     ...candidate,
+    waitingPipelines: stripPipelineHeavyFields(candidate.waitingPipelines ?? [], {
+      stripOutputMarkdown: true
+    }),
     activePipelines: stripPipelineHeavyFields(candidate.activePipelines ?? [], {
       stripOutputMarkdown: true
     })
@@ -730,13 +733,28 @@ export function enforceSnapshotStorageBudget(
     }
   }
 
-  // Stage 5: Strip summaries & trim activePipelines.
+  // Stage 5: Strip summaries & trim waitingPipelines, then activePipelines.
   candidate = {
     ...candidate,
+    waitingPipelines: stripPipelineHeavyFields(candidate.waitingPipelines ?? [], {
+      stripOutputMarkdown: true,
+      stripSummaries: true
+    }),
     activePipelines: stripPipelineHeavyFields(candidate.activePipelines ?? [], {
       stripOutputMarkdown: true,
       stripSummaries: true
     })
+  }
+  if (utf8JsonByteLength(candidate) <= safeBudget) {
+    return candidate
+  }
+
+  while ((candidate.waitingPipelines?.length ?? 0) > 0 && utf8JsonByteLength(candidate) > safeBudget) {
+    const nextLen = Math.floor((candidate.waitingPipelines?.length ?? 0) / 2)
+    candidate = {
+      ...candidate,
+      waitingPipelines: (candidate.waitingPipelines ?? []).slice(0, nextLen)
+    }
   }
   if (utf8JsonByteLength(candidate) <= safeBudget) {
     return candidate

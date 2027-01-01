@@ -165,6 +165,7 @@ export function ensureSafeInboxSnapshot(
     return {
       items: [],
       activePipelines: [],
+      waitingPipelines: [],
       completedPipelines: [],
       lastSyncedAt: null,
       pollError: null,
@@ -203,14 +204,17 @@ export function ensureSafeInboxSnapshot(
     }
   }
 
-  const activePipelines: ActivePipelineItem[] = []
-  if (Array.isArray(obj.activePipelines)) {
-    for (const rawPipe of obj.activePipelines) {
+  const sanitizeActivePipelineList = (rawList: unknown): ActivePipelineItem[] => {
+    const out: ActivePipelineItem[] = []
+    if (!Array.isArray(rawList)) {
+      return out
+    }
+    for (const rawPipe of rawList) {
       if (!rawPipe || typeof rawPipe !== 'object' || Array.isArray(rawPipe)) {
         continue
       }
       const pipeRec = rawPipe as Record<string, unknown>
-      activePipelines.push({
+      out.push({
         ...(pipeRec as unknown as ActivePipelineItem),
         updatedAt: toFiniteNumberOrNull(pipeRec.updatedAt) ?? 0,
         relayChain: normalizeRelayChainArray(pipeRec.relayChain) ?? [],
@@ -222,7 +226,11 @@ export function ensureSafeInboxSnapshot(
           : []
       })
     }
+    return out
   }
+
+  const activePipelines = sanitizeActivePipelineList(obj.activePipelines)
+  const waitingPipelines = sanitizeActivePipelineList(obj.waitingPipelines)
 
   const completedPipelines: CompletedPipelineItem[] = []
   if (Array.isArray(obj.completedPipelines)) {
@@ -247,6 +255,7 @@ export function ensureSafeInboxSnapshot(
   const assembled: InboxSnapshot = {
     items,
     activePipelines,
+    waitingPipelines,
     completedPipelines,
     lastSyncedAt: toFiniteNumberOrNull(obj.lastSyncedAt),
     pollError: typeof obj.pollError === 'string' ? obj.pollError : null,
@@ -1396,9 +1405,71 @@ function shortPollReason(reason: string): string {
   return singleLine.length > 80 ? `${singleLine.slice(0, 77)}...` : singleLine
 }
 
+export function toLegacyCompatibleSnapshot(snapshot: InboxSnapshot): InboxSnapshot {
+  const waiting = snapshot.waitingPipelines ?? []
+  if (waiting.length === 0) {
+    return snapshot
+  }
+  const seenKeys = new Set<string>()
+  const mergedActive: ActivePipelineItem[] = []
+  for (const pipe of snapshot.activePipelines ?? []) {
+    if (!seenKeys.has(pipe.pipelineKey)) {
+      seenKeys.add(pipe.pipelineKey)
+      mergedActive.push(pipe)
+    }
+  }
+  for (const pipe of waiting) {
+    if (!seenKeys.has(pipe.pipelineKey)) {
+      seenKeys.add(pipe.pipelineKey)
+      mergedActive.push(pipe)
+    }
+  }
+  mergedActive.sort((a, b) => {
+    if (b.updatedAt !== a.updatedAt) {
+      return b.updatedAt - a.updatedAt
+    }
+    return a.pipelineKey.localeCompare(b.pipelineKey)
+  })
+  return {
+    ...snapshot,
+    activePipelines: mergedActive,
+    waitingPipelines: waiting
+  }
+}
+
+export function isStaticWaitingPipeline(pipe: ActivePipelineItem): boolean {
+  if (pipe.status !== 'waiting') {
+    return false
+  }
+  if ((pipe.workerPods ?? []).some((p) => p.status === 'running')) {
+    return false
+  }
+  if (
+    (pipe.relayChain ?? []).some((n) => {
+      if ((n.workerPods ?? []).some((p) => p.status === 'running')) {
+        return true
+      }
+      // Historical terminal nodes (done/canceled) with no running child workers are not active work.
+      if (n.itemStatus === 'done' || n.itemStatus === 'canceled') {
+        return false
+      }
+      return (
+        n.visualState === 'working' ||
+        n.visualState === 'waiting_owner' ||
+        n.itemStatus === 'in_progress' ||
+        n.itemStatus === 'needs_you'
+      )
+    })
+  ) {
+    return false
+  }
+  return true
+}
+
 export function computeStatusBarState(snapshot: InboxSnapshot): StatusBarState {
   const count = snapshot.items.length
   const activeCount = snapshot.activePipelines?.length ?? 0
+  const waitingCount = snapshot.waitingPipelines?.length ?? 0
   if (snapshot.pollError !== null) {
     return {
       id: STATUS_BAR_ITEM_ID,
@@ -1409,6 +1480,15 @@ export function computeStatusBarState(snapshot: InboxSnapshot): StatusBarState {
     }
   }
   if (count === 0) {
+    if (activeCount > 0 && waitingCount > 0) {
+      return {
+        id: STATUS_BAR_ITEM_ID,
+        text: `Needs You: 0 · ${activeCount} 运行中 · ${waitingCount} 等待中`,
+        icon: 'bell',
+        tone: 'neutral',
+        tooltip: `Needs You: 0 · 正在执行 ${activeCount} · 等待中 ${waitingCount}`
+      }
+    }
     if (activeCount > 0) {
       return {
         id: STATUS_BAR_ITEM_ID,
@@ -1416,6 +1496,15 @@ export function computeStatusBarState(snapshot: InboxSnapshot): StatusBarState {
         icon: 'bell',
         tone: 'neutral',
         tooltip: `Needs You: 0 · 正在执行 ${activeCount} 条跨 Bot 链路`
+      }
+    }
+    if (waitingCount > 0) {
+      return {
+        id: STATUS_BAR_ITEM_ID,
+        text: `Needs You: 0 · ${waitingCount} 等待中`,
+        icon: 'bell',
+        tone: 'neutral',
+        tooltip: `Needs You: 0 · 正在执行 0 · 等待中 ${waitingCount}`
       }
     }
     return {
@@ -1434,12 +1523,13 @@ export function computeStatusBarState(snapshot: InboxSnapshot): StatusBarState {
     )
   )
   const activeSuffix = activeCount > 0 ? ` · Active Pipelines: ${activeCount}` : ''
+  const waitingSuffix = waitingCount > 0 ? ` · 等待中 ${waitingCount}` : ''
   return {
     id: STATUS_BAR_ITEM_ID,
     text: `Needs You: ${count}`,
     icon: 'bell',
     tone: count >= 5 ? 'danger' : 'warning',
-    tooltip: `Pending (${count}): ${botNames.join(', ')}${activeSuffix}`
+    tooltip: `Pending (${count}): ${botNames.join(', ')}${activeSuffix}${waitingSuffix}`
   }
 }
 
@@ -1515,6 +1605,10 @@ export function truncateSnapshotForCache(snapshot: InboxSnapshot): InboxSnapshot
     ...pipe,
     relayChain: truncateRelayChainForCache(pipe.relayChain) ?? []
   }))
+  const waiting = (snapshot.waitingPipelines ?? []).slice(0, MAX_CACHED_PIPELINES).map((pipe) => ({
+    ...pipe,
+    relayChain: truncateRelayChainForCache(pipe.relayChain) ?? []
+  }))
   const completed = (snapshot.completedPipelines ?? [])
     .slice(0, MAX_COMPLETED_PIPELINES)
     .map((pipe) => ({
@@ -1534,6 +1628,7 @@ export function truncateSnapshotForCache(snapshot: InboxSnapshot): InboxSnapshot
       ...(item.relayChain ? { relayChain: truncateRelayChainForCache(item.relayChain) } : {})
     })),
     activePipelines: pipelines,
+    waitingPipelines: waiting,
     completedPipelines: completed,
     partialWarnings: [...(snapshot.partialWarnings ?? [])]
   }
@@ -1939,6 +2034,233 @@ export function doRepoIdentitiesConflict(
     }
   }
   return false
+}
+
+export type ParsedPipelineDisambiguator =
+  | { kind: 'repo'; value: string; repoKeys: string[] }
+  | { kind: 'scope'; value: string; repoKeys: [] }
+
+export function parsePipelineKeyDisambiguator(
+  pipelineKey: string | null | undefined
+): ParsedPipelineDisambiguator | null {
+  if (!pipelineKey) {
+    return null
+  }
+  const base = pipelineKey.includes(':item:')
+    ? pipelineKey.slice(0, pipelineKey.indexOf(':item:'))
+    : pipelineKey
+  const atIdx = base.lastIndexOf('@')
+  if (atIdx <= 0) {
+    return null
+  }
+  const rawTag = base.slice(atIdx + 1).trim().toLowerCase()
+  if (!rawTag) {
+    return null
+  }
+  if (rawTag.startsWith('scope:')) {
+    const val = rawTag.slice('scope:'.length).trim()
+    return val ? { kind: 'scope', value: val, repoKeys: [] } : null
+  }
+  if (rawTag.startsWith('repo:')) {
+    const val = rawTag.slice('repo:'.length).trim()
+    if (!val) {
+      return null
+    }
+    const repoKeys = new Set<string>()
+    if (
+      val.startsWith('repo-full:') ||
+      val.startsWith('repo-owner:') ||
+      val.startsWith('repo-slug:') ||
+      val.startsWith('repo-id:')
+    ) {
+      repoKeys.add(val)
+    } else if (val.includes('/')) {
+      const parts = val.split('/').filter(Boolean)
+      if (parts.length >= 3) {
+        const host = parts[parts.length - 3]
+        const owner = parts[parts.length - 2]
+        const slug = parts[parts.length - 1]
+        repoKeys.add(`repo-full:${host}/${owner}/${slug}`)
+        repoKeys.add(`repo-owner:${owner}/${slug}`)
+        repoKeys.add(`repo-slug:${slug}`)
+      } else if (parts.length === 2) {
+        const owner = parts[0]
+        const slug = parts[1]
+        repoKeys.add(`repo-owner:${owner}/${slug}`)
+        repoKeys.add(`repo-slug:${slug}`)
+      }
+    } else {
+      repoKeys.add(`repo-slug:${val}`)
+    }
+    return { kind: 'repo', value: val, repoKeys: Array.from(repoKeys) }
+  }
+  return null
+}
+
+function hasExplicitSameRepoMatch(
+  reposA: ReadonlySet<string>,
+  reposB: ReadonlySet<string>
+): boolean {
+  if (reposA.size === 0 || reposB.size === 0) {
+    return false
+  }
+  if (doRepoIdentitiesConflict(reposA, reposB)) {
+    return false
+  }
+  for (const key of reposA) {
+    if (reposB.has(key)) {
+      return true
+    }
+  }
+  return false
+}
+
+export function extractCardRepoIdentityKeys(card: {
+  pipelineKey?: string | null
+  title?: string | null
+  context?: string | null
+  externalLinks?: ReadonlyArray<{ url?: string | null }>
+  relayChain?: ReadonlyArray<{
+    links?: ReadonlyArray<{ url?: string | null }>
+    handoffSummary?: string | null
+    outputMarkdown?: string | null
+    workerPods?: ReadonlyArray<{ worktreeId?: string | null }>
+  }>
+  workerPods?: ReadonlyArray<{ worktreeId?: string | null }>
+}): Set<string> {
+  const keys = new Set<string>()
+  const disambiguator = parsePipelineKeyDisambiguator(card.pipelineKey)
+  if (disambiguator?.kind === 'repo') {
+    for (const k of disambiguator.repoKeys) {
+      keys.add(k)
+    }
+  }
+  const links: Array<{ url?: string | null }> = [...(card.externalLinks ?? [])]
+  const texts: Array<string | null | undefined> = [card.title, card.context]
+  const worktreeIds: string[] = []
+  for (const wp of card.workerPods ?? []) {
+    if (wp.worktreeId) worktreeIds.push(wp.worktreeId)
+  }
+  for (const node of card.relayChain ?? []) {
+    if (node.links) links.push(...node.links)
+    texts.push(node.handoffSummary, node.outputMarkdown)
+    for (const wp of node.workerPods ?? []) {
+      if (wp.worktreeId) worktreeIds.push(wp.worktreeId)
+    }
+  }
+  for (const k of extractRepoIdentityKeys({ links, texts })) {
+    keys.add(k)
+  }
+  for (const wtId of worktreeIds) {
+    for (const k of extractRepoIdentityKeys({ worktreeId: wtId })) {
+      keys.add(k)
+    }
+  }
+  return keys
+}
+
+function collectNonHomeCardChatIds(card: {
+  chatId?: string | null
+  currentChatId?: string | null
+  isHomeChat?: boolean
+  relayChain?: ReadonlyArray<{
+    chatId?: string | null
+    isHomeChat?: boolean
+  }>
+}): Set<string> {
+  const out = new Set<string>()
+  if (card.isHomeChat !== true) {
+    const rawPrimary = card.chatId ?? card.currentChatId
+    if (typeof rawPrimary === 'string' && rawPrimary.trim()) {
+      const cid = normalizeChatId(rawPrimary)
+      if (cid) out.add(cid)
+    }
+  }
+  for (const node of card.relayChain ?? []) {
+    if (node.isHomeChat !== true && typeof node.chatId === 'string' && node.chatId.trim()) {
+      const cid = normalizeChatId(node.chatId)
+      if (cid) out.add(cid)
+    }
+  }
+  return out
+}
+
+export function isPreservedPipelineSupersededByUpperNeeds(
+  card: {
+    pipelineKey: string
+    taskKey: string | null
+    title: string
+    currentBotId?: string | null
+    currentChatId?: string | null
+    itemNumber?: number | null
+    externalLinks?: ReadonlyArray<{ url?: string | null }>
+    relayChain?: ReadonlyArray<{
+      chatId?: string | null
+      isHomeChat?: boolean
+      links?: ReadonlyArray<{ url?: string | null }>
+      handoffSummary?: string | null
+      outputMarkdown?: string | null
+      workerPods?: ReadonlyArray<{ worktreeId?: string | null }>
+    }>
+    workerPods?: ReadonlyArray<{ worktreeId?: string | null }>
+  },
+  upperItems: readonly InboxItem[]
+): boolean {
+  if (upperItems.length === 0) {
+    return false
+  }
+  const cardRepoKeys = extractCardRepoIdentityKeys(card)
+  const cardChatIds = collectNonHomeCardChatIds(card)
+  const cardBotId = card.currentBotId?.trim() || null
+  const cardItemNum =
+    typeof card.itemNumber === 'number' && Number.isFinite(card.itemNumber) ? card.itemNumber : null
+
+  return upperItems.some((item) => {
+    const itemPKey = item.pipelineKey ?? `needs:${item.uid}`
+    const itemPKeys = new Set<string>([itemPKey])
+    const suffixIdx = itemPKey.indexOf(':item:')
+    if (suffixIdx > 0) {
+      itemPKeys.add(itemPKey.slice(0, suffixIdx))
+    }
+    const itemRepoKeys = extractCardRepoIdentityKeys(item)
+    if (doRepoIdentitiesConflict(itemRepoKeys, cardRepoKeys)) {
+      return false
+    }
+
+    if (itemPKeys.has(card.pipelineKey)) {
+      return true
+    }
+
+    const sameTaskKey =
+      Boolean(item.taskKey) && Boolean(card.taskKey) && item.taskKey === card.taskKey
+    if (!sameTaskKey) {
+      return false
+    }
+
+    // Different pipelineKeys sharing only a bare taskKey require explicit same-repo
+    // OR same-item/same-non-home-chat ownership evidence (never supersede on one-sided repo info).
+    if (hasExplicitSameRepoMatch(itemRepoKeys, cardRepoKeys)) {
+      return true
+    }
+    if (
+      cardBotId &&
+      item.botId &&
+      cardBotId === item.botId &&
+      cardItemNum !== null &&
+      typeof item.number === 'number' &&
+      Number.isFinite(item.number) &&
+      cardItemNum === item.number
+    ) {
+      return true
+    }
+    const itemChatIds = collectNonHomeCardChatIds(item)
+    for (const cid of cardChatIds) {
+      if (itemChatIds.has(cid)) {
+        return true
+      }
+    }
+    return false
+  })
 }
 
 function pickPrimaryRepoDisambiguator(repoKeys: ReadonlySet<string>): string | null {
@@ -4663,7 +4985,7 @@ export function buildRelayChain(params: {
       visualState = 'waiting_owner'
     } else if (
       hasRunningPod ||
-      hasWorkingSession ||
+      (hasWorkingSession && itemStatus !== 'done' && itemStatus !== 'canceled') ||
       (isLastHop && params.isTailWorking && itemStatus !== 'waiting' && itemStatus !== 'done' && itemStatus !== 'canceled')
     ) {
       visualState = 'working'
@@ -5381,6 +5703,7 @@ export function aggregateDualZoneState(params: {
 }): {
   items: InboxItem[]
   activePipelines: ActivePipelineItem[]
+  waitingPipelines: ActivePipelineItem[]
   completedPipelines: CompletedPipelineItem[]
 } {
   const { botsByScopeKey, botsById, botsByNameLower } = buildBotLookupMaps(params.bots)
@@ -7411,11 +7734,18 @@ export function aggregateDualZoneState(params: {
     const anyNodeWorking =
       anyRunningPod || relayChain.some((n) => n.visualState === 'working')
 
+    const hasOpenInProgressItem = cluster.openEntries.some(
+      (o) => o.rawItem.status === 'in_progress'
+    )
+    const frontlineStatus = frontlineNode?.itemStatus ?? frontlineCand.rawItem.status
     const status: ActivePipelineStatus = anyRunningPod
       ? 'worker_running'
       : anyNodeWorking
         ? 'working'
-        : (frontlineNode?.itemStatus ?? frontlineCand.rawItem.status) === 'waiting'
+        : frontlineStatus === 'waiting' ||
+            (!hasOpenInProgressItem &&
+              cluster.openEntries.length > 0 &&
+              cluster.openEntries.every((o) => o.rawItem.status === 'waiting'))
           ? 'waiting'
           : 'in_progress'
 
@@ -9914,9 +10244,20 @@ export function aggregateDualZoneState(params: {
     }
   }
 
+  const runningPipelines: ActivePipelineItem[] = []
+  const waitingPipelines: ActivePipelineItem[] = []
+  for (const pipe of activePipelines) {
+    if (isStaticWaitingPipeline(pipe)) {
+      waitingPipelines.push(pipe)
+    } else {
+      runningPipelines.push(pipe)
+    }
+  }
+
   return {
     items: finalItems,
-    activePipelines,
+    activePipelines: runningPipelines,
+    waitingPipelines,
     completedPipelines: finalCompleted
   }
 }
@@ -9924,6 +10265,7 @@ export function aggregateDualZoneState(params: {
 export function annotateSharedSessionsAcrossPipelines(params: {
   items: InboxItem[]
   activePipelines: ActivePipelineItem[]
+  waitingPipelines?: ActivePipelineItem[]
   completedPipelines: CompletedPipelineItem[]
   chatTitleByChatId?: ReadonlyMap<string, string>
   knownChatItems?: ReadonlyArray<{
@@ -9979,6 +10321,14 @@ export function annotateSharedSessionsAcrossPipelines(params: {
       params.activePipelines[i] = { ...p, relayChain: cleanChain }
     }
   }
+  const waitingList = params.waitingPipelines ?? []
+  for (let i = 0; i < waitingList.length; i++) {
+    const p = waitingList[i]
+    const cleanChain = stripSharedNodeFlags(p.relayChain)
+    if (cleanChain !== p.relayChain) {
+      waitingList[i] = { ...p, relayChain: cleanChain }
+    }
+  }
   for (let i = 0; i < params.completedPipelines.length; i++) {
     const p = params.completedPipelines[i]
     const cleanChain = stripSharedNodeFlags(p.relayChain)
@@ -9991,6 +10341,9 @@ export function annotateSharedSessionsAcrossPipelines(params: {
   // so `worker.ts` & `panel` never overwrite distinct per-card Token badges under the same key.
   const reservedLowerKeys = new Set<string>()
   for (const p of params.activePipelines) {
+    reservedLowerKeys.add(p.pipelineKey)
+  }
+  for (const p of waitingList) {
     reservedLowerKeys.add(p.pipelineKey)
   }
   for (const p of params.completedPipelines) {
@@ -10029,7 +10382,7 @@ export function annotateSharedSessionsAcrossPipelines(params: {
 
   type CardEntry = {
     cardKey: string
-    zone: 'needs' | 'active' | 'completed'
+    zone: 'needs' | 'active' | 'waiting' | 'completed'
     idx: number
     pipelineKey: string
     taskKey: string | null
@@ -10089,6 +10442,31 @@ export function annotateSharedSessionsAcrossPipelines(params: {
       getLinks: () => params.activePipelines[i].externalLinks,
       setLinks: (next) => {
         params.activePipelines[i] = { ...params.activePipelines[i], externalLinks: next }
+      }
+    })
+  }
+  for (let i = 0; i < waitingList.length; i++) {
+    const p = waitingList[i]
+    if (!p.relayChain || p.relayChain.length === 0) {
+      continue
+    }
+    cards.push({
+      cardKey: `waiting:${p.pipelineKey}`,
+      zone: 'waiting',
+      idx: i,
+      pipelineKey: p.pipelineKey,
+      taskKey: p.taskKey,
+      ownItemTitleTaskKey: extractItemOwnTaskKey(p.title),
+      cardItemNumber:
+        typeof p.itemNumber === 'number' && Number.isFinite(p.itemNumber) ? p.itemNumber : null,
+      updatedAt: p.updatedAt,
+      getChain: () => waitingList[i].relayChain,
+      setChain: (next) => {
+        waitingList[i] = { ...waitingList[i], relayChain: next }
+      },
+      getLinks: () => waitingList[i].externalLinks,
+      setLinks: (next) => {
+        waitingList[i] = { ...waitingList[i], externalLinks: next }
       }
     })
   }

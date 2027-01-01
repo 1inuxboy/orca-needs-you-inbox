@@ -308,17 +308,20 @@ function describeModelTier(tier) {
 
 /**
  * @param {unknown} raw
- * @returns {{ active?: boolean; completed?: boolean } | null}
+ * @returns {{ active?: boolean; waiting?: boolean; completed?: boolean } | null}
  */
 function parseCollapsedZonesPayload(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null
   }
   const obj = /** @type {Record<string, unknown>} */ (raw)
-  /** @type {{ active?: boolean; completed?: boolean }} */
+  /** @type {{ active?: boolean; waiting?: boolean; completed?: boolean }} */
   const out = {}
   if (typeof obj.active === 'boolean') {
     out.active = obj.active
+  }
+  if (typeof obj.waiting === 'boolean') {
+    out.waiting = obj.waiting
   }
   if (typeof obj.completed === 'boolean') {
     out.completed = obj.completed
@@ -341,7 +344,7 @@ function getBrowserLocalStorage() {
 }
 
 /**
- * @returns {{ active?: boolean; completed?: boolean } | null}
+ * @returns {{ active?: boolean; waiting?: boolean; completed?: boolean } | null}
  */
 function readLocalCollapsedZones() {
   try {
@@ -360,7 +363,7 @@ function readLocalCollapsedZones() {
 }
 
 /**
- * @param {{ active: boolean; completed: boolean }} zones
+ * @param {{ active: boolean; waiting: boolean; completed: boolean }} zones
  */
 function writeLocalCollapsedZones(zones) {
   try {
@@ -730,7 +733,7 @@ function doesNodeMatchApprovalItem(node, approvalItem) {
  * AC-04 Frontline Focus Priority:
  * For `needs` cards: card's own approvalItem node first; otherwise
  * waiting_owner (needs_you) > working / active child Worker > in_progress > most downstream waiting > tail
- * @param {'needs' | 'active' | 'completed'} zone
+ * @param {'needs' | 'active' | 'waiting' | 'completed'} zone
  * @param {readonly RelayNode[]} chain
  * @param {InboxItem | null} [approvalItem]
  * @returns {string | null}
@@ -875,7 +878,7 @@ function renderAvatarHtml(node, avatarsByBotId, size) {
  * @param {{
  *   orcaApi: PanelBridgeLike
  *   onRender?: (html: string) => void
- *   onScrollToZone?: (zone: 'needs' | 'active' | 'completed', info: { empty: boolean }) => void
+ *   onScrollToZone?: (zone: 'needs' | 'active' | 'waiting' | 'completed', info: { empty: boolean }) => void
  *   now?: () => number
  *   retryDelaysMs?: readonly number[]
  * }} options
@@ -902,17 +905,19 @@ export function createPanelController(options) {
   let inFlightStateSyncPromise = null
 
   const initialLocalZones = readLocalCollapsedZones()
-  /** @type {{ active: boolean; completed: boolean }} */
+  /** @type {{ active: boolean; waiting: boolean; completed: boolean }} */
   const collapsedZones = {
     active: initialLocalZones?.active ?? false,
+    waiting: initialLocalZones?.waiting ?? false,
     completed: initialLocalZones?.completed ?? false
   }
-  /** @type {Set<'active' | 'completed'>} */
+  /** @type {Set<'active' | 'waiting' | 'completed'>} */
   const userTouchedZones = new Set()
 
   function persistCollapsedZones() {
     const payload = {
       active: Boolean(collapsedZones.active),
+      waiting: Boolean(collapsedZones.waiting),
       completed: Boolean(collapsedZones.completed)
     }
     writeLocalCollapsedZones(payload)
@@ -1114,6 +1119,12 @@ export function createPanelController(options) {
         }
       }
     }
+    for (const pipe of snap.waitingPipelines ?? []) {
+      if (pipe.currentBotId && pipe.currentBotId.toLowerCase() !== 'worker') ids.add(pipe.currentBotId)
+      for (const n of pipe.relayChain ?? []) {
+        if (n.botId && n.botId.toLowerCase() !== 'worker') ids.add(n.botId)
+      }
+    }
     for (const pipe of snap.completedPipelines ?? []) {
       if (
         !resolveRemoteServerMeta(pipe.server) &&
@@ -1207,6 +1218,11 @@ export function createPanelController(options) {
               : it
           }),
           activePipelines: snapshot.activePipelines.map((p) =>
+            p.pipelineKey === pipelineKey && buildTokenBadgeSignature(p.tokenBadge) !== freshSig
+              ? { ...p, tokenBadge: detail.badge }
+              : p
+          ),
+          waitingPipelines: (snapshot.waitingPipelines ?? []).map((p) =>
             p.pipelineKey === pipelineKey && buildTokenBadgeSignature(p.tokenBadge) !== freshSig
               ? { ...p, tokenBadge: detail.badge }
               : p
@@ -1618,12 +1634,24 @@ export function createPanelController(options) {
   }
 
   /**
-   * @param {InboxSnapshot} next
+   * @param {InboxSnapshot} rawNext
    */
-  function applySnapshot(next) {
-    if (!isValidSnapshotObject(next)) {
+  function applySnapshot(rawNext) {
+    if (!isValidSnapshotObject(rawNext)) {
       return
     }
+    const waitingPipelines = Array.isArray(rawNext.waitingPipelines) ? rawNext.waitingPipelines : []
+    const waitingKeys = new Set(waitingPipelines.map((p) => p.pipelineKey))
+    const next =
+      waitingKeys.size > 0
+        ? {
+            ...rawNext,
+            activePipelines: (rawNext.activePipelines ?? []).filter(
+              (p) => !waitingKeys.has(p.pipelineKey)
+            ),
+            waitingPipelines
+          }
+        : rawNext
     snapshotEpoch++
     /** @type {Map<string, PipelineTokenBadgeSummary | null>} */
     const nextBadgesByKey = new Map()
@@ -1632,6 +1660,9 @@ export function createPanelController(options) {
       nextBadgesByKey.set(pKey, item.tokenBadge ?? null)
     }
     for (const pipe of next.activePipelines ?? []) {
+      nextBadgesByKey.set(pipe.pipelineKey, pipe.tokenBadge ?? null)
+    }
+    for (const pipe of next.waitingPipelines ?? []) {
       nextBadgesByKey.set(pipe.pipelineKey, pipe.tokenBadge ?? null)
     }
     for (const pipe of next.completedPipelines ?? []) {
@@ -1685,7 +1716,7 @@ export function createPanelController(options) {
   }
 
   /**
-   * @param {'needs' | 'active' | 'completed'} zone
+   * @param {'needs' | 'active' | 'waiting' | 'completed'} zone
    * @param {string} cardKey
    * @param {readonly RelayNode[]} chain
    * @param {InboxItem | null} [approvalItem]
@@ -1746,6 +1777,7 @@ export function createPanelController(options) {
   /**
    * @param {number} pendingCount
    * @param {number} activeCount
+   * @param {number} waitingCount
    * @param {number} completedCount
    * @param {number} pollIntervalSeconds
    * @param {boolean} disableControls
@@ -1754,6 +1786,7 @@ export function createPanelController(options) {
   function renderTelemetryBar(
     pendingCount,
     activeCount,
+    waitingCount,
     completedCount,
     pollIntervalSeconds,
     disableControls
@@ -1799,6 +1832,14 @@ export function createPanelController(options) {
             data-zone="active"
             title="展开并定位到正在执行分组"
           >🔵 ${activeCount} 正在执行</button>
+          <span class="telemetry-dot" aria-hidden="true">·</span>
+          <button
+            type="button"
+            class="telemetry-pill ${waitingCount > 0 ? 'tone-waiting' : 'tone-muted'}"
+            data-action="jump-zone"
+            data-zone="waiting"
+            title="展开并定位到等待中分组"
+          >⏳ ${waitingCount} 等待中</button>
           <span class="telemetry-dot" aria-hidden="true">·</span>
           <button
             type="button"
@@ -2601,12 +2642,20 @@ export function createPanelController(options) {
           badge = badge ?? matchActive.tokenBadge ?? null
           zoneLabel = '🔵 正在执行'
         } else {
-          const matchDone = (snap.completedPipelines ?? []).find((p) => p.pipelineKey === pipelineKey)
-          if (matchDone) {
-            title = title || matchDone.title
-            taskKey = taskKey || matchDone.taskKey || null
-            badge = badge ?? matchDone.tokenBadge ?? null
-            zoneLabel = '🟢 已完成'
+          const matchWaiting = (snap.waitingPipelines ?? []).find((p) => p.pipelineKey === pipelineKey)
+          if (matchWaiting) {
+            title = title || matchWaiting.title
+            taskKey = taskKey || matchWaiting.taskKey || null
+            badge = badge ?? matchWaiting.tokenBadge ?? null
+            zoneLabel = '⏳ 等待中'
+          } else {
+            const matchDone = (snap.completedPipelines ?? []).find((p) => p.pipelineKey === pipelineKey)
+            if (matchDone) {
+              title = title || matchDone.title
+              taskKey = taskKey || matchDone.taskKey || null
+              badge = badge ?? matchDone.tokenBadge ?? null
+              zoneLabel = '🟢 已完成'
+            }
           }
         }
       }
@@ -4417,6 +4466,58 @@ export function createPanelController(options) {
   }
 
   /**
+   * @param {ActivePipelineItem} pipe
+   * @param {number} nowMs
+   * @returns {string}
+   */
+  function renderWaitingCardHtml(pipe, nowMs) {
+    const cardKey = `waiting:${pipe.pipelineKey}`
+    const chain = pipe.relayChain ?? []
+    const { selectedNode, selectedIdx } = resolveSelectedNode('waiting', cardKey, chain)
+    const cleanTitle = cleanDisplayTitle(pipe.title, pipe.taskKey)
+    const taskBadge = pipe.taskKey
+      ? `<span class="task-badge tone-waiting">${escapeHtml(pipe.taskKey)}</span>`
+      : ''
+    const numHtml =
+      pipe.itemNumber !== null ? `<span class="item-num">#${pipe.itemNumber}</span>` : ''
+    const tokenBadgeHtml = renderTokenHealthBadgeHtml(cardKey, pipe.pipelineKey, pipe.tokenBadge)
+    const tokenDrawerHtml = openTokenDrawerByCardKey[cardKey]
+      ? renderTokenDrawerHtml(cardKey, openTokenDrawerByCardKey[cardKey], pipe.tokenBadge)
+      : ''
+
+    return `
+      <article class="inbox-card card-waiting" data-card-key="${escapeHtml(cardKey)}">
+        <div class="card-header">
+          <div class="card-header-top">
+            <div class="card-badges">
+              ${taskBadge}
+              ${numHtml}
+              <span class="card-status-meta tone-waiting">等待中 · ${escapeHtml(formatRelativeTime(pipe.updatedAt, nowMs))}</span>
+            </div>
+            ${tokenBadgeHtml}
+          </div>
+          <h3 class="card-title">${escapeHtml(cleanTitle)}</h3>
+        </div>
+        ${renderRelayChainHtml(cardKey, chain, selectedNode?.nodeId ?? null)}
+        ${
+          selectedNode
+            ? renderNodeInspectorHtml({
+                node: selectedNode,
+                chain,
+                hopIndex: selectedIdx,
+                totalHops: chain.length,
+                nowMs,
+                pipelineKey: pipe.pipelineKey,
+                tokenBadge: pipe.tokenBadge
+              })
+            : ''
+        }
+        ${tokenDrawerHtml}
+      </article>
+    `
+  }
+
+  /**
    * @param {CompletedPipelineItem} pipe
    * @param {number} nowMs
    * @returns {string}
@@ -4488,6 +4589,7 @@ export function createPanelController(options) {
       snapshot.pollError === null &&
       snapshot.items.length === 0 &&
       (snapshot.activePipelines?.length ?? 0) === 0 &&
+      (snapshot.waitingPipelines?.length ?? 0) === 0 &&
       (snapshot.completedPipelines?.length ?? 0) === 0
 
     const currentSec = snapshot?.pollIntervalSeconds ?? 15
@@ -4495,7 +4597,7 @@ export function createPanelController(options) {
     if ((snapshot === null && loadError === null) || (isInitialUnsynced && loadError === null)) {
       return `
         <div class="panel-container">
-          ${renderTelemetryBar(0, 0, 0, currentSec, true)}
+          ${renderTelemetryBar(0, 0, 0, 0, currentSec, true)}
           <div class="skeleton-card"><div class="sk-line sk-w60"></div><div class="sk-line sk-w90"></div><div class="sk-line sk-w75"></div></div>
           <div class="skeleton-card"><div class="sk-line sk-w50"></div><div class="sk-line sk-w85"></div></div>
         </div>
@@ -4506,7 +4608,7 @@ export function createPanelController(options) {
       const detail = loadError?.message ?? ''
       return `
         <div class="panel-container">
-          ${renderTelemetryBar(0, 0, 0, currentSec, false)}
+          ${renderTelemetryBar(0, 0, 0, 0, currentSec, false)}
           <div class="callout tone-danger">
             <div class="callout-title">权限未就绪或环境受限</div>
             <div class="callout-body">请在 Settings → Plugins 中确认已启用 Needs You Inbox 并授权所需权限，同时确保本机 orca CLI 可用。${detail ? `（${escapeHtml(detail)}）` : ''}</div>
@@ -4520,13 +4622,14 @@ export function createPanelController(options) {
       snapshot !== null &&
       snapshot.items.length === 0 &&
       (snapshot.activePipelines?.length ?? 0) === 0 &&
+      (snapshot.waitingPipelines?.length ?? 0) === 0 &&
       (snapshot.completedPipelines?.length ?? 0) === 0 &&
       isPermissionOrUnavailable(null, snapshot.pollError)
     ) {
       const detail = snapshot.pollError ?? ''
       return `
         <div class="panel-container">
-          ${renderTelemetryBar(0, 0, 0, currentSec, false)}
+          ${renderTelemetryBar(0, 0, 0, 0, currentSec, false)}
           <div class="callout tone-danger">
             <div class="callout-title">权限未就绪或环境受限</div>
             <div class="callout-body">请在 Settings → Plugins 中确认已启用 Needs You Inbox 并授权所需权限，同时确保本机 orca CLI 可用。${detail ? `（${escapeHtml(detail)}）` : ''}</div>
@@ -4539,7 +4642,7 @@ export function createPanelController(options) {
     if (snapshot === null && loadError !== null) {
       return `
         <div class="panel-container">
-          ${renderTelemetryBar(0, 0, 0, currentSec, false)}
+          ${renderTelemetryBar(0, 0, 0, 0, currentSec, false)}
           <div class="callout tone-danger">
             <div class="callout-title">收件箱加载失败</div>
             <div class="callout-body">${escapeHtml(loadError.message)}</div>
@@ -4552,6 +4655,10 @@ export function createPanelController(options) {
     const snap = /** @type {InboxSnapshot} */ (snapshot)
     const items = sortItemsDesc(snap.items ?? [])
     const activePipelines = [...(snap.activePipelines ?? [])].sort((a, b) => {
+      if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
+      return a.pipelineKey.localeCompare(b.pipelineKey)
+    })
+    const waitingPipelines = [...(snap.waitingPipelines ?? [])].sort((a, b) => {
       if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt
       return a.pipelineKey.localeCompare(b.pipelineKey)
     })
@@ -4595,14 +4702,17 @@ export function createPanelController(options) {
       : ''
 
     const allZero =
-      items.length === 0 && activePipelines.length === 0 && completedPipelines.length === 0
+      items.length === 0 &&
+      activePipelines.length === 0 &&
+      waitingPipelines.length === 0 &&
+      completedPipelines.length === 0
     const emptyHtml =
       allZero && !snap.pollError
         ? `
           <div class="empty-state">
             <div class="empty-icon">🤖</div>
             <div class="empty-title">全员待命</div>
-            <div class="empty-desc">暂无待拍板、正在执行或近 7 天已完成的任务链路。后台每 ${snap.pollIntervalSeconds} 秒自动巡检。</div>
+            <div class="empty-desc">暂无待拍板、正在执行、等待中或近 7 天已完成的任务链路。后台每 ${snap.pollIntervalSeconds} 秒自动巡检。</div>
             <button type="button" class="btn btn-xs btn-outline" data-action="refresh" ${isRefreshing ? 'disabled' : ''}>手动刷新</button>
           </div>
         `
@@ -4645,6 +4755,33 @@ export function createPanelController(options) {
         `
         : ''
 
+    const isWaitingCollapsed = Boolean(collapsedZones.waiting)
+    const waitingSection =
+      waitingPipelines.length > 0
+        ? `
+          <section class="zone-section ${isWaitingCollapsed ? 'is-collapsed' : ''}" id="zone-waiting" data-zone-section="waiting">
+            <h2 class="zone-heading">
+              <button
+                type="button"
+                class="zone-toggle-btn"
+                data-action="toggle-zone"
+                data-zone="waiting"
+                aria-expanded="${isWaitingCollapsed ? 'false' : 'true'}"
+                aria-controls="zone-cards-waiting"
+              >
+                <span class="zone-chevron" aria-hidden="true">${isWaitingCollapsed ? '▸' : '▾'}</span>
+                <span>⏳ 等待中 (${waitingPipelines.length})</span>
+              </button>
+            </h2>
+            ${
+              isWaitingCollapsed
+                ? ''
+                : `<div class="zone-cards" id="zone-cards-waiting">${waitingPipelines.map((p) => renderWaitingCardHtml(p, nowMs)).join('')}</div>`
+            }
+          </section>
+        `
+        : ''
+
     const isCompletedCollapsed = Boolean(collapsedZones.completed)
     const completedSection =
       completedPipelines.length > 0
@@ -4677,6 +4814,7 @@ export function createPanelController(options) {
         ${renderTelemetryBar(
           items.length,
           activePipelines.length,
+          waitingPipelines.length,
           completedPipelines.length,
           snap.pollIntervalSeconds,
           false
@@ -4687,6 +4825,7 @@ export function createPanelController(options) {
         ${emptyHtml}
         ${needsSection}
         ${activeSection}
+        ${waitingSection}
         ${completedSection}
         ${
           viewportToast
@@ -4742,7 +4881,9 @@ export function createPanelController(options) {
           }
         }
         try {
-          const next = await orcaApi.plugin.request('inbox.getState')
+          const next = await orcaApi.plugin.request('inbox.getState', {
+            supportsWaitingZone: true
+          })
           if (disposed || snapshotEpoch !== startEpoch) {
             return
           }
@@ -4807,7 +4948,9 @@ export function createPanelController(options) {
     }
     notifyRender()
     try {
-      const next = await orcaApi.plugin.request('inbox.refresh')
+      const next = await orcaApi.plugin.request('inbox.refresh', {
+        supportsWaitingZone: true
+      })
       if (disposed) return
       isRefreshing = false
       if (!isValidSnapshotObject(next)) {
@@ -4914,6 +5057,10 @@ export function createPanelController(options) {
               collapsedZones.active = storedZones.active
               changed = true
             }
+            if (!userTouchedZones.has('waiting') && typeof storedZones.waiting === 'boolean') {
+              collapsedZones.waiting = storedZones.waiting
+              changed = true
+            }
             if (!userTouchedZones.has('completed') && typeof storedZones.completed === 'boolean') {
               collapsedZones.completed = storedZones.completed
               changed = true
@@ -4943,10 +5090,10 @@ export function createPanelController(options) {
     refresh,
 
     /**
-     * @param {'active' | 'completed'} zone
+     * @param {'active' | 'waiting' | 'completed'} zone
      */
     toggleZone(zone) {
-      if (zone !== 'active' && zone !== 'completed') {
+      if (zone !== 'active' && zone !== 'waiting' && zone !== 'completed') {
         return
       }
       userTouchedZones.add(zone)
@@ -4956,7 +5103,7 @@ export function createPanelController(options) {
     },
 
     /**
-     * @param {'needs' | 'active' | 'completed'} zone
+     * @param {'needs' | 'active' | 'waiting' | 'completed'} zone
      */
     jumpToZone(zone) {
       isIntervalMenuOpen = false
@@ -4965,11 +5112,19 @@ export function createPanelController(options) {
           ? (snapshot?.items?.length ?? 0)
           : zone === 'active'
             ? (snapshot?.activePipelines?.length ?? 0)
-            : (snapshot?.completedPipelines?.length ?? 0)
+            : zone === 'waiting'
+              ? (snapshot?.waitingPipelines?.length ?? 0)
+              : (snapshot?.completedPipelines?.length ?? 0)
 
       if (count <= 0) {
         const label =
-          zone === 'needs' ? '待你拍板' : zone === 'active' ? '正在执行' : '已完成'
+          zone === 'needs'
+            ? '待你拍板'
+            : zone === 'active'
+              ? '正在执行'
+              : zone === 'waiting'
+                ? '等待中'
+                : '已完成'
         actionNotice = {
           tone: 'neutral',
           message: `当前暂无「${label}」事项`
@@ -4982,7 +5137,7 @@ export function createPanelController(options) {
       if (actionNotice?.tone === 'neutral') {
         actionNotice = null
       }
-      if ((zone === 'active' || zone === 'completed') && collapsedZones[zone]) {
+      if ((zone === 'active' || zone === 'waiting' || zone === 'completed') && collapsedZones[zone]) {
         userTouchedZones.add(zone)
         collapsedZones[zone] = false
         persistCollapsedZones()
@@ -5070,7 +5225,7 @@ export function createPanelController(options) {
       if (!snapshot) {
         return
       }
-      /** @type {'needs' | 'active' | 'completed'} */
+      /** @type {'needs' | 'active' | 'waiting' | 'completed'} */
       let zone = 'active'
       /** @type {readonly RelayNode[]} */
       let chain = []
@@ -5086,6 +5241,10 @@ export function createPanelController(options) {
         zone = 'active'
         const pKey = cardKey.slice('active:'.length)
         chain = snapshot.activePipelines.find((p) => p.pipelineKey === pKey)?.relayChain ?? []
+      } else if (cardKey.startsWith('waiting:')) {
+        zone = 'waiting'
+        const pKey = cardKey.slice('waiting:'.length)
+        chain = (snapshot.waitingPipelines ?? []).find((p) => p.pipelineKey === pKey)?.relayChain ?? []
       } else if (cardKey.startsWith('completed:')) {
         zone = 'completed'
         const pKey = cardKey.slice('completed:'.length)
