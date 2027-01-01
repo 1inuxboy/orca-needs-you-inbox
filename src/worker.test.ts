@@ -18586,8 +18586,13 @@ describe('REQ-68 paired remote Orca server Bot polling, environment passthrough 
       ]),
       nowMs: t
     })
-    const remoteWaitPipe = res3.activePipelines.find((p) => p.server?.on === 'win')!
-    assert.ok(remoteWaitPipe, 'Remote waiting pipeline must exist')
+    const remoteWaitPipe = res3.waitingPipelines.find((p) => p.server?.on === 'win')!
+    assert.ok(remoteWaitPipe, 'Remote waiting pipeline must exist in waitingPipelines')
+    assert.equal(
+      res3.activePipelines.some((p) => p.server?.on === 'win'),
+      false,
+      'Static remote waiting pipeline must not remain in activePipelines'
+    )
     assert.equal(
       remoteWaitPipe.workerPods.length,
       0,
@@ -18674,5 +18679,203 @@ describe('REQ-68 paired remote Orca server Bot polling, environment passthrough 
       await worker.deactivate()
       workerModule.setWorkerTestDeps(undefined)
     }
+  })
+
+  test('Waiting zone classification & same-Bot cross-chat closed-vs-open isolation (US-02 regression + cross-Bot REQ-123 handoff)', () => {
+    const NOW = 1_777_300_000_000
+
+    // Case 1: waiting pipeline with historical done node + stopped child Worker (no active node/pod) -> waitingPipelines, NOT activePipelines
+    const waitingWithHistory = {
+      pipelineKey: 'task:PROJ-501',
+      taskKey: 'PROJ-501',
+      title: '等待外部定时复评窗口',
+      status: 'waiting' as const,
+      currentBotId: 'bot-qa',
+      currentBotName: 'qa-bot',
+      currentChatId: 'chat-wait-501',
+      itemNumber: 501,
+      waitingNote: '等待定时提醒',
+      externalLinks: [],
+      updatedAt: NOW - 10_000,
+      workerPods: [
+        {
+          podId: 'pod-stopped-1',
+          status: 'stopped' as const,
+          agentName: 'codex',
+          branch: 'fix/old',
+          taskSummary: '已停止的历史子 Worker',
+          startedAt: NOW - 300_000,
+          settledAt: NOW - 240_000,
+          terminalHandle: null,
+          worktreeId: null,
+          workspaceKind: 'worktree' as const,
+          hostId: 'local'
+        }
+      ],
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot' as const,
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed' as const,
+          itemStatus: 'done' as const,
+          round: 1,
+          chatId: 'chat-dev-501',
+          chatAvailable: true,
+          handedOffAt: NOW - 200_000,
+          handoffSummary: '已完成前置检查',
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-stopped-1',
+              status: 'stopped' as const,
+              agentName: 'codex',
+              branch: 'fix/old',
+              taskSummary: '已停止的历史子 Worker',
+              startedAt: NOW - 300_000,
+              settledAt: NOW - 240_000,
+              terminalHandle: null,
+              worktreeId: null,
+              workspaceKind: 'worktree' as const,
+              hostId: 'local'
+            }
+          ]
+        },
+        {
+          nodeId: 'bot-qa:2',
+          roleKind: 'bot' as const,
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'waiting' as const,
+          itemStatus: 'waiting' as const,
+          round: 2,
+          chatId: 'chat-wait-501',
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: null,
+          waitingNote: '等待定时提醒',
+          links: []
+        }
+      ]
+    }
+    assert.equal(
+      isStaticWaitingPipeline(waitingWithHistory),
+      true,
+      'waiting pipeline with only historical done node and stopped child Worker must stay in waitingPipelines'
+    )
+
+    // Case 2: Same Bot with closed #24 (chat A, home) and waiting #349 (chat B, topic) both containing short code US-02
+    const opsBot = { id: 'bot-ops', name: 'ops-bot', paused: false }
+    const devBot = { id: 'bot-dev', name: 'dev-bot', paused: false }
+    const qaBot = { id: 'bot-qa', name: 'qa-bot', paused: false }
+
+    const aggSameBot = aggregateThreeZoneState({
+      bots: [opsBot],
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: opsBot,
+          rawItem: {
+            uid: 'uid-349',
+            number: 349,
+            title: '节点 US-02 月付续费提醒与稳定性复评',
+            status: 'waiting',
+            wait: '等待 2027-01-11 09:00 定时提醒',
+            updatedAt: NOW - 20_000,
+            chat: { id: 'chat-us02-topic-349', kind: 'topic', title: 'US-02 续费复评' }
+          }
+        }
+      ],
+      closedItems: [
+        {
+          bot: opsBot,
+          rawItem: {
+            uid: 'uid-24',
+            number: 24,
+            title: '12 月 6 日下架节点 US-02',
+            status: 'done',
+            closedAt: NOW - 86_400_000,
+            updatedAt: NOW - 86_400_000,
+            closeNote: '已完成下架归档',
+            chat: { id: 'chat-us02-home-24', kind: 'home', title: 'Home' }
+          }
+        }
+      ],
+      messages: [],
+      worktrees: [],
+      chatsByBotId: new Map([
+        [
+          'bot-ops',
+          [
+            { id: 'chat-us02-home-24', home: true, title: 'Home' },
+            { id: 'chat-us02-topic-349', home: false, title: 'US-02 续费复评' }
+          ]
+        ]
+      ]),
+      nowMs: NOW
+    })
+
+    assert.equal(aggSameBot.activePipelines.length, 0, 'waiting #349 must NOT fall into activePipelines')
+    assert.equal(aggSameBot.waitingPipelines.length, 1, '#349 must be independently placed in waitingPipelines')
+    assert.equal(aggSameBot.waitingPipelines[0].itemNumber, 349)
+    assert.equal(aggSameBot.waitingPipelines[0].status, 'waiting')
+    assert.equal(aggSameBot.completedPipelines.length, 1, '#24 must remain independently in completedPipelines')
+    assert.equal(aggSameBot.completedPipelines[0].itemNumber, 24)
+    assert.notEqual(
+      aggSameBot.waitingPipelines[0].pipelineKey,
+      aggSameBot.completedPipelines[0].pipelineKey,
+      'disambiguated pipelineKeys must prevent #24 from colliding with #349'
+    )
+
+    // Case 3: Cross-Bot handoff (dev-bot done -> qa-bot waiting, sharing REQ-123) MUST still merge into ONE pipeline in waitingPipelines
+    const aggCrossBot = aggregateThreeZoneState({
+      bots: [devBot, qaBot],
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: qaBot,
+          rawItem: {
+            uid: 'uid-qa-123',
+            number: 124,
+            title: '[REQ-123] QA 等待灰度窗口验证',
+            status: 'waiting',
+            wait: '等待灰度发布完成',
+            updatedAt: NOW - 15_000,
+            chat: { id: 'chat-qa-123', kind: 'topic', title: 'REQ-123 QA' }
+          }
+        }
+      ],
+      closedItems: [
+        {
+          bot: devBot,
+          rawItem: {
+            uid: 'uid-dev-123',
+            number: 123,
+            title: '[REQ-123] Dev 完成代码实现',
+            status: 'done',
+            closedAt: NOW - 60_000,
+            updatedAt: NOW - 60_000,
+            closeNote: '已交付 QA',
+            chat: { id: 'chat-dev-123', kind: 'topic', title: 'REQ-123 Dev' }
+          }
+        }
+      ],
+      messages: [],
+      worktrees: [],
+      chatsByBotId: new Map([
+        ['bot-dev', [{ id: 'chat-dev-123', home: false, title: 'REQ-123 Dev' }]],
+        ['bot-qa', [{ id: 'chat-qa-123', home: false, title: 'REQ-123 QA' }]]
+      ]),
+      nowMs: NOW
+    })
+
+    assert.equal(aggCrossBot.activePipelines.length, 0, 'cross-Bot waiting pipeline with done upstream must stay in waitingPipelines')
+    assert.equal(aggCrossBot.waitingPipelines.length, 1, 'cross-Bot REQ-123 must merge into one waiting pipeline')
+    assert.equal(aggCrossBot.completedPipelines.length, 0, 'merged done upstream must not duplicate into completedPipelines')
+    const crossBots = aggCrossBot.waitingPipelines[0].relayChain
+      .filter((n) => n.roleKind === 'bot')
+      .map((n) => n.botId)
+    assert.ok(crossBots.includes('bot-dev') && crossBots.includes('bot-qa'), 'merged cross-Bot chain must contain both dev-bot and qa-bot')
   })
 })

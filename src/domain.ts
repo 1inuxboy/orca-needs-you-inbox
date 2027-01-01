@@ -6808,6 +6808,44 @@ export function aggregateDualZoneState(params: {
     return true
   }
 
+  // Guard against false merges when the SAME Bot has an older closed item and a newer open item
+  // in DIFFERENT chats that happen to share a short code like `US-02` in their titles.
+  // Cross-Bot handoffs (distinct bot IDs) and same-chat continuations remain unaffected.
+  const isSameBotCrossChatClosedVsOpen = (idxA: number, idxB: number): boolean => {
+    const a = allCandidates[idxA]
+    const b = allCandidates[idxB]
+    if (!a.bot.id || a.bot.id !== b.bot.id) {
+      return false
+    }
+    const aClosed = a.zoneKind === 'closed'
+    const bClosed = b.zoneKind === 'closed'
+    if (aClosed === bClosed) {
+      return false
+    }
+    if (a.chatId && b.chatId && a.chatId === b.chatId && !a.isHome && !b.isHome) {
+      return false
+    }
+    // If either component already involves another Bot (e.g. Bot A done -> Bot B -> Bot A open),
+    // allow merging via the cross-Bot relay chain.
+    const botsA = rootBotIds.get(findRoot(idxA))
+    const botsB = rootBotIds.get(findRoot(idxB))
+    if ((botsA && botsA.size > 1) || (botsB && botsB.size > 1)) {
+      return false
+    }
+    // If both components share an explicit repository identity (e.g. same repo PR/worktree + agile ticket),
+    // preserve same-repo multi-round continuation (REQ-64 AC-3).
+    const reposA = rootRepoKeys.get(findRoot(idxA))
+    const reposB = rootRepoKeys.get(findRoot(idxB))
+    if (reposA && reposB && reposA.size > 0 && reposB.size > 0) {
+      for (const rk of reposA) {
+        if (reposB.has(rk)) {
+          return false
+        }
+      }
+    }
+    return true
+  }
+
   // Tier 1 & Tier 2 union: same pipelineKey (taskKey / threadId / non-home chatId) or overlapping non-home event chat sets
   const indicesByPipelineKey = new Map<string, number[]>()
   const indicesByNonHomeChatId = new Map<string, number[]>()
@@ -6816,6 +6854,9 @@ export function aggregateDualZoneState(params: {
     const prevListByKey = indicesByPipelineKey.get(cand.pipelineKey)
     if (prevListByKey) {
       for (const prevIdx of prevListByKey) {
+        if (isSameBotCrossChatClosedVsOpen(prevIdx, i)) {
+          continue
+        }
         if (tryUnion(prevIdx, i)) break
       }
       prevListByKey.push(i)
@@ -7130,6 +7171,34 @@ export function aggregateDualZoneState(params: {
       events,
       clusterBoundItems
     })
+  }
+
+  // Disambiguate colliding `pipelineKey` across distinct clusters (e.g. same-Bot cross-chat
+  // closed item `#24` vs open item `#349` sharing a short code like `US-02`) so the closed
+  // cluster is preserved in `completedPipelines` instead of being shadowed by `upperPipelineKeys`.
+  {
+    const clusterPriority = (c: (typeof clusters)[number]): number =>
+      c.needsEntries.length > 0 ? 0 : c.openEntries.length > 0 ? 1 : 2
+    const orderedClusters = [...clusters].sort((a, b) => clusterPriority(a) - clusterPriority(b))
+    const usedClusterKeys = new Set<string>()
+    for (const c of orderedClusters) {
+      if (!usedClusterKeys.has(c.pipelineKey)) {
+        usedClusterKeys.add(c.pipelineKey)
+        continue
+      }
+      const anchorEntry = c.allEntries[0]
+      const anchorToken =
+        anchorEntry?.number !== null && anchorEntry?.number !== undefined
+          ? String(anchorEntry.number)
+          : anchorEntry?.uid || anchorEntry?.chatId || String(c.root)
+      let candidateKey = `${c.pipelineKey}@item:${anchorToken}`
+      let suffix = 2
+      while (usedClusterKeys.has(candidateKey)) {
+        candidateKey = `${c.pipelineKey}@item:${anchorToken}-${suffix++}`
+      }
+      c.pipelineKey = candidateKey
+      usedClusterKeys.add(candidateKey)
+    }
   }
 
   const upperPipelineKeys = new Set<string>()
@@ -7733,19 +7802,26 @@ export function aggregateDualZoneState(params: {
       allChainPods.some((p) => p.status === 'running')
     const anyNodeWorking =
       anyRunningPod || relayChain.some((n) => n.visualState === 'working')
-
-    const hasOpenInProgressItem = cluster.openEntries.some(
-      (o) => o.rawItem.status === 'in_progress'
+    const hasActiveNode = relayChain.some(
+      (n) =>
+        n.visualState === 'working' ||
+        n.visualState === 'waiting_owner' ||
+        n.itemStatus === 'in_progress' ||
+        n.itemStatus === 'needs_you'
     )
-    const frontlineStatus = frontlineNode?.itemStatus ?? frontlineCand.rawItem.status
+    const hasOpenInProgress = cluster.openEntries.some(
+      (e) => e.rawItem.status === 'in_progress' || e.rawItem.status === 'needs_you'
+    )
+    const hasWaitingSignal =
+      (frontlineNode?.itemStatus ?? frontlineCand.rawItem.status) === 'waiting' ||
+      relayChain.some((n) => n.visualState === 'waiting' || n.itemStatus === 'waiting') ||
+      cluster.openEntries.some((e) => e.rawItem.status === 'waiting')
+
     const status: ActivePipelineStatus = anyRunningPod
       ? 'worker_running'
       : anyNodeWorking
         ? 'working'
-        : frontlineStatus === 'waiting' ||
-            (!hasOpenInProgressItem &&
-              cluster.openEntries.length > 0 &&
-              cluster.openEntries.every((o) => o.rawItem.status === 'waiting'))
+        : !hasActiveNode && !hasOpenInProgress && hasWaitingSignal
           ? 'waiting'
           : 'in_progress'
 
