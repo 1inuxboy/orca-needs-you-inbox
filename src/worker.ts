@@ -36,6 +36,8 @@ import {
   findLatestAskEvent,
   formatReplySummary,
   getBotScopeKey,
+  isPreservedPipelineSupersededByUpperNeeds,
+  isStaticWaitingPipeline,
   isValidPollInterval,
   mapRawItemToInboxItem,
   normalizeBotServer,
@@ -51,6 +53,8 @@ import {
   sortInboxItems,
   toEpochMs,
   withEnvironmentArgs,
+  toLegacyCompatibleSnapshot,
+  truncateSnapshotForCache,
   type ChatTriggerOrigin,
   type PluginSettingsValues,
   type RawBotChat,
@@ -642,6 +646,7 @@ function makeDefaultSnapshot(settings: PluginSettingsValues): InboxSnapshot {
   return {
     items: [],
     activePipelines: [],
+    waitingPipelines: [],
     completedPipelines: [],
     lastSyncedAt: null,
     pollError: null,
@@ -669,7 +674,26 @@ function parseStoredSnapshot(
   if (!Array.isArray(obj.items)) {
     return null
   }
-  return ensureSafeInboxSnapshot(obj, settings)
+  const safe = ensureSafeInboxSnapshot(obj, settings)
+  // Migrate legacy pre-4-zone cached snapshots (missing `waitingPipelines`) so static waiting cards
+  // immediately route to `waitingPipelines` instead of flashing in `activePipelines` before first poll.
+  if (!Array.isArray(obj.waitingPipelines) && safe.activePipelines.length > 0) {
+    const runningPipelines: ActivePipelineItem[] = []
+    const waitingPipelines: ActivePipelineItem[] = []
+    for (const pipe of safe.activePipelines) {
+      if (isStaticWaitingPipeline(pipe)) {
+        waitingPipelines.push(pipe)
+      } else {
+        runningPipelines.push(pipe)
+      }
+    }
+    return {
+      ...safe,
+      activePipelines: runningPipelines,
+      waitingPipelines
+    }
+  }
+  return safe
 }
 
 function shortErrorForLog(err: unknown): string {
@@ -1213,12 +1237,20 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     }
   }
 
+  const formatSnapshotForClient = (
+    snapshot: InboxSnapshot,
+    supportsWaitingZone = false
+  ): InboxSnapshot => {
+    const safe = ensureSafeInboxSnapshot(snapshot, currentSettings)
+    return supportsWaitingZone ? safe : toLegacyCompatibleSnapshot(safe)
+  }
+
   const safePostSnapshot = (snapshot: InboxSnapshot): void => {
     if (disposed) {
       return
     }
     try {
-      orca.panels.post('inbox.updated', ensureSafeInboxSnapshot(snapshot, currentSettings))
+      orca.panels.post('inbox.updated', formatSnapshotForClient(snapshot, false))
     } catch (err) {
       orca.log(`needs-you-inbox: panels.post(inbox.updated) failed (${shortErrorForLog(err)})`)
     }
@@ -2783,6 +2815,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             }
             for (const p of [
               ...(currentSnapshot.activePipelines ?? []),
+              ...(currentSnapshot.waitingPipelines ?? []),
               ...(currentSnapshot.completedPipelines ?? [])
             ]) {
               for (const n of p.relayChain ?? []) {
@@ -2853,6 +2886,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           ? {
               items: sortInboxItems(finalItems),
               activePipelines: currentSnapshot.activePipelines,
+              waitingPipelines: currentSnapshot.waitingPipelines ?? [],
               completedPipelines: currentSnapshot.completedPipelines ?? []
             }
           : aggregateDualZoneState({
@@ -2872,40 +2906,75 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             })
 
         let mergedActivePipelines = aggregated.activePipelines
+        let mergedWaitingPipelines = aggregated.waitingPipelines
         let mergedCompletedPipelines = aggregated.completedPipelines
         if (!allBotsSucceeded && !allBotsFailed) {
-          const upperTaskKeys = new Set(
-            aggregated.items.map((i) => i.taskKey).filter((k): k is string => Boolean(k))
-          )
-          const lowerKeys = new Set(aggregated.activePipelines.map((p) => p.pipelineKey))
+          const upperPipelineKeys = new Set<string>()
+          for (const item of aggregated.items) {
+            const pKey = item.pipelineKey ?? `needs:${item.uid}`
+            upperPipelineKeys.add(pKey)
+            const itemSuffixIdx = pKey.indexOf(':item:')
+            if (itemSuffixIdx > 0) {
+              upperPipelineKeys.add(pKey.slice(0, itemSuffixIdx))
+            }
+          }
+          const isSupersededByUpperNeedsItem = (
+            card: Parameters<typeof isPreservedPipelineSupersededByUpperNeeds>[0]
+          ): boolean => isPreservedPipelineSupersededByUpperNeeds(card, aggregated.items)
+
+          const lowerKeys = new Set([
+            ...aggregated.activePipelines.map((p) => p.pipelineKey),
+            ...aggregated.waitingPipelines.map((p) => p.pipelineKey)
+          ])
           const preservedPipelines = (currentSnapshot.activePipelines ?? []).filter(
             (p) =>
               Boolean(p.currentBotId) &&
               p.currentBotId.toLowerCase() !== 'worker' &&
               !succeededBotIds.has(getBotScopeKey(p.currentBotId, p.server)) &&
               !lowerKeys.has(p.pipelineKey) &&
-              (!p.taskKey || !upperTaskKeys.has(p.taskKey))
+              !isSupersededByUpperNeedsItem(p)
           )
           mergedActivePipelines = [...aggregated.activePipelines, ...preservedPipelines].sort(
             (a, b) => b.updatedAt - a.updatedAt
           )
 
-          const activeOrUpperKeys = new Set([
-            ...Array.from(lowerKeys),
-            ...preservedPipelines.map((p) => p.pipelineKey)
+          const preservedActiveKeys = new Set(preservedPipelines.map((p) => p.pipelineKey))
+          const preservedWaitingPipelines = (currentSnapshot.waitingPipelines ?? []).filter(
+            (p) =>
+              Boolean(p.currentBotId) &&
+              p.currentBotId.toLowerCase() !== 'worker' &&
+              !succeededBotIds.has(p.currentBotId) &&
+              !lowerKeys.has(p.pipelineKey) &&
+              !preservedActiveKeys.has(p.pipelineKey) &&
+              !isSupersededByUpperNeedsItem(p)
+          )
+          mergedWaitingPipelines = [
+            ...aggregated.waitingPipelines,
+            ...preservedWaitingPipelines
+          ].sort((a, b) => b.updatedAt - a.updatedAt)
+
+          // Enforce "open items win" across all four zones: exclude any pipelineKey present in
+          // needs_you, activePipelines, or waitingPipelines from BOTH freshly aggregated and preserved completedPipelines.
+          const openPipelineKeys = new Set([
+            ...Array.from(upperPipelineKeys),
+            ...mergedActivePipelines.map((p) => p.pipelineKey),
+            ...mergedWaitingPipelines.map((p) => p.pipelineKey)
           ])
-          const completedKeys = new Set(aggregated.completedPipelines.map((p) => p.pipelineKey))
+          const filteredAggregatedCompleted = aggregated.completedPipelines.filter(
+            (p) => !openPipelineKeys.has(p.pipelineKey)
+          )
+          const completedKeys = new Set(filteredAggregatedCompleted.map((p) => p.pipelineKey))
           const preservedCompleted = (currentSnapshot.completedPipelines ?? []).filter(
             (p) =>
               Boolean(p.currentBotId) &&
               p.currentBotId.toLowerCase() !== 'worker' &&
               !succeededBotIds.has(getBotScopeKey(p.currentBotId, p.server)) &&
               !completedKeys.has(p.pipelineKey) &&
-              !activeOrUpperKeys.has(p.pipelineKey) &&
-              (!p.taskKey || !upperTaskKeys.has(p.taskKey)) &&
+              !openPipelineKeys.has(p.pipelineKey) &&
+              !isSupersededByUpperNeedsItem(p) &&
               nowMs - p.completedAt <= COMPLETED_RETENTION_MS
           )
-          mergedCompletedPipelines = [...aggregated.completedPipelines, ...preservedCompleted]
+          mergedCompletedPipelines = [...filteredAggregatedCompleted, ...preservedCompleted]
             .sort((a, b) => {
               if (b.completedAt !== a.completedAt) return b.completedAt - a.completedAt
               return b.updatedAt - a.updatedAt
@@ -2967,6 +3036,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           annotateSharedSessionsAcrossPipelines({
             items: aggregated.items,
             activePipelines: mergedActivePipelines,
+            waitingPipelines: mergedWaitingPipelines,
             completedPipelines: mergedCompletedPipelines,
             chatTitleByChatId: partialChatTitleByChatId,
             knownChatItems: partialKnownChatItems
@@ -2976,6 +3046,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         const nextSnapshot: InboxSnapshot = {
           items: aggregated.items,
           activePipelines: mergedActivePipelines,
+          waitingPipelines: mergedWaitingPipelines,
           completedPipelines: mergedCompletedPipelines,
           lastSyncedAt: allBotsFailed ? currentSnapshot.lastSyncedAt : nowMs,
           pollError,
@@ -3051,6 +3122,21 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             targets.push(target)
             pipelineTargetsByKey.set(pipe.pipelineKey, target)
           }
+          for (const pipe of nextSnapshot.waitingPipelines ?? []) {
+            const target = buildPipelineTarget({
+              pipelineKey: pipe.pipelineKey,
+              taskKey: pipe.taskKey,
+              title: pipe.title,
+              isCompleted: false,
+              relayChain: pipe.relayChain ?? [],
+              workerPods: pipe.workerPods ?? [],
+              updatedAt: pipe.updatedAt,
+              homeChatIds,
+              worktreePathById
+            })
+            targets.push(target)
+            pipelineTargetsByKey.set(pipe.pipelineKey, target)
+          }
           for (const pipe of nextSnapshot.completedPipelines ?? []) {
             const target = buildPipelineTarget({
               pipelineKey: pipe.pipelineKey,
@@ -3072,6 +3158,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             if (it.tokenBadge) prevBadges.set(it.tokenBadge.pipelineKey, it.tokenBadge)
           }
           for (const p of currentSnapshot.activePipelines ?? []) {
+            if (p.tokenBadge) prevBadges.set(p.pipelineKey, p.tokenBadge)
+          }
+          for (const p of currentSnapshot.waitingPipelines ?? []) {
             if (p.tokenBadge) prevBadges.set(p.pipelineKey, p.tokenBadge)
           }
           for (const p of currentSnapshot.completedPipelines ?? []) {
@@ -3163,6 +3252,11 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
               badgesByPipelineKey.get(pipe.pipelineKey) ?? prevBadges.get(pipe.pipelineKey) ?? null
             return badge ? { ...pipe, tokenBadge: badge } : pipe
           })
+          nextSnapshot.waitingPipelines = (nextSnapshot.waitingPipelines ?? []).map((pipe) => {
+            const badge =
+              badgesByPipelineKey.get(pipe.pipelineKey) ?? prevBadges.get(pipe.pipelineKey) ?? null
+            return badge ? { ...pipe, tokenBadge: badge } : pipe
+          })
           nextSnapshot.completedPipelines = (nextSnapshot.completedPipelines ?? []).map((pipe) => {
             const badge =
               badgesByPipelineKey.get(pipe.pipelineKey) ?? prevBadges.get(pipe.pipelineKey) ?? null
@@ -3175,6 +3269,9 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
             latestBadgesByKey.set(it.pipelineKey ?? `needs:${it.uid}`, it.tokenBadge ?? null)
           }
           for (const p of nextSnapshot.activePipelines) {
+            latestBadgesByKey.set(p.pipelineKey, p.tokenBadge ?? null)
+          }
+          for (const p of nextSnapshot.waitingPipelines ?? []) {
             latestBadgesByKey.set(p.pipelineKey, p.tokenBadge ?? null)
           }
           for (const p of nextSnapshot.completedPipelines ?? []) {
@@ -4016,31 +4113,36 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   // Register panel RPC handlers (all outputs strictly sanitized to plain JSON values).
   disposables.push(
-    orca.panels.handle('inbox.getState', async () => {
+    orca.panels.handle('inbox.getState', async (input) => {
       markPanelActive()
+      const supportsWaitingZone = input?.supportsWaitingZone === true
       try {
         if (!disposed) {
           await initializeState()
         }
-        return ensureSafeInboxSnapshot(currentSnapshot, currentSettings)
+        return formatSnapshotForClient(currentSnapshot, supportsWaitingZone)
       } catch (err) {
         orca.log(`needs-you-inbox: getState fallback (${shortErrorForLog(err)})`)
-        return ensureSafeInboxSnapshot(
-          {
-            ...(currentSnapshot && typeof currentSnapshot === 'object' ? currentSnapshot : {}),
-            pollError: currentSnapshot?.pollError ?? toUserErrorMessage(err)
-          },
-          currentSettings
+        return formatSnapshotForClient(
+          ensureSafeInboxSnapshot(
+            {
+              ...(currentSnapshot && typeof currentSnapshot === 'object' ? currentSnapshot : {}),
+              pollError: currentSnapshot?.pollError ?? toUserErrorMessage(err)
+            },
+            currentSettings
+          ),
+          supportsWaitingZone
         )
       }
     })
   )
 
   disposables.push(
-    orca.panels.handle('inbox.refresh', async () => {
+    orca.panels.handle('inbox.refresh', async (input) => {
       markPanelActive()
+      const supportsWaitingZone = input?.supportsWaitingZone === true
       const snap = await pollOnce({ forceFull: true, reason: 'manual' })
-      return ensureSafeInboxSnapshot(snap, currentSettings)
+      return formatSnapshotForClient(snap, supportsWaitingZone)
     })
   )
 
@@ -4108,7 +4210,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       const res = await submitReply(input, context.signal)
       return sanitizeJsonValue({
         ...res,
-        snapshot: ensureSafeInboxSnapshot(res.snapshot, currentSettings)
+        snapshot: formatSnapshotForClient(res.snapshot, false)
       })
     })
   )
@@ -4205,6 +4307,20 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
         updatedAt: active.updatedAt
       })
     }
+    const waiting = (currentSnapshot.waitingPipelines ?? []).find(
+      (p) => p.pipelineKey === pipelineKey
+    )
+    if (waiting) {
+      return buildPipelineTarget({
+        pipelineKey,
+        taskKey: waiting.taskKey,
+        title: waiting.title,
+        isCompleted: false,
+        relayChain: waiting.relayChain ?? [],
+        workerPods: waiting.workerPods ?? [],
+        updatedAt: waiting.updatedAt
+      })
+    }
     const completed = (currentSnapshot.completedPipelines ?? []).find(
       (p) => p.pipelineKey === pipelineKey
     )
@@ -4243,6 +4359,13 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
       }
       return pipe
     })
+    const nextWaiting = (currentSnapshot.waitingPipelines ?? []).map((pipe) => {
+      if (pipe.pipelineKey === pKey && buildTokenBadgeSignature(pipe.tokenBadge) !== freshSig) {
+        changed = true
+        return { ...pipe, tokenBadge: freshBadge }
+      }
+      return pipe
+    })
     const nextCompleted = (currentSnapshot.completedPipelines ?? []).map((pipe) => {
       if (pipe.pipelineKey === pKey && buildTokenBadgeSignature(pipe.tokenBadge) !== freshSig) {
         changed = true
@@ -4256,6 +4379,7 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
           ...currentSnapshot,
           items: nextItems,
           activePipelines: nextActive,
+          waitingPipelines: nextWaiting,
           completedPipelines: nextCompleted
         },
         currentSettings
@@ -4516,6 +4640,15 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
     if (active) {
       links.push(...(active.externalLinks ?? []))
       for (const n of active.relayChain ?? []) {
+        links.push(...(n.links ?? []))
+      }
+    }
+    const waiting = (currentSnapshot.waitingPipelines ?? []).find(
+      (p) => p.pipelineKey === pipelineKey
+    )
+    if (waiting) {
+      links.push(...(waiting.externalLinks ?? []))
+      for (const n of waiting.relayChain ?? []) {
         links.push(...(n.links ?? []))
       }
     }
@@ -5009,7 +5142,11 @@ export function createInboxWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): (
 
   disposables.push(
     orca.panels.handle('inbox.setPollInterval', async (input) => {
-      return sanitizeJsonValue(await setPollInterval(input))
+      const res = await setPollInterval(input)
+      return sanitizeJsonValue({
+        ...res,
+        snapshot: formatSnapshotForClient(res.snapshot, false)
+      })
     })
   )
 

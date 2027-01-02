@@ -310,7 +310,7 @@ export function bootstrapPanel() {
     if (action === 'toggle-zone') {
       ev.preventDefault()
       const zone = actionEl.dataset.zone
-      if (zone === 'active' || zone === 'completed') {
+      if (zone === 'active' || zone === 'waiting' || zone === 'completed') {
         ctrl.toggleZone(zone)
       }
       return
@@ -319,7 +319,7 @@ export function bootstrapPanel() {
     if (action === 'jump-zone') {
       ev.preventDefault()
       const zone = actionEl.dataset.zone
-      if (zone === 'needs' || zone === 'active' || zone === 'completed') {
+      if (zone === 'needs' || zone === 'active' || zone === 'waiting' || zone === 'completed') {
         ctrl.jumpToZone(zone)
       }
       return

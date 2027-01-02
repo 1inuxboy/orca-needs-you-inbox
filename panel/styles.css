@@ -25,6 +25,10 @@
   --ny-blue-bg: rgba(59, 130, 246, 0.15);
   --ny-blue-border: rgba(59, 130, 246, 0.52);
 
+  --ny-waiting: #c8a252;
+  --ny-waiting-bg: rgba(200, 162, 82, 0.11);
+  --ny-waiting-border: rgba(200, 162, 82, 0.34);
+
   --ny-green: #10b981;
   --ny-green-bg: rgba(16, 185, 129, 0.14);
   --ny-green-border: rgba(16, 185, 129, 0.4);
@@ -76,6 +80,10 @@ body.light {
   --ny-blue: #2563eb;
   --ny-blue-bg: rgba(37, 99, 235, 0.1);
   --ny-blue-border: rgba(37, 99, 235, 0.42);
+
+  --ny-waiting: #9a7428;
+  --ny-waiting-bg: rgba(154, 116, 40, 0.09);
+  --ny-waiting-border: rgba(154, 116, 40, 0.3);
 
   --ny-green: #059669;
   --ny-green-bg: rgba(5, 150, 105, 0.1);
@@ -208,6 +216,15 @@ html.light .telemetry-bar {
 
 .telemetry-pill.tone-blue:hover {
   border-color: var(--ny-blue-border);
+}
+
+.telemetry-pill.tone-waiting {
+  color: var(--ny-waiting);
+  background: var(--ny-waiting-bg);
+}
+
+.telemetry-pill.tone-waiting:hover {
+  border-color: var(--ny-waiting-border);
 }
 
 .telemetry-pill.tone-green {
@@ -442,6 +459,10 @@ html.light .telemetry-bar {
   border-color: var(--ny-amber-border);
 }
 
+.inbox-card.card-waiting {
+  border-color: var(--ny-waiting-border);
+}
+
 .card-header {
   display: flex;
   flex-direction: column;
@@ -490,6 +511,11 @@ html.light .telemetry-bar {
   background: var(--ny-blue-bg);
 }
 
+.task-badge.tone-waiting {
+  color: var(--ny-waiting);
+  background: var(--ny-waiting-bg);
+}
+
 .task-badge.tone-green {
   color: var(--ny-green);
   background: var(--ny-green-bg);
@@ -513,6 +539,10 @@ html.light .telemetry-bar {
 
 .card-status-meta.tone-blue {
   color: var(--ny-blue);
+}
+
+.card-status-meta.tone-waiting {
+  color: var(--ny-waiting);
 }
 
 .card-status-meta.tone-green {

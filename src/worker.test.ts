@@ -27,6 +27,8 @@ import {
   extractRepoIdentityKeys,
   extractTaskKey,
   hasForeignTaskReferenceOnly,
+  isPreservedPipelineSupersededByUpperNeeds,
+  isStaticWaitingPipeline,
   mapAskEventQuestions,
   mapDecisionsToQuestions,
   mapRawItemToInboxItem,
@@ -34,6 +36,7 @@ import {
   normalizeBotServer,
   normalizeEnvironmentSelector,
   normalizeLocalWorktrees,
+  parsePipelineKeyDisambiguator,
   parseSettings,
   parseTitleBotPrefix,
   pickCanonicalTaskKey,
@@ -59,6 +62,7 @@ import {
   STORAGE_KEY_REPLIED,
   STORAGE_KEY_TOKEN_CACHE,
   type ActivePipelineItem,
+  type InboxItem,
   type InboxSnapshot,
   type NotifiedKeysMap,
   type SubmitReplyInput
@@ -2069,8 +2073,9 @@ describe('worker & domain behavior', () => {
       nowMs: 1_700_000_100_000
     })
 
-    // idle-bot & done item must not appear
-    assert.equal(aggregated.activePipelines.length, 3)
+    // idle-bot & done item must not appear; static waiting item #15 splits into waitingPipelines
+    assert.equal(aggregated.activePipelines.length, 2)
+    assert.equal(aggregated.waitingPipelines.length, 1)
     const p12 = aggregated.activePipelines.find((p) => p.taskKey === 'PROJ-12')!
     assert.ok(p12)
     // Chain: 你 -> issue-bot -> pm-bot -> dev-bot -> qa-bot -> dev-bot (R2) = 6 nodes, no folding, no duplicate heartbeat node
@@ -2092,7 +2097,7 @@ describe('worker & domain behavior', () => {
     assert.equal(p12.workerPods[0].branch, 'feat/proj-12')
     assert.equal(p12.workerPods[0].workspaceKind, 'worktree')
 
-    const prefixPipe = aggregated.activePipelines.find((p) => p.itemNumber === 15)!
+    const prefixPipe = aggregated.waitingPipelines.find((p) => p.itemNumber === 15)!
     assert.deepEqual(
       prefixPipe.relayChain.map((n) => n.displayName),
       ['pm-bot', 'qa-bot']
@@ -3333,9 +3338,14 @@ describe('worker & domain behavior', () => {
 
     // Verify Bug 1b + Bug 3a fix (AC-05 & AC-06):
     // `ORCA-REQ-20` did NOT pick up `TEAMB-4289` from description AND truncated upstream `ext-bot` (`TEAMB-4289`),
-    // AND static `waiting` node has `visualState === 'waiting'` (NOT spinning) and `waitingNote` from `rawItem.wait.text` (NOT `description`)!
-    const waitPipe = state.activePipelines.find((p) => p.taskKey === 'ORCA-REQ-20')
-    assert.ok(waitPipe, 'ORCA-REQ-20 static waiting pipeline must exist')
+    // AND static `waiting` node is routed to `waitingPipelines` with `visualState === 'waiting'` (NOT spinning) and `waitingNote` from `rawItem.wait.text` (NOT `description`)!
+    const waitPipe = state.waitingPipelines.find((p) => p.taskKey === 'ORCA-REQ-20')
+    assert.ok(waitPipe, 'ORCA-REQ-20 static waiting pipeline must exist in waitingPipelines')
+    assert.equal(
+      state.activePipelines.some((p) => p.taskKey === 'ORCA-REQ-20'),
+      false,
+      'static waiting ORCA-REQ-20 must not remain in activePipelines'
+    )
     assert.equal(waitPipe.waitingNote, '等待运维开启灰度流量开关')
     assert.equal(
       waitPipe.relayChain.some((n) => n.botId === 'bot-ext'),
@@ -4486,7 +4496,7 @@ describe('worker & domain behavior', () => {
       nowMs
     })
     const summarizeUmb = (res: ReturnType<typeof aggregateDualZoneState>) =>
-      res.activePipelines.map((p) => ({
+      [...res.waitingPipelines, ...res.activePipelines].map((p) => ({
         key: p.pipelineKey,
         bots: p.relayChain
           .filter((n) => n.roleKind === 'bot')
@@ -4555,13 +4565,14 @@ describe('worker & domain behavior', () => {
       chatsByBotId: new Map(),
       nowMs
     })
-    assert.equal(downstreamWaitingWithEdge.activePipelines.length, 1, 'downstream waiting #160 must stay active')
+    assert.equal(downstreamWaitingWithEdge.waitingPipelines.length, 1, 'downstream static waiting #160 must route to waitingPipelines')
+    assert.equal(downstreamWaitingWithEdge.activePipelines.length, 0)
     assert.equal(downstreamWaitingWithEdge.completedPipelines.length, 0, 'must NOT fake-complete downstream waiting #160')
-    assert.equal(downstreamWaitingWithEdge.activePipelines[0].itemNumber, 160)
-    assert.equal(downstreamWaitingWithEdge.activePipelines[0].status, 'waiting')
+    assert.equal(downstreamWaitingWithEdge.waitingPipelines[0].itemNumber, 160)
+    assert.equal(downstreamWaitingWithEdge.waitingPipelines[0].status, 'waiting')
 
     // BLOCKER-04 Case B: Same scenario WITHOUT handoff messages (merged via [PROJ-15]):
-    // newer downstream number #160 > #159 must STILL stay active!
+    // newer downstream number #160 > #159 must STILL stay in waitingPipelines (not fake-completed)!
     const downstreamWaitingNoEdge = aggregateDualZoneState({
       bots,
       needsYouItems: [],
@@ -4573,7 +4584,8 @@ describe('worker & domain behavior', () => {
       chatsByBotId: new Map(),
       nowMs
     })
-    assert.equal(downstreamWaitingNoEdge.activePipelines.length, 1)
+    assert.equal(downstreamWaitingNoEdge.waitingPipelines.length, 1)
+    assert.equal(downstreamWaitingNoEdge.activePipelines.length, 0)
     assert.equal(downstreamWaitingNoEdge.completedPipelines.length, 0)
 
     // BLOCKER-04 Case C: Rework rejection back to Dev #160 (`QA #161 done -> Dev #160 waiting`)
@@ -4624,7 +4636,8 @@ describe('worker & domain behavior', () => {
       chatsByBotId: new Map(),
       nowMs
     })
-    assert.equal(reworkBackToWaiting.activePipelines.length, 1, 'rework-rejected waiting Dev must stay active')
+    assert.equal(reworkBackToWaiting.waitingPipelines.length, 1, 'rework-rejected static waiting Dev must stay in waitingPipelines')
+    assert.equal(reworkBackToWaiting.activePipelines.length, 0)
     assert.equal(reworkBackToWaiting.completedPipelines.length, 0)
 
     // BLOCKER-04 Case D (Control): Upstream PM #159 orphan waiting + downstream Dev #160 done
@@ -17264,6 +17277,681 @@ if (args[0] === 'bot' && args[1] === 'list') {
       await fs.rm(tmpDir, { recursive: true, force: true })
     }
   })
+
+  test('Four-Zone Waiting Split: routes static waiting to waitingPipelines, keeps waiting with active child worker in activePipelines, and reflects counts in status bar', () => {
+    const nowMs = 1_760_000_000_000
+    const bots = [
+      { id: 'bot-dev', name: 'dev-bot', paused: false },
+      { id: 'bot-qa', name: 'qa-bot', paused: false }
+    ]
+
+    const state = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [
+        // 1) Pure static waiting (waiting on upstream PR merge, no running child worker) -> waitingPipelines
+        {
+          bot: bots[0],
+          rawItem: makeRawItem({
+            uid: 'u-wait-static',
+            number: 401,
+            status: 'waiting',
+            title: '[PROJ-401] 等待上游 PR 合并后继续',
+            wait: { text: '等待上游 PR #88 合并', at: nowMs - 30_000 },
+            chat: { id: 'chat-wait-static', kind: 'chat', title: '[PROJ-401] 等待上游 PR 合并后继续' },
+            updatedAt: nowMs - 30_000
+          })
+        },
+        // 2) Main item status='waiting', BUT has a running child worker -> MUST stay in activePipelines
+        {
+          bot: bots[0],
+          rawItem: makeRawItem({
+            uid: 'u-wait-with-worker',
+            number: 402,
+            status: 'waiting',
+            title: '[PROJ-402] 等待子 Worker 完成回归测试',
+            wait: { text: '等待子 Worker 执行完成', at: nowMs - 20_000 },
+            chat: { id: 'chat-wait-worker', kind: 'chat', title: '[PROJ-402] 等待子 Worker 完成回归测试' },
+            updatedAt: nowMs - 20_000
+          })
+        },
+        // 3) Regular in_progress item -> stays in activePipelines
+        {
+          bot: bots[1],
+          rawItem: makeRawItem({
+            uid: 'u-in-progress',
+            number: 403,
+            status: 'in_progress',
+            title: '[PROJ-403] 正在编写集成测试',
+            chat: { id: 'chat-in-progress', kind: 'chat', title: '[PROJ-403] 正在编写集成测试' },
+            updatedAt: nowMs - 10_000
+          })
+        }
+      ],
+      closedItems: [],
+      messages: [],
+      worktrees: [
+        {
+          worktreeId: 'repo-1::/ws/proj-402',
+          hostId: 'local',
+          bot: 'bot-dev',
+          botHome: false,
+          branch: 'feat/proj-402',
+          status: 'active',
+          lastActivityAt: nowMs - 5_000,
+          linkedItems: [{ uid: 'u-wait-with-worker', number: 402, botId: 'bot-dev' }],
+          agents: [
+            {
+              paneKey: 'worker-402:1',
+              orcaSessionId: 'sess-worker-402',
+              state: 'working',
+              agentType: 'codex',
+              prompt: '[PROJ-402] 运行回归测试套件',
+              stateStartedAt: nowMs - 15_000
+            }
+          ]
+        }
+      ],
+      terminals: [],
+      chatsByBotId: new Map([
+        [
+          'bot-dev',
+          [
+            { id: 'chat-wait-static', title: '[PROJ-401] 等待上游 PR 合并后继续', home: false, closed: false },
+            { id: 'chat-wait-worker', title: '[PROJ-402] 等待子 Worker 完成回归测试', home: false, closed: false }
+          ]
+        ],
+        [
+          'bot-qa',
+          [{ id: 'chat-in-progress', title: '[PROJ-403] 正在编写集成测试', home: false, closed: false }]
+        ]
+      ]),
+      nowMs
+    })
+
+    // Pure static waiting goes to waitingPipelines
+    assert.equal(state.waitingPipelines.length, 1, 'pure static waiting must route to waitingPipelines')
+    assert.equal(state.waitingPipelines[0].taskKey, 'PROJ-401')
+    assert.equal(state.waitingPipelines[0].status, 'waiting')
+    assert.equal(state.waitingPipelines[0].waitingNote, '等待上游 PR #88 合并')
+
+    // Waiting with running child worker AND regular in_progress stay in activePipelines
+    assert.equal(state.activePipelines.length, 2, 'waiting with running child worker + in_progress must stay in activePipelines')
+    const workerPipe = state.activePipelines.find((p) => p.taskKey === 'PROJ-402')
+    assert.ok(workerPipe, 'PROJ-402 with running child worker must remain in activePipelines')
+    assert.equal(workerPipe.status, 'worker_running')
+    assert.ok(workerPipe.workerPods.some((p) => p.status === 'running'))
+
+    const inProgPipe = state.activePipelines.find((p) => p.taskKey === 'PROJ-403')
+    assert.ok(inProgPipe, 'PROJ-403 in_progress must remain in activePipelines')
+
+    // Status bar reflects 4-zone counts cleanly
+    const sbActiveAndWaiting = computeStatusBarState({
+      items: [],
+      activePipelines: state.activePipelines,
+      waitingPipelines: state.waitingPipelines,
+      completedPipelines: [],
+      lastSyncedAt: nowMs,
+      pollError: null,
+      partialWarnings: [],
+      pollIntervalSeconds: 15,
+      notificationsEnabled: true
+    })
+    assert.equal(sbActiveAndWaiting.text, 'Needs You: 0 · 2 运行中 · 1 等待中')
+    assert.equal(sbActiveAndWaiting.tooltip, 'Needs You: 0 · 正在执行 2 · 等待中 1')
+
+    const sbWaitingOnly = computeStatusBarState({
+      items: [],
+      activePipelines: [],
+      waitingPipelines: state.waitingPipelines,
+      completedPipelines: [],
+      lastSyncedAt: nowMs,
+      pollError: null,
+      partialWarnings: [],
+      pollIntervalSeconds: 15,
+      notificationsEnabled: true
+    })
+    assert.equal(sbWaitingOnly.text, 'Needs You: 0 · 1 等待中')
+    assert.equal(sbWaitingOnly.tooltip, 'Needs You: 0 · 正在执行 0 · 等待中 1')
+
+    // ensureSafeInboxSnapshot preserves waitingPipelines
+    const safeSnap = ensureSafeInboxSnapshot({
+      items: [],
+      activePipelines: state.activePipelines,
+      waitingPipelines: state.waitingPipelines,
+      completedPipelines: [],
+      lastSyncedAt: nowMs,
+      pollError: null,
+      partialWarnings: [],
+      pollIntervalSeconds: 15,
+      notificationsEnabled: true
+    })
+    assert.equal(safeSnap.waitingPipelines?.length, 1)
+    assert.equal(safeSnap.waitingPipelines?.[0]?.taskKey, 'PROJ-401')
+  })
+
+  test('Four-Zone Review Regressions (P1 compat + P2 partial-poll dedup & cross-repo taskKey protection)', async () => {
+    const nowMs = 1_760_000_000_000
+    let pollRound = 1
+
+    const { runner } = createFakeRunner((args) => {
+      if (args[0] === 'bot' && args[1] === 'list') {
+        return okJson({
+          bots: [
+            { id: 'bot-a', name: 'alpha-bot', paused: false },
+            { id: 'bot-b', name: 'beta-bot', paused: false }
+          ]
+        })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'list') {
+        const botIdx = args.indexOf('--bot')
+        const botId = botIdx >= 0 ? args[botIdx + 1] : ''
+
+        if (pollRound === 1) {
+          if (botId === 'bot-a') {
+            return okJson({
+              items: [
+                makeRawItem({
+                  uid: 'u-wait-810',
+                  number: 810,
+                  status: 'waiting',
+                  title: '[PROJ-810] 等待外部审批回调',
+                  wait: { text: '等待外部审批回调', at: nowMs - 20_000 },
+                  chat: { id: 'chat-a-810', kind: 'chat', title: '[PROJ-810] 等待外部审批回调' },
+                  updatedAt: nowMs - 20_000
+                }),
+                makeRawItem({
+                  uid: 'u-wait-900-beta',
+                  number: 900,
+                  status: 'waiting',
+                  title: '[PROJ-900] Beta 仓库等待发布窗口',
+                  wait: { text: '等待 Beta 发布窗口', at: nowMs - 15_000 },
+                  links: [{ url: 'https://github.com/acme/repo-beta/pull/900', kind: 'pr' }],
+                  chat: { id: 'chat-a-900', kind: 'chat', title: '[PROJ-900] Beta 仓库等待发布窗口' },
+                  updatedAt: nowMs - 15_000
+                })
+              ]
+            })
+          }
+          return okJson({ items: [] })
+        }
+
+        // Round 2: bot-a fails completely; bot-b succeeds with:
+        // (1) a done item for the SAME pipelineKey task:PROJ-810 (must NOT duplicate across waiting & completed)
+        // (2) a needs_you item for the SAME bare taskKey PROJ-900 in a DIFFERENT repo acme/repo-alpha (must NOT delete bot-a's repo-beta waiting card)
+        if (botId === 'bot-a') {
+          return errJson('timeout', 'bot-a transient timeout')
+        }
+        if (botId === 'bot-b') {
+          return okJson({
+            items: [
+              makeRawItem({
+                uid: 'u-done-810',
+                number: 811,
+                status: 'done',
+                title: '[PROJ-810] 协同子单已完成',
+                closeNote: '子单完成',
+                chat: { id: 'chat-b-811', kind: 'chat', title: '[PROJ-810] 协同子单已完成' },
+                closedAt: nowMs - 5_000,
+                updatedAt: nowMs - 5_000
+              }),
+              makeRawItem({
+                uid: 'u-needs-900-alpha',
+                number: 901,
+                status: 'needs_you',
+                title: '[PROJ-900] Alpha 仓库待拍板发布',
+                links: [{ url: 'https://github.com/acme/repo-alpha/pull/900', kind: 'pr' }],
+                chat: { id: 'chat-b-901', kind: 'chat', title: '[PROJ-900] Alpha 仓库待拍板发布' },
+                updatedAt: nowMs - 3_000
+              })
+            ]
+          })
+        }
+        return okJson({ items: [] })
+      }
+      if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') {
+        const num = Number(args[3])
+        if (num === 901) {
+          return okJson({
+            item: makeRawItem({
+              uid: 'u-needs-900-alpha',
+              number: 901,
+              status: 'needs_you',
+              title: '[PROJ-900] Alpha 仓库待拍板发布',
+              links: [{ url: 'https://github.com/acme/repo-alpha/pull/900', kind: 'pr' }],
+              chat: { id: 'chat-b-901', kind: 'chat', title: '[PROJ-900] Alpha 仓库待拍板发布' },
+              updatedAt: nowMs - 3_000
+            }),
+            events: [
+              {
+                id: 'evt-ask-901',
+                kind: 'ask',
+                createdAt: nowMs - 3_000,
+                payload: {
+                  questions: [{ prompt: '是否发布 Alpha？', options: [{ label: '批准' }] }]
+                }
+              }
+            ]
+          })
+        }
+        return okJson({ item: null, events: [] })
+      }
+      if (args[0] === 'bot' && args[1] === 'chats') {
+        return okJson({ chats: [] })
+      }
+      if (args[0] === 'orchestration' && args[1] === 'inbox') {
+        return okJson({ messages: [] })
+      }
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return okJson({ worktrees: [] })
+      }
+      return okJson({})
+    })
+
+    workerModule.setWorkerTestDeps({ cliRunner: runner, now: () => nowMs })
+    const host = mockHost()
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      await flushAsync()
+
+      // P1: Legacy RPC client (no supportsWaitingZone) sees waiting pipelines merged in activePipelines (never empty!)
+      const legacySnap = (await worker.request('inbox.getState')) as InboxSnapshot
+      assert.equal(legacySnap.activePipelines.length, 2, 'legacy getState must include waiting pipelines in activePipelines')
+      assert.equal(legacySnap.waitingPipelines?.length, 2)
+
+      // P1: Modern 4-zone RPC client (supportsWaitingZone: true) sees split activePipelines vs waitingPipelines
+      const modernSnap = (await worker.request('inbox.getState', {
+        supportsWaitingZone: true
+      })) as InboxSnapshot
+      assert.equal(modernSnap.activePipelines.length, 0, 'modern 4-zone getState must keep static waiting out of activePipelines')
+      assert.equal(modernSnap.waitingPipelines?.length, 2)
+
+      // P1: Broadcast inbox.updated carries legacy-compatible merged activePipelines + waitingPipelines
+      const postedUpdates = worker.posts.filter((e) => e.event === 'inbox.updated')
+      assert.ok(postedUpdates.length >= 1)
+      const latestPosted = postedUpdates[postedUpdates.length - 1].payload as InboxSnapshot
+      assert.equal(latestPosted.activePipelines.length, 2, 'inbox.updated broadcast must stay backward-compatible for old panels')
+      assert.equal(latestPosted.waitingPipelines?.length, 2)
+
+      // Trigger Round 2 partial failure (bot-a fails, bot-b succeeds)
+      pollRound = 2
+      const round2Snap = (await worker.request('inbox.refresh', {
+        supportsWaitingZone: true
+      })) as InboxSnapshot
+
+      // P2 #1: PROJ-810 preserved in waitingPipelines MUST NOT also appear in completedPipelines (open items win)
+      assert.ok(
+        (round2Snap.waitingPipelines ?? []).some((p) => p.pipelineKey === 'task:PROJ-810'),
+        'preserved waiting PROJ-810 must stay in waitingPipelines'
+      )
+      assert.equal(
+        (round2Snap.completedPipelines ?? []).some((p) => p.pipelineKey === 'task:PROJ-810'),
+        false,
+        'completedPipelines must NOT duplicate task:PROJ-810 already open in waitingPipelines'
+      )
+
+      // P2 #2: Repo-alpha needs_you PROJ-900 MUST NOT delete repo-beta waiting PROJ-900 on partial failure
+      assert.ok(
+        round2Snap.items.some((it) => it.uid === 'u-needs-900-alpha'),
+        'repo-alpha needs_you PROJ-900 must appear in items'
+      )
+      assert.ok(
+        (round2Snap.waitingPipelines ?? []).some((p) => p.taskKey === 'PROJ-900' && p.itemNumber === 900),
+        'repo-beta waiting PROJ-900 must NOT be falsely deleted by colliding bare taskKey from repo-alpha'
+      )
+    } finally {
+      await worker.deactivate()
+      workerModule.setWorkerTestDeps(undefined)
+    }
+  })
+
+  test('Four-Zone Astra R2 P2: strictly parses @repo:/@scope:, ignores @scope: as repo evidence, and requires same-repo/item proof for different pipelineKeys', () => {
+    const nowMs = 1_760_000_000_000
+
+    // 1) Strict @repo: & @scope: parsing aligned with disambiguatePipelineKeyForRepo
+    const parsedHostRepo = parsePipelineKeyDisambiguator('task:PROJ-900@repo:github.com/acme/beta')
+    assert.deepEqual(parsedHostRepo, {
+      kind: 'repo',
+      value: 'github.com/acme/beta',
+      repoKeys: ['repo-full:github.com/acme/beta', 'repo-owner:acme/beta', 'repo-slug:beta']
+    })
+
+    const parsedOwnerRepo = parsePipelineKeyDisambiguator('task:PROJ-900@repo:acme/beta')
+    assert.deepEqual(parsedOwnerRepo, {
+      kind: 'repo',
+      value: 'acme/beta',
+      repoKeys: ['repo-owner:acme/beta', 'repo-slug:beta']
+    })
+
+    const parsedSlugRepo = parsePipelineKeyDisambiguator('task:PROJ-900@repo:beta:item:u-1')
+    assert.deepEqual(parsedSlugRepo, {
+      kind: 'repo',
+      value: 'beta',
+      repoKeys: ['repo-slug:beta']
+    })
+
+    const parsedScope = parsePipelineKeyDisambiguator('task:PROJ-900@scope:chat-a-900')
+    assert.deepEqual(parsedScope, {
+      kind: 'scope',
+      value: 'chat-a-900',
+      repoKeys: []
+    })
+
+    const makeNeedsItem = (overrides: Partial<InboxItem>): InboxItem => ({
+      uid: 'u-needs-1',
+      number: 901,
+      botId: 'bot-b',
+      botName: 'beta-bot',
+      chatId: 'chat-b-901',
+      title: '[PROJ-900] 待拍板',
+      context: '',
+      questions: [],
+      externalLinks: [],
+      version: 1,
+      askEventId: 'evt-1',
+      askedAt: nowMs - 5_000,
+      updatedAt: nowMs - 5_000,
+      taskKey: 'PROJ-900',
+      pipelineKey: 'task:PROJ-900',
+      ...overrides
+    })
+
+    // 2) @repo:acme/beta on old waiting card + same-repo PR link on bare task:PROJ-900 needs_you -> MUST supersede (no false conflict from "repo:" prefix!)
+    assert.equal(
+      isPreservedPipelineSupersededByUpperNeeds(
+        {
+          pipelineKey: 'task:PROJ-900@repo:acme/beta',
+          taskKey: 'PROJ-900',
+          title: '[PROJ-900] Beta 等待',
+          currentBotId: 'bot-a',
+          currentChatId: 'chat-a-900',
+          itemNumber: 900
+        },
+        [
+          makeNeedsItem({
+            pipelineKey: 'task:PROJ-900',
+            externalLinks: [{ url: 'https://github.com/acme/beta/pull/900', label: 'PR #900', kind: 'pr' }]
+          })
+        ]
+      ),
+      true,
+      '@repo:acme/beta must match same-repo PR link on task:PROJ-900 without false conflict'
+    )
+
+    // 3) @scope:chat-a-900 is NOT repo evidence: when both cards share acme/beta PR link, @scope: must NOT trigger false repo conflict
+    assert.equal(
+      isPreservedPipelineSupersededByUpperNeeds(
+        {
+          pipelineKey: 'task:PROJ-900@scope:chat-a-900',
+          taskKey: 'PROJ-900',
+          title: '[PROJ-900] Beta 等待',
+          currentBotId: 'bot-a',
+          currentChatId: 'chat-a-900',
+          itemNumber: 900,
+          externalLinks: [{ url: 'https://github.com/acme/beta/pull/900' }]
+        },
+        [
+          makeNeedsItem({
+            pipelineKey: 'task:PROJ-900@repo:acme/beta'
+          })
+        ]
+      ),
+      true,
+      '@scope: must not be treated as repo evidence or cause false conflict against @repo:acme/beta'
+    )
+
+    // 4) One-sided repo info: old waiting card has @repo:acme/alpha, new needs_you has bare task:PROJ-900 with NO repo info and different bot/item/chat -> MUST NOT supersede!
+    assert.equal(
+      isPreservedPipelineSupersededByUpperNeeds(
+        {
+          pipelineKey: 'task:PROJ-900@repo:acme/alpha',
+          taskKey: 'PROJ-900',
+          title: '[PROJ-900] Alpha 等待',
+          currentBotId: 'bot-a',
+          currentChatId: 'chat-a-900',
+          itemNumber: 900
+        },
+        [
+          makeNeedsItem({
+            pipelineKey: 'task:PROJ-900',
+            externalLinks: []
+          })
+        ]
+      ),
+      false,
+      'one-sided @repo:acme/alpha vs bare task:PROJ-900 without repo/item/chat proof must NOT delete old waiting card'
+    )
+
+    // 5) Reverse one-sided repo info: old waiting card has @scope:chat-a-900 (no repo), new needs_you has @repo:acme/alpha -> MUST NOT supersede!
+    assert.equal(
+      isPreservedPipelineSupersededByUpperNeeds(
+        {
+          pipelineKey: 'task:PROJ-900@scope:chat-a-900',
+          taskKey: 'PROJ-900',
+          title: '[PROJ-900] 无仓信息等待',
+          currentBotId: 'bot-a',
+          currentChatId: 'chat-a-900',
+          itemNumber: 900
+        },
+        [
+          makeNeedsItem({
+            pipelineKey: 'task:PROJ-900@repo:acme/alpha'
+          })
+        ]
+      ),
+      false,
+      'different pipelineKeys with one-sided repo info (@scope vs @repo) must NOT supersede without same-item/chat proof'
+    )
+  })
+
+  test('Four-Zone Boundary Regression: waiting pipeline with historical done node & stopped worker routes to waitingPipelines, not activePipelines', () => {
+    const nowMs = 1_760_000_000_000
+    const bots = [
+      { id: 'bot-pm', name: 'pm-bot', paused: false },
+      { id: 'bot-dev', name: 'dev-bot', paused: false }
+    ]
+
+    // Direct isStaticWaitingPipeline boundary checks
+    const waitingWithDoneAndStopped: ActivePipelineItem = {
+      pipelineKey: 'task:PROJ-702',
+      taskKey: 'PROJ-702',
+      title: '等待外部依赖合入',
+      status: 'waiting',
+      currentBotId: 'bot-dev',
+      currentBotName: 'dev-bot',
+      currentChatId: 'chat-dev-702',
+      itemNumber: 702,
+      relayChain: [
+        {
+          nodeId: 'bot-pm:0',
+          roleKind: 'bot',
+          botId: 'bot-pm',
+          displayName: 'pm-bot',
+          visualState: 'completed',
+          round: 1,
+          chatId: 'chat-pm-701',
+          chatAvailable: true,
+          handedOffAt: nowMs - 60_000,
+          handoffSummary: '已交接研发',
+          itemStatus: 'done',
+          itemNumber: 701,
+          links: [],
+          workerPods: []
+        },
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot',
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'waiting',
+          round: 1,
+          chatId: 'chat-dev-702',
+          chatAvailable: true,
+          handedOffAt: nowMs - 30_000,
+          handoffSummary: null,
+          itemStatus: 'waiting',
+          itemNumber: 702,
+          waitingNote: '等待上游依赖发布',
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-stopped-702',
+              status: 'stopped',
+              agentName: 'codex',
+              branch: 'feat/proj-702',
+              taskSummary: '前期调研已停止',
+              startedAt: nowMs - 45_000,
+              terminalHandle: null,
+              worktreeId: 'repo-1::/ws/proj-702',
+              workspaceKind: 'worktree',
+              hostId: 'local'
+            }
+          ]
+        }
+      ],
+      workerPods: [
+        {
+          podId: 'pod-stopped-702',
+          status: 'stopped',
+          agentName: 'codex',
+          branch: 'feat/proj-702',
+          taskSummary: '前期调研已停止',
+          startedAt: nowMs - 45_000,
+          terminalHandle: null,
+          worktreeId: 'repo-1::/ws/proj-702',
+          workspaceKind: 'worktree',
+          hostId: 'local'
+        }
+      ],
+      waitingNote: '等待上游依赖发布',
+      externalLinks: [],
+      updatedAt: nowMs - 30_000
+    }
+    assert.equal(
+      isStaticWaitingPipeline(waitingWithDoneAndStopped),
+      true,
+      'waiting pipeline with historical done node and stopped worker must classify as static waiting'
+    )
+    assert.equal(
+      isStaticWaitingPipeline({
+        ...waitingWithDoneAndStopped,
+        relayChain: [
+          ...waitingWithDoneAndStopped.relayChain.slice(0, 1),
+          { ...waitingWithDoneAndStopped.relayChain[1], itemStatus: 'in_progress' }
+        ]
+      }),
+      false,
+      'pipeline containing an in_progress node must NOT classify as static waiting'
+    )
+
+    // Full aggregateDualZoneState check: upstream pm-bot (#701 done, even while pm-bot's chat is busy elsewhere)
+    // handed off to dev-bot (#702 waiting) with a stopped child worker -> must route to waitingPipelines!
+    const state = aggregateDualZoneState({
+      bots,
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: bots[1],
+          rawItem: makeRawItem({
+            uid: 'u-dev-702',
+            number: 702,
+            status: 'waiting',
+            title: '[PROJ-702] 等待上游依赖发布',
+            wait: { text: '等待上游依赖发布', at: nowMs - 30_000 },
+            chat: { id: 'chat-dev-702', kind: 'chat', title: '[PROJ-702] 等待上游依赖发布' },
+            updatedAt: nowMs - 30_000
+          })
+        }
+      ],
+      closedItems: [
+        {
+          bot: bots[0],
+          rawItem: makeRawItem({
+            uid: 'u-pm-701',
+            number: 701,
+            status: 'done',
+            title: '[PROJ-702] 需求拆解完成',
+            closeNote: '已移交研发',
+            chat: { id: 'chat-pm-701', kind: 'chat', title: '[PROJ-702] 需求拆解完成' },
+            closedAt: nowMs - 60_000,
+            updatedAt: nowMs - 60_000
+          })
+        }
+      ],
+      messages: [
+        {
+          id: 'm-702-1',
+          type: 'handoff',
+          from_handle: 'orca_session_id:chat-pm-701',
+          to_handle: 'orca_session_id:chat-dev-702',
+          subject: '[PROJ-702] 派发开发',
+          body: '请实现并在合入后通知',
+          sequence: 1,
+          created_at: new Date(nowMs - 55_000).toISOString()
+        }
+      ],
+      worktrees: [
+        // Upstream PM chat happens to have an active working session (unrelated to completed #701)
+        {
+          worktreeId: 'repo-1::/ws/pm-home',
+          hostId: 'local',
+          bot: 'bot-pm',
+          botHome: true,
+          branch: 'main',
+          status: 'active',
+          lastActivityAt: nowMs - 5_000,
+          linkedItems: [],
+          agents: [
+            {
+              paneKey: 'pm-home:1',
+              orcaSessionId: 'chat-pm-701',
+              state: 'working',
+              agentType: 'claude',
+              prompt: '处理其他需求',
+              stateStartedAt: nowMs - 5_000
+            }
+          ]
+        },
+        // Downstream dev-bot has a stopped/idle child worker on PROJ-702
+        {
+          worktreeId: 'repo-1::/ws/proj-702',
+          hostId: 'local',
+          bot: 'bot-dev',
+          botHome: false,
+          branch: 'feat/proj-702',
+          status: 'inactive',
+          lastActivityAt: nowMs - 40_000,
+          linkedItems: [{ uid: 'u-dev-702', number: 702, botId: 'bot-dev' }],
+          agents: [
+            {
+              paneKey: 'worker-702:1',
+              orcaSessionId: 'sess-worker-702',
+              state: 'stopped',
+              agentType: 'codex',
+              prompt: '[PROJ-702] 前期调研',
+              stateStartedAt: nowMs - 45_000
+            }
+          ]
+        }
+      ],
+      terminals: [],
+      chatsByBotId: new Map([
+        ['bot-pm', [{ id: 'chat-pm-701', title: '[PROJ-702] 需求拆解完成', home: false, closed: false }]],
+        ['bot-dev', [{ id: 'chat-dev-702', title: '[PROJ-702] 等待上游依赖发布', home: false, closed: false }]]
+      ]),
+      nowMs
+    })
+
+    assert.equal(
+      state.activePipelines.some((p) => p.taskKey === 'PROJ-702'),
+      false,
+      'PROJ-702 (waiting with historical done upstream & stopped worker) must NOT fall into activePipelines'
+    )
+    const waitingPipe = state.waitingPipelines.find((p) => p.taskKey === 'PROJ-702')
+    assert.ok(waitingPipe, 'PROJ-702 must route into waitingPipelines')
+    assert.equal(waitingPipe.status, 'waiting')
+    assert.equal(waitingPipe.waitingNote, '等待上游依赖发布')
+  })
 })
 
 describe('REQ-68 paired remote Orca server Bot polling, environment passthrough & collision isolation', () => {
@@ -17898,8 +18586,13 @@ describe('REQ-68 paired remote Orca server Bot polling, environment passthrough 
       ]),
       nowMs: t
     })
-    const remoteWaitPipe = res3.activePipelines.find((p) => p.server?.on === 'win')!
-    assert.ok(remoteWaitPipe, 'Remote waiting pipeline must exist')
+    const remoteWaitPipe = res3.waitingPipelines.find((p) => p.server?.on === 'win')!
+    assert.ok(remoteWaitPipe, 'Remote waiting pipeline must exist in waitingPipelines')
+    assert.equal(
+      res3.activePipelines.some((p) => p.server?.on === 'win'),
+      false,
+      'Static remote waiting pipeline must not remain in activePipelines'
+    )
     assert.equal(
       remoteWaitPipe.workerPods.length,
       0,
@@ -17986,5 +18679,203 @@ describe('REQ-68 paired remote Orca server Bot polling, environment passthrough 
       await worker.deactivate()
       workerModule.setWorkerTestDeps(undefined)
     }
+  })
+
+  test('Waiting zone classification & same-Bot cross-chat closed-vs-open isolation (US-02 regression + cross-Bot REQ-123 handoff)', () => {
+    const NOW = 1_777_300_000_000
+
+    // Case 1: waiting pipeline with historical done node + stopped child Worker (no active node/pod) -> waitingPipelines, NOT activePipelines
+    const waitingWithHistory = {
+      pipelineKey: 'task:PROJ-501',
+      taskKey: 'PROJ-501',
+      title: '等待外部定时复评窗口',
+      status: 'waiting' as const,
+      currentBotId: 'bot-qa',
+      currentBotName: 'qa-bot',
+      currentChatId: 'chat-wait-501',
+      itemNumber: 501,
+      waitingNote: '等待定时提醒',
+      externalLinks: [],
+      updatedAt: NOW - 10_000,
+      workerPods: [
+        {
+          podId: 'pod-stopped-1',
+          status: 'stopped' as const,
+          agentName: 'codex',
+          branch: 'fix/old',
+          taskSummary: '已停止的历史子 Worker',
+          startedAt: NOW - 300_000,
+          settledAt: NOW - 240_000,
+          terminalHandle: null,
+          worktreeId: null,
+          workspaceKind: 'worktree' as const,
+          hostId: 'local'
+        }
+      ],
+      relayChain: [
+        {
+          nodeId: 'bot-dev:1',
+          roleKind: 'bot' as const,
+          botId: 'bot-dev',
+          displayName: 'dev-bot',
+          visualState: 'completed' as const,
+          itemStatus: 'done' as const,
+          round: 1,
+          chatId: 'chat-dev-501',
+          chatAvailable: true,
+          handedOffAt: NOW - 200_000,
+          handoffSummary: '已完成前置检查',
+          links: [],
+          workerPods: [
+            {
+              podId: 'pod-stopped-1',
+              status: 'stopped' as const,
+              agentName: 'codex',
+              branch: 'fix/old',
+              taskSummary: '已停止的历史子 Worker',
+              startedAt: NOW - 300_000,
+              settledAt: NOW - 240_000,
+              terminalHandle: null,
+              worktreeId: null,
+              workspaceKind: 'worktree' as const,
+              hostId: 'local'
+            }
+          ]
+        },
+        {
+          nodeId: 'bot-qa:2',
+          roleKind: 'bot' as const,
+          botId: 'bot-qa',
+          displayName: 'qa-bot',
+          visualState: 'waiting' as const,
+          itemStatus: 'waiting' as const,
+          round: 2,
+          chatId: 'chat-wait-501',
+          chatAvailable: true,
+          handedOffAt: NOW - 10_000,
+          handoffSummary: null,
+          waitingNote: '等待定时提醒',
+          links: []
+        }
+      ]
+    }
+    assert.equal(
+      isStaticWaitingPipeline(waitingWithHistory),
+      true,
+      'waiting pipeline with only historical done node and stopped child Worker must stay in waitingPipelines'
+    )
+
+    // Case 2: Same Bot with closed #24 (chat A, home) and waiting #349 (chat B, topic) both containing short code US-02
+    const opsBot = { id: 'bot-ops', name: 'ops-bot', paused: false }
+    const devBot = { id: 'bot-dev', name: 'dev-bot', paused: false }
+    const qaBot = { id: 'bot-qa', name: 'qa-bot', paused: false }
+
+    const aggSameBot = aggregateThreeZoneState({
+      bots: [opsBot],
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: opsBot,
+          rawItem: {
+            uid: 'uid-349',
+            number: 349,
+            title: '节点 US-02 月付续费提醒与稳定性复评',
+            status: 'waiting',
+            wait: '等待 2027-01-11 09:00 定时提醒',
+            updatedAt: NOW - 20_000,
+            chat: { id: 'chat-us02-topic-349', kind: 'topic', title: 'US-02 续费复评' }
+          }
+        }
+      ],
+      closedItems: [
+        {
+          bot: opsBot,
+          rawItem: {
+            uid: 'uid-24',
+            number: 24,
+            title: '12 月 6 日下架节点 US-02',
+            status: 'done',
+            closedAt: NOW - 86_400_000,
+            updatedAt: NOW - 86_400_000,
+            closeNote: '已完成下架归档',
+            chat: { id: 'chat-us02-home-24', kind: 'home', title: 'Home' }
+          }
+        }
+      ],
+      messages: [],
+      worktrees: [],
+      chatsByBotId: new Map([
+        [
+          'bot-ops',
+          [
+            { id: 'chat-us02-home-24', home: true, title: 'Home' },
+            { id: 'chat-us02-topic-349', home: false, title: 'US-02 续费复评' }
+          ]
+        ]
+      ]),
+      nowMs: NOW
+    })
+
+    assert.equal(aggSameBot.activePipelines.length, 0, 'waiting #349 must NOT fall into activePipelines')
+    assert.equal(aggSameBot.waitingPipelines.length, 1, '#349 must be independently placed in waitingPipelines')
+    assert.equal(aggSameBot.waitingPipelines[0].itemNumber, 349)
+    assert.equal(aggSameBot.waitingPipelines[0].status, 'waiting')
+    assert.equal(aggSameBot.completedPipelines.length, 1, '#24 must remain independently in completedPipelines')
+    assert.equal(aggSameBot.completedPipelines[0].itemNumber, 24)
+    assert.notEqual(
+      aggSameBot.waitingPipelines[0].pipelineKey,
+      aggSameBot.completedPipelines[0].pipelineKey,
+      'disambiguated pipelineKeys must prevent #24 from colliding with #349'
+    )
+
+    // Case 3: Cross-Bot handoff (dev-bot done -> qa-bot waiting, sharing REQ-123) MUST still merge into ONE pipeline in waitingPipelines
+    const aggCrossBot = aggregateThreeZoneState({
+      bots: [devBot, qaBot],
+      needsYouItems: [],
+      activeItems: [
+        {
+          bot: qaBot,
+          rawItem: {
+            uid: 'uid-qa-123',
+            number: 124,
+            title: '[REQ-123] QA 等待灰度窗口验证',
+            status: 'waiting',
+            wait: '等待灰度发布完成',
+            updatedAt: NOW - 15_000,
+            chat: { id: 'chat-qa-123', kind: 'topic', title: 'REQ-123 QA' }
+          }
+        }
+      ],
+      closedItems: [
+        {
+          bot: devBot,
+          rawItem: {
+            uid: 'uid-dev-123',
+            number: 123,
+            title: '[REQ-123] Dev 完成代码实现',
+            status: 'done',
+            closedAt: NOW - 60_000,
+            updatedAt: NOW - 60_000,
+            closeNote: '已交付 QA',
+            chat: { id: 'chat-dev-123', kind: 'topic', title: 'REQ-123 Dev' }
+          }
+        }
+      ],
+      messages: [],
+      worktrees: [],
+      chatsByBotId: new Map([
+        ['bot-dev', [{ id: 'chat-dev-123', home: false, title: 'REQ-123 Dev' }]],
+        ['bot-qa', [{ id: 'chat-qa-123', home: false, title: 'REQ-123 QA' }]]
+      ]),
+      nowMs: NOW
+    })
+
+    assert.equal(aggCrossBot.activePipelines.length, 0, 'cross-Bot waiting pipeline with done upstream must stay in waitingPipelines')
+    assert.equal(aggCrossBot.waitingPipelines.length, 1, 'cross-Bot REQ-123 must merge into one waiting pipeline')
+    assert.equal(aggCrossBot.completedPipelines.length, 0, 'merged done upstream must not duplicate into completedPipelines')
+    const crossBots = aggCrossBot.waitingPipelines[0].relayChain
+      .filter((n) => n.roleKind === 'bot')
+      .map((n) => n.botId)
+    assert.ok(crossBots.includes('bot-dev') && crossBots.includes('bot-qa'), 'merged cross-Bot chain must contain both dev-bot and qa-bot')
   })
 })
